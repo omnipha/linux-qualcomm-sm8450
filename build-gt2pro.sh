@@ -1,0 +1,472 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Reproducible kernel, DTB, and Android Boot Image v4 packaging script for the
+# realme GT 2 Pro (RMX3300 CN / RMX3301 global, device RE547F, SM8450 / taro).
+#
+# Produces in OUT_DIR (default: ./out) and packages into DIST_DIR (default: ./out/dist):
+#   - Image                          (uncompressed arm64 Linux kernel)
+#   - Image.gz                       (gzip-compressed arm64 kernel packed into boot.img)
+#   - sm8450-realme-gt2pro.dtb       (device tree blob packed into vendor_boot.img)
+#   - initramfs.cpio.gz              (generic ramdisk packed into boot.img)
+#   - vendor_ramdisk.cpio.gz         (vendor ramdisk packed into vendor_boot.img)
+#   - boot.img                       (Android Boot Image header v4)
+#   - vendor_boot.img                (Android Vendor Boot Image header v4)
+#   - SHA256SUMS                     (reproducible SHA-256 manifest)
+#
+# Derived mkbootimg parameters and reference-tree sources:
+#   All offsets and header fields below were derived from the read-only reference trees:
+#   - --header_version 4:
+#       * lineageos-realmegt2pro/source/patches/lineage-23.2/0001-remove-stale-vintf-conflict.patch
+#         (device/oneplus/sm8450-common/BoardConfigCommon.mk: BOARD_BOOT_HEADER_VERSION := 4,
+#         included by android_device_realme_ferrari/BoardConfig.mk)
+#       * lineageos-realmegt2pro/release.json & INSTALL.md (split boot.img + vendor_boot.img)
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (header_version = 4)
+#   - --pagesize 4096:
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/bootimg/bootimage.py
+#         (BOOT_IMAGE_HEADER_V3_PAGESIZE = 4096; v3/v4 use fixed 4 KiB pages)
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (page = 4096)
+#       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
+#         (deviceinfo_flash_pagesize="4096", analogous OnePlus/Oplus Qualcomm tree)
+#   - --base 0x00000000:
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py
+#         (build_vendor_boot_v4 writes unshifted addresses: 0x8000, 0x1000000, 0x100, 0x1F00000)
+#       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
+#         (deviceinfo_flash_offset_base="0x00000000"; explicit --base is required because AOSP
+#         mkbootimg defaults --base to 0x10000000)
+#   - --kernel_offset 0x00008000:
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (kernel_addr = 0x8000)
+#       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
+#         (deviceinfo_flash_offset_kernel="0x00008000")
+#   - --ramdisk_offset 0x01000000:
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (ramdisk_addr = 0x1000000)
+#       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
+#         (deviceinfo_flash_offset_ramdisk="0x01000000")
+#   - --tags_offset 0x00000100:
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (tags_addr = 0x100)
+#       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
+#         (deviceinfo_flash_offset_tags="0x00000100")
+#   - --dtb <sm8450-realme-gt2pro.dtb> & --dtb_offset 0x01f00000 (in vendor_boot.img):
+#       * Boot header v4 (bootimage.py) places the DTB in vendor_boot.img (VNDRBOOT), not boot.img
+#       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (dtb_addr = 0x1F00000)
+#       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
+#         (deviceinfo_flash_offset_dtb="0x01f00000")
+#   - --cmdline "console=ttyGS0 earlycon" / --vendor_cmdline "console=ttyGS0":
+#       * arch/arm64/configs/omnipha_sm8450_defconfig (CONFIG_CMDLINE="console=ttyGS0")
+#       * arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts (/chosen/bootargs = "console=ttyGS0")
+#       * Documentation/realme-gt2pro/BUILD.md
+#
+# Owner-only flash and recovery path (NEVER invoked by this script):
+#   Target: realme GT 2 Pro (RMX3300/RMX3301, RE547F), A/B slots, current slot _a,
+#   bootloader already unlocked. Real bootloader fastboot is reachable via Deep Testing
+#   on Android 12 (USB 18d1:d00d, is-userspace: no, product: taro).
+#
+#   1. Verify unlocked bootloader & active slot, then back up stock partitions off-device:
+#        adb reboot bootloader
+#        fastboot getvar is-userspace    # expect: no
+#        fastboot getvar product         # expect: taro
+#        fastboot getvar unlocked        # expect: yes
+#        fastboot getvar current-slot    # expect: a (or b -> use _b below)
+#
+#   2. Flash packaged images to the active slot (e.g. _a):
+#        fastboot flash boot_a out/dist/boot.img
+#        fastboot flash vendor_boot_a out/dist/vendor_boot.img
+#        fastboot reboot
+#      (Or `fastboot flash boot out/dist/boot.img` when targeting the current slot;
+#       keep boot.img and vendor_boot.img paired so kernel + DTB match.)
+#
+#   3. Recovery path (restore backed-up stock images if boot fails):
+#        # Enter bootloader fastboot via Deep Testing on Android 12 / hardware keys
+#        fastboot flash boot_a stock_boot_a.img
+#        fastboot flash vendor_boot_a stock_vendor_boot_a.img
+#        fastboot reboot
+#
+#   4. Guarded partitions — NEVER flash or relock:
+#        xbl, xbl_config, abl, devcfg, modem*, efs, fsc, fsg, persist, vbmeta
+#        (vbmeta --disable-verification only if AVB blocks boot; NEVER fastboot flashing lock)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${SCRIPT_DIR}"
+
+DEFCONFIG="omnipha_sm8450_defconfig"
+DTB_REL="qcom/sm8450-realme-gt2pro.dtb"
+DTB_BASENAME="sm8450-realme-gt2pro.dtb"
+
+OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
+DIST_DIR="${DIST_DIR:-}"
+JOBS="${JOBS:-$(nproc)}"
+INITRAMFS="${INITRAMFS:-}"
+VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
+BUSYBOX="${BUSYBOX:-}"
+CMDLINE="${CMDLINE:-console=ttyGS0 earlycon}"
+VENDOR_CMDLINE="${VENDOR_CMDLINE:-console=ttyGS0}"
+
+CLEAN_BUILD=0
+SKIP_KERNEL=0
+WITH_MODULES=0
+
+# Derived SM8450 / taro (realme GT 2 Pro, ferrari) mkbootimg constants (header v4).
+BOOT_HEADER_VERSION=4
+BOOT_PAGE_SIZE=4096
+BOOT_BASE="0x00000000"
+BOOT_KERNEL_OFFSET="0x00008000"
+BOOT_RAMDISK_OFFSET="0x01000000"
+BOOT_TAGS_OFFSET="0x00000100"
+BOOT_DTB_OFFSET="0x01f00000"
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Builds Image, Image.gz, ${DTB_BASENAME}, boot.img, and vendor_boot.img for
+the realme GT 2 Pro (RE547F, SM8450 / taro) reproducibly into DIST_DIR.
+
+Options:
+  --clean                  Remove OUT_DIR and DIST_DIR before building
+  --skip-kernel            Skip kernel/DTB make step (repackage existing OUT_DIR outputs)
+  --with-modules           Also build kernel modules (Image.gz modules ${DTB_REL})
+  --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
+  --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
+  --busybox PATH           Include an aarch64 static busybox binary in generated initramfs
+  --out-dir PATH           Kbuild O= directory (default: ${REPO_ROOT}/out)
+  --dist-dir PATH          Artifact output directory (default: <out-dir>/dist)
+  -j, --jobs N             Parallel make jobs (default: nproc=${JOBS})
+  -h, --help               Show this help and exit
+
+Environment overrides:
+  OUT_DIR, DIST_DIR, JOBS, INITRAMFS, VENDOR_RAMDISK, BUSYBOX,
+  CMDLINE, VENDOR_CMDLINE, SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP,
+  KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
+
+Owner flash commands (never executed by this script):
+  fastboot flash boot_a <dist-dir>/boot.img
+  fastboot flash vendor_boot_a <dist-dir>/vendor_boot.img
+  fastboot reboot
+
+Recovery path (bootloader unlocked; fastboot reachable via Deep Testing on Android 12):
+  fastboot flash boot_a stock_boot_a.img
+  fastboot flash vendor_boot_a stock_vendor_boot_a.img
+  fastboot reboot
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--clean)
+			CLEAN_BUILD=1
+			shift
+			;;
+		--skip-kernel)
+			SKIP_KERNEL=1
+			shift
+			;;
+		--with-modules)
+			WITH_MODULES=1
+			shift
+			;;
+		--initramfs)
+			INITRAMFS="$2"
+			shift 2
+			;;
+		--vendor-ramdisk)
+			VENDOR_RAMDISK="$2"
+			shift 2
+			;;
+		--busybox)
+			BUSYBOX="$2"
+			shift 2
+			;;
+		--out-dir)
+			OUT_DIR="$2"
+			shift 2
+			;;
+		--dist-dir)
+			DIST_DIR="$2"
+			shift 2
+			;;
+		-j|--jobs)
+			JOBS="$2"
+			shift 2
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "ERROR: unknown option: $1" >&2
+			usage >&2
+			exit 1
+			;;
+	esac
+done
+
+if [ -z "${DIST_DIR}" ]; then
+	DIST_DIR="${OUT_DIR}/dist"
+fi
+
+require_tools() {
+	local missing=0
+	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg cpio gzip sha256sum find sort; do
+		if ! command -v "${tool}" >/dev/null 2>&1; then
+			echo "ERROR: required tool not found in PATH: ${tool}" >&2
+			missing=1
+		fi
+	done
+	if [ "${missing}" -ne 0 ]; then
+		exit 1
+	fi
+}
+
+setup_reproducibility_env() {
+	export LC_ALL=C
+	export TZ=UTC0
+
+	if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+		if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			SOURCE_DATE_EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || echo 0)"
+		else
+			SOURCE_DATE_EPOCH=0
+		fi
+	fi
+	export SOURCE_DATE_EPOCH
+
+	if [ -z "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
+		KBUILD_BUILD_TIMESTAMP="$(date -u -d "@${SOURCE_DATE_EPOCH}" '+%a %b %d %H:%M:%S UTC %Y')"
+	fi
+	export KBUILD_BUILD_TIMESTAMP
+	export KBUILD_BUILD_VERSION="${KBUILD_BUILD_VERSION:-1}"
+	export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-omnipha}"
+	export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-sm8450}"
+}
+
+build_deterministic_cpio_gz() {
+	local src_dir="$1"
+	local out_file="$2"
+	local include_root="$3"
+
+	# Normalize timestamps before packing so cpio/gzip outputs are byte-identical across runs.
+	find "${src_dir}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+	if [ "${include_root}" = "1" ]; then
+		(
+			cd "${src_dir}"
+			find . -print0 | LC_ALL=C sort -z | \
+				cpio --null --reproducible -o -H newc --owner=0:0 --quiet
+		) | gzip -n -9 > "${out_file}"
+	else
+		(
+			cd "${src_dir}"
+			find . -mindepth 1 -print0 | LC_ALL=C sort -z | \
+				cpio --null --reproducible -o -H newc --owner=0:0 --quiet
+		) | gzip -n -9 > "${out_file}"
+	fi
+}
+
+prepare_initramfs() {
+	local out_cpio_gz="$1"
+	if [ -n "${INITRAMFS}" ]; then
+		[ -f "${INITRAMFS}" ] || { echo "ERROR: INITRAMFS not found: ${INITRAMFS}" >&2; exit 1; }
+		cp "${INITRAMFS}" "${out_cpio_gz}"
+		return 0
+	fi
+
+	local stage="${TMP_DIR}/initramfs_root"
+	mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/dev" "${stage}/etc" \
+		"${stage}/proc" "${stage}/run" "${stage}/sys" "${stage}/tmp"
+	chmod 0755 "${stage}" "${stage}/bin" "${stage}/sbin" "${stage}/dev" \
+		"${stage}/etc" "${stage}/proc" "${stage}/run" "${stage}/sys"
+	chmod 1777 "${stage}/tmp"
+
+	local gadget_src="${REPO_ROOT}/Documentation/realme-gt2pro/gadget-setup.sh"
+	local init_src="${REPO_ROOT}/Documentation/realme-gt2pro/initramfs-init.example"
+	[ -f "${gadget_src}" ] || { echo "ERROR: missing ${gadget_src}" >&2; exit 1; }
+	[ -f "${init_src}" ] || { echo "ERROR: missing ${init_src}" >&2; exit 1; }
+
+	install -m 0755 "${gadget_src}" "${stage}/sbin/gadget-setup.sh"
+	install -m 0755 "${init_src}" "${stage}/init"
+
+	if [ -n "${BUSYBOX}" ]; then
+		[ -f "${BUSYBOX}" ] || { echo "ERROR: BUSYBOX not found: ${BUSYBOX}" >&2; exit 1; }
+		if command -v file >/dev/null 2>&1; then
+			local bb_desc
+			bb_desc="$(file -b "${BUSYBOX}")"
+			case "${bb_desc}" in
+				*aarch64*|*ARM\ aarch64*) ;;
+				*)
+					echo "ERROR: BUSYBOX does not appear to be an aarch64 binary: ${bb_desc}" >&2
+					exit 1
+					;;
+			esac
+		fi
+		install -m 0755 "${BUSYBOX}" "${stage}/bin/busybox"
+		ln -s busybox "${stage}/bin/sh"
+	fi
+
+	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 1
+}
+
+prepare_vendor_ramdisk() {
+	local out_cpio_gz="$1"
+	if [ -n "${VENDOR_RAMDISK}" ]; then
+		[ -f "${VENDOR_RAMDISK}" ] || { echo "ERROR: VENDOR_RAMDISK not found: ${VENDOR_RAMDISK}" >&2; exit 1; }
+		cp "${VENDOR_RAMDISK}" "${out_cpio_gz}"
+		return 0
+	fi
+
+	local stage="${TMP_DIR}/vendor_ramdisk_root"
+	mkdir -p "${stage}"
+	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 0
+}
+
+verify_images() {
+	local boot_img="$1"
+	local vendor_boot_img="$2"
+	local expected_kernel="$3"
+	local expected_dtb="$4"
+
+	local v_boot="${TMP_DIR}/verify_boot"
+	local v_vboot="${TMP_DIR}/verify_vendor_boot"
+	mkdir -p "${v_boot}" "${v_vboot}"
+
+	unpack_bootimg --boot_img "${boot_img}" --out "${v_boot}" > "${v_boot}/info.txt"
+	grep -qx "boot magic: ANDROID!" "${v_boot}/info.txt" || {
+		echo "ERROR: boot.img missing ANDROID! magic" >&2; exit 1;
+	}
+	grep -qx "boot image header version: ${BOOT_HEADER_VERSION}" "${v_boot}/info.txt" || {
+		echo "ERROR: boot.img header version is not ${BOOT_HEADER_VERSION}" >&2; exit 1;
+	}
+	grep -q "command line args: .*console=ttyGS0" "${v_boot}/info.txt" || {
+		echo "ERROR: boot.img cmdline missing console=ttyGS0" >&2; exit 1;
+	}
+	cmp -s "${expected_kernel}" "${v_boot}/kernel" || {
+		echo "ERROR: unpacked boot.img kernel does not match ${expected_kernel}" >&2; exit 1;
+	}
+
+	unpack_bootimg --boot_img "${vendor_boot_img}" --out "${v_vboot}" > "${v_vboot}/info.txt"
+	grep -qx "boot magic: VNDRBOOT" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img missing VNDRBOOT magic" >&2; exit 1;
+	}
+	grep -qx "vendor boot image header version: ${BOOT_HEADER_VERSION}" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img header version is not ${BOOT_HEADER_VERSION}" >&2; exit 1;
+	}
+	grep -qx "page size: 0x00001000" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img page size is not 4096 (0x00001000)" >&2; exit 1;
+	}
+	grep -qx "kernel load address: ${BOOT_KERNEL_OFFSET}" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img kernel load address mismatch" >&2; exit 1;
+	}
+	grep -qx "ramdisk load address: ${BOOT_RAMDISK_OFFSET}" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img ramdisk load address mismatch" >&2; exit 1;
+	}
+	grep -qx "kernel tags load address: ${BOOT_TAGS_OFFSET}" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img tags load address mismatch" >&2; exit 1;
+	}
+	grep -qx "dtb address: 0x0000000001f00000" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img dtb load address mismatch" >&2; exit 1;
+	}
+	grep -q "vendor command line args: .*console=ttyGS0" "${v_vboot}/info.txt" || {
+		echo "ERROR: vendor_boot.img vendor_cmdline missing console=ttyGS0" >&2; exit 1;
+	}
+	cmp -s "${expected_dtb}" "${v_vboot}/dtb" || {
+		echo "ERROR: unpacked vendor_boot.img dtb does not match ${expected_dtb}" >&2; exit 1;
+	}
+}
+
+require_tools
+setup_reproducibility_env
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/build-gt2pro.XXXXXX")"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+if [ "${CLEAN_BUILD}" -eq 1 ]; then
+	rm -rf "${OUT_DIR}" "${DIST_DIR}"
+fi
+
+if [ "${SKIP_KERNEL}" -eq 0 ]; then
+	defconfig_path="${REPO_ROOT}/arch/arm64/configs/${DEFCONFIG}"
+	defconfig_sha="$(sha256sum "${defconfig_path}" | awk '{print $1}')"
+	stamp_file="${OUT_DIR}/.${DEFCONFIG}.sha256"
+
+	if [ ! -f "${OUT_DIR}/.config" ] || [ ! -f "${stamp_file}" ] || [ "$(cat "${stamp_file}")" != "${defconfig_sha}" ]; then
+		make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DEFCONFIG}"
+		make -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 olddefconfig
+		printf '%s\n' "${defconfig_sha}" > "${stamp_file}"
+	fi
+
+	targets=(Image.gz "${DTB_REL}")
+	if [ "${WITH_MODULES}" -eq 1 ]; then
+		targets+=(modules)
+	fi
+	make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${targets[@]}"
+fi
+
+IMAGE_RAW="${OUT_DIR}/arch/arm64/boot/Image"
+IMAGE_GZ="${OUT_DIR}/arch/arm64/boot/Image.gz"
+DTB_IMG="${OUT_DIR}/arch/arm64/boot/dts/${DTB_REL}"
+
+for f in "${IMAGE_RAW}" "${IMAGE_GZ}" "${DTB_IMG}"; do
+	[ -f "${f}" ] || { echo "ERROR: expected build output missing: ${f}" >&2; exit 1; }
+done
+
+mkdir -p "${DIST_DIR}"
+
+cp "${IMAGE_RAW}" "${DIST_DIR}/Image"
+cp "${IMAGE_GZ}" "${DIST_DIR}/Image.gz"
+cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
+
+prepare_initramfs "${DIST_DIR}/initramfs.cpio.gz"
+prepare_vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz"
+
+mkbootimg \
+	--header_version "${BOOT_HEADER_VERSION}" \
+	--kernel "${DIST_DIR}/Image.gz" \
+	--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
+	--cmdline "${CMDLINE}" \
+	--output "${DIST_DIR}/boot.img"
+
+mkbootimg \
+	--header_version "${BOOT_HEADER_VERSION}" \
+	--pagesize "${BOOT_PAGE_SIZE}" \
+	--base "${BOOT_BASE}" \
+	--kernel_offset "${BOOT_KERNEL_OFFSET}" \
+	--ramdisk_offset "${BOOT_RAMDISK_OFFSET}" \
+	--tags_offset "${BOOT_TAGS_OFFSET}" \
+	--dtb_offset "${BOOT_DTB_OFFSET}" \
+	--dtb "${DIST_DIR}/${DTB_BASENAME}" \
+	--vendor_cmdline "${VENDOR_CMDLINE}" \
+	--vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz" \
+	--vendor_boot "${DIST_DIR}/vendor_boot.img"
+
+verify_images "${DIST_DIR}/boot.img" "${DIST_DIR}/vendor_boot.img" \
+	"${DIST_DIR}/Image.gz" "${DIST_DIR}/${DTB_BASENAME}"
+
+(
+	cd "${DIST_DIR}"
+	sha256sum \
+		Image \
+		Image.gz \
+		"${DTB_BASENAME}" \
+		initramfs.cpio.gz \
+		vendor_ramdisk.cpio.gz \
+		boot.img \
+		vendor_boot.img > SHA256SUMS
+)
+
+echo "Build and Boot Image v4 verification succeeded."
+echo "Artifacts in: ${DIST_DIR}"
+cat "${DIST_DIR}/SHA256SUMS"
+if [ -z "${INITRAMFS}" ] && [ -z "${BUSYBOX}" ]; then
+	echo "NOTE: initramfs.cpio.gz stages /init and /sbin/gadget-setup.sh without an arm64 /bin/sh."
+	echo "      Pass INITRAMFS=<arm64-initramfs.cpio.gz> or BUSYBOX=<arm64-busybox> for an interactive shell."
+fi
+echo ""
+echo "Owner flash commands (verify current-slot is _a first; NEVER run by agent):"
+echo "  fastboot flash boot_a ${DIST_DIR}/boot.img"
+echo "  fastboot flash vendor_boot_a ${DIST_DIR}/vendor_boot.img"
+echo "  fastboot reboot"
+echo ""
+echo "Recovery path (bootloader unlocked; fastboot reachable via Deep Testing on Android 12):"
+echo "  fastboot flash boot_a stock_boot_a.img"
+echo "  fastboot flash vendor_boot_a stock_vendor_boot_a.img"
+echo "  fastboot reboot"

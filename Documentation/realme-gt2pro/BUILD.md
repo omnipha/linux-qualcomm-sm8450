@@ -43,14 +43,38 @@ Include [`gadget-setup.sh`](gadget-setup.sh) (and [`initramfs-init.example`](ini
 
 See [USB-GADGET.md](USB-GADGET.md) for initramfs hook/integration details, `gadget_net=ecm|rndis` overrides, and the full host-side `/dev/ttyACM0` console and SSH verification steps.
 
-## 4. Packaging (`boot.img` / `vendor_boot.img`, Android Boot Image v4)
+## 4. Reproducible Build Script & Packaging (`boot.img` / `vendor_boot.img`, Header v4)
+
+Use [`build-gt2pro.sh`](../../build-gt2pro.sh) from the repository root to build `Image`, `Image.gz`, `sm8450-realme-gt2pro.dtb`, `boot.img`, and `vendor_boot.img` reproducibly into `out/dist/` (with `SHA256SUMS`):
+
+```sh
+./build-gt2pro.sh
+# Optional: supply an arm64 busybox or custom initramfs / vendor ramdisk
+BUSYBOX=/path/to/aarch64-busybox ./build-gt2pro.sh
+INITRAMFS=/path/to/initramfs.cpio.gz VENDOR_RAMDISK=/path/to/vendor_ramdisk.cpio.gz ./build-gt2pro.sh
+```
+
+`build-gt2pro.sh` pins `SOURCE_DATE_EPOCH`, `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION=1`, `KBUILD_BUILD_USER=omnipha`, `KBUILD_BUILD_HOST=sm8450`, `LC_ALL=C`, `TZ=UTC0`, `cpio --reproducible`, and `gzip -n -9` so repeated runs against the same inputs yield identical SHA-256 checksums. All outputs stay inside git-ignored `out/` (`out/dist/`).
 
 SM8450 (`taro`, Android 12+ firmware) uses the split `boot` + `vendor_boot` v4 layout (4096-byte pages):
 
 - `boot.img` (header v4): `Image.gz` + generic/initramfs ramdisk + `--cmdline` (including `console=ttyGS0`)
-- `vendor_boot.img` (header v4): `sm8450-realme-gt2pro.dtb` + vendor ramdisk (if used) + `--vendor_cmdline "console=ttyGS0"`
+- `vendor_boot.img` (header v4): `sm8450-realme-gt2pro.dtb` + vendor ramdisk + `--vendor_cmdline "console=ttyGS0"` + explicit load addresses
 
-Example packaging with `mkbootimg`:
+Derived `mkbootimg` parameters (and their reference-tree sources):
+
+| Parameter | Value | Reference Source |
+|---|---|---|
+| `--header_version` | `4` | `lineageos-realmegt2pro/source/patches/lineage-23.2/0001-remove-stale-vintf-conflict.patch` (`BoardConfigCommon.mk`: `BOARD_BOOT_HEADER_VERSION := 4`), `lineageos-realmegt2pro/release.json` & `INSTALL.md`, `test_bootimg.py` |
+| `--pagesize` | `4096` | `lineageos-realmegt2pro/source/lineage-24.0/tools/bootimg/bootimage.py` (`BOOT_IMAGE_HEADER_V3_PAGESIZE = 4096`), `test_bootimg.py`, `pmaports-mirror` OnePlus SM8250 `deviceinfo` |
+| `--base` | `0x00000000` | `lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py` (`build_vendor_boot_v4` unshifted addresses), `pmaports-mirror` OnePlus SM8250 `deviceinfo` (must be explicit because `mkbootimg` defaults to `0x10000000`) |
+| `--kernel_offset` | `0x00008000` | `test_bootimg.py` (`kernel_addr = 0x8000`), `pmaports-mirror` OnePlus SM8250 `deviceinfo` |
+| `--ramdisk_offset` | `0x01000000` | `test_bootimg.py` (`ramdisk_addr = 0x1000000`), `pmaports-mirror` OnePlus SM8250 `deviceinfo` |
+| `--tags_offset` | `0x00000100` | `test_bootimg.py` (`tags_addr = 0x100`), `pmaports-mirror` OnePlus SM8250 `deviceinfo` |
+| `--dtb_offset` | `0x01f00000` | `test_bootimg.py` (`dtb_addr = 0x1F00000`), `pmaports-mirror` OnePlus SM8250 `deviceinfo` |
+| `--dtb` | `out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb` | Placed in `vendor_boot.img` per Android Boot Image v4 (`bootimage.py`) |
+
+Equivalent manual `mkbootimg` commands:
 
 ```sh
 mkbootimg \
@@ -63,6 +87,11 @@ mkbootimg \
 mkbootimg \
   --header_version 4 \
   --pagesize 4096 \
+  --base 0x00000000 \
+  --kernel_offset 0x00008000 \
+  --ramdisk_offset 0x01000000 \
+  --tags_offset 0x00000100 \
+  --dtb_offset 0x01f00000 \
   --dtb out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb \
   --vendor_cmdline "console=ttyGS0" \
   --vendor_ramdisk vendor_ramdisk.cpio.gz \
