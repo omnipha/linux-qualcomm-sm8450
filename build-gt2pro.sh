@@ -381,8 +381,9 @@ mkdir -p /proc /sys /dev /dev/pts /run /tmp /root
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts
+mkdir -p /dev/pts /sys/fs/pstore
 mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
 
 log_msg() {
 	echo "$*" > /dev/kmsg 2>/dev/null || true

@@ -41,12 +41,15 @@ make O=out ARCH=arm64 LLVM=1 dtbs
 
 - **Visible display console**: `CONFIG_DRM_SIMPLEDRM=y`, `CONFIG_SYSFB_SIMPLEFB=y`, `CONFIG_DRM_CLIENT_LIB=y`, `CONFIG_DRM_CLIENT_SELECTION=y`, `CONFIG_DRM_GEM_SHMEM_HELPER=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y`, `CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_VT=y`, `CONFIG_VT_CONSOLE=y`, `CONFIG_LOGO=y`, `CONFIG_FONT_8x8=y`, `CONFIG_FONT_8x16=y`.
 - **Serial UART**: `CONFIG_SERIAL_QCOM_GENI=y`, `CONFIG_SERIAL_QCOM_GENI_CONSOLE=y`.
-- **USB gadget serial console and Ethernet**: `CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`.
+- **USB gadget serial console and Ethernet**: `CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3=y`, `CONFIG_USB_DWC3_DUAL_ROLE=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`.
+- **Persistent crash logging (`pstore` / `ramoops`)**: `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y`, `CONFIG_PSTORE_PMSG=y`, `# CONFIG_PSTORE_COMPRESS is not set` (uncompressed plain-text logs).
 - **Default cmdline (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`)**:
   `earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused`
 
 In `sm8450-realme-gt2pro.dts`:
 
+- `/memory` replaces the inherited `sm8450.dtsi` `memory@a0000000` node (`/delete-node/ memory@a0000000;`) with `reg = <0x0 0x0 0x0 0x0>` (matching the stock DTB), so Qualcomm ABL populates the real physical RAM base (`0x80000000`) and size rather than misaligning RAM above the `0x80000000..0x9f500000` firmware reserved regions.
+- `/reserved-memory/ramoops@e0000000` (`reg = <0x0 0xe0000000 0x0 0x280000>`, `record-size = <0x40000>`, `console-size = <0x40000>`, `pmsg-size = <0x200000>`, `mem-type = <0x02>`) captures oops/panic kmsg dumps and live console output across warm reboots; `/delete-node/ &qheebsp_reserved_mem;` frees `0xe0000000` (which has size `0` in the stock RMX3300 DTB).
 - `/reserved-memory/splash_region` (`0xb8000000`, size `0x2b00000`, `label = "cont_splash_region"`, `no-map`) matches downstream `waipio-sde-display.dtsi` and instructs Qualcomm ABL to keep the display pipeline powered across kernel handoff.
 - `/chosen/framebuffer@b8000000` (`compatible = "simple-framebuffer"`, `1080x2412`, stride `4320`, `format = "a8r8g8b8"`) exposes the bootloader-initialized splash framebuffer (matching downstream `dsi-panel-oplus21631-samsung-1440-3216-dsc-cmd-t0.dtsi` default `cell-index = <0>` timing `timing@fhd_sdc_120`).
 - `/chosen/stdout-path = "serial0:115200n8"` (`serial0 = &uart7` at `0x99c000`, matching stock `/soc/qcom,qup_uart@99c000:115200n8`) and `/chosen/bootargs` enables `ttyMSM0`, `ttyGS0`, and `tty0` (with `earlycon=tty0`, `clk_ignore_unused`, and `pd_ignore_unused` so unused GCC display clocks and `MMCX` are not gated off while `simpledrm` scans out).
@@ -161,12 +164,32 @@ Before any write:
      The realme splash logo remains lit (preserved by `/reserved-memory/splash_region`) until `simpledrm` binds to `/chosen/framebuffer@b8000000` (`1080x2412`), then Tux logo(s) and white-on-black Linux `7.3.0` kernel `printk` boot messages scroll on the panel (`[    0.000000] Booting Linux...` through driver probing and `initramfs:` status lines).
    - **If the kernel reaches `/init`:**
      Look for `initramfs: mounted /proc /sys /dev /dev/pts` and either `initramfs: usb gadget bound OK` + `initramfs: starting shell on /dev/ttyGS0` (followed by `/dev/ttyACM*` `1d6b:0104` appearing on the host, see [USB-GADGET.md](USB-GADGET.md)) or `initramfs: gadget-setup failed ...` with an interactive BusyBox shell on `/dev/tty0`.
-   - **If the kernel fails mid-boot:**
-     With `CONFIG_PANIC_TIMEOUT=0`, a kernel panic or oops halts on screen so you can photograph/read the last `Call trace:` / `Kernel panic` lines directly off the panel.
+   - **If the kernel fails mid-boot or reboots before `/dev/ttyACM0` comes up:**
+     With `CONFIG_PANIC_TIMEOUT=0`, a kernel panic or oops halts on screen so you can photograph/read the last `Call trace:` / `Kernel panic` lines directly off the panel (`console=tty0`). If the device resets (or after a manual power-cycle into a working boot), the panic and console buffers are preserved in `ramoops` (`0xe0000000`).
    - **If the screen still stays stuck on the realme logo and reboot-loops without text:**
-     That indicates the failure happens before `simpledrm` / `fbcon` initializes (either inside ABL before kernel entry or very early in kernel startup prior to `arch_initcall_sync`). Recover to stock via step 5 and capture the exact timing (seconds on realme logo before reboot).
+     That indicates the failure happens before `simpledrm` / `fbcon` initializes (either inside ABL before kernel entry or very early in kernel startup prior to `arch_initcall_sync`). Recover to stock via step 6 and capture the exact timing (seconds on realme logo before reboot).
 
-5. **Verified Recovery Path (restore stock Android 12 `boot` and `vendor_boot`):**
+5. **Reading a saved `pstore` / `ramoops` log after a panic:**
+
+   The packaged BusyBox initramfs automatically mounts `pstore` at `/sys/fs/pstore`. If the kernel panicked on the previous boot and rebooted into the mainline initramfs shell (over `/dev/ttyACM0` or `/dev/tty0`), inspect the preserved records directly:
+
+   ```sh
+   ls -la /sys/fs/pstore
+   cat /sys/fs/pstore/dmesg-ramoops-*
+   cat /sys/fs/pstore/console-ramoops-*
+   ```
+
+   If `pstore` is not yet mounted (for example in a custom ramdisk or after restoring stock Android 12 with `adb shell`), mount it manually and read the plain-text dumps:
+
+   ```sh
+   mount -t pstore pstore /sys/fs/pstore
+   ls -la /sys/fs/pstore
+   cat /sys/fs/pstore/dmesg-ramoops-* /sys/fs/pstore/console-ramoops-*
+   ```
+
+   Note that on the stock Android 12 kernel (`ramoops` placed dynamically via `alloc-ranges`), `pstore` will only see a fixed `0xe0000000` dump if the stock kernel is passed `ramoops.mem_address=0xe0000000` or if the mainline kernel itself boots past `postcore_initcall` (`ramoops_init`). Clear consumed crash files with `rm /sys/fs/pstore/*` once copied.
+
+6. **Verified Recovery Path (restore stock Android 12 `boot` and `vendor_boot`):**
 
    The original `boot` and `vendor_boot` partition images are preserved in the untouched CN OTA package at `~/mb009-build/cn/RMX3300_11_A_OTA_0250_all_CN.zip` (and its extracted `~/mb009-build/cn/payload.bin`). Because `xbl`, `xbl_config`, and `abl` are never touched or relocked, bootloader `fastboot` remains reachable to restore stock images at any time:
 
