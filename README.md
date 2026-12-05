@@ -18,7 +18,7 @@ The table lists every device tree in this tree, using the real `model` property 
 
 | Device tree | Model | DT present | Measured |
 |---|---|---|---|
-| (none yet — first bring-up in progress) | | | |
+| [sm8450-realme-gt2pro.dts](arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts) | `realme GT 2 Pro (RE547F, RMX3300/RMX3301)` | Yes | Not yet booted or measured by Omnipha |
 
 SoC facts (measured on the realme GT 2 Pro via adb, 2026-12-05):
 
@@ -31,6 +31,20 @@ SoC facts (measured on the realme GT 2 Pro via adb, 2026-12-05):
 ## Status
 
 No device status document yet; first boot attempt pending. This section and `Documentation/<device>/STATUS.md` will be filled with measured results only (model, kernel version, commit, date) — never untested claims.
+
+## Build and Flash Path
+
+Build with `omnipha_sm8450_defconfig` (`LLVM=1`):
+
+```sh
+make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 omnipha_sm8450_defconfig
+make O=out ARCH=arm64 LLVM=1 olddefconfig
+make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 Image.gz modules dtbs
+```
+
+Outputs include `out/arch/arm64/boot/Image.gz` and `out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb`. The config enables built-in USB gadget serial console (`CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_DWC3_QCOM=y`) with `console=ttyGS0` so kernel `printk` is routed over USB-C as `/dev/ttyACM*` on the host.
+
+See [Documentation/realme-gt2pro/BUILD.md](Documentation/realme-gt2pro/BUILD.md) for full prerequisites, Android Boot Image v4 (`boot.img` / `vendor_boot.img`) packaging, guarded-partition rules, and the owner fastboot flash/restore path.
 
 ## Related
 
