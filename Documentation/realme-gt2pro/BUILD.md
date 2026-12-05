@@ -33,17 +33,15 @@ To build only the device trees:
 make O=out ARCH=arm64 LLVM=1 dtbs
 ```
 
-## 3. USB Gadget Serial Console (`console=ttyGS0`)
+## 3. USB Gadget Serial Console and Network (`console=ttyGS0` + RNDIS/ECM)
 
-`omnipha_sm8450_defconfig` enables built-in USB gadget serial console support (`CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`) and sets `CONFIG_CMDLINE="console=ttyGS0"` (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`).
+`omnipha_sm8450_defconfig` enables built-in USB gadget serial console and Ethernet support (`CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`) and sets `CONFIG_CMDLINE="console=ttyGS0"` (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`).
 
 In `sm8450-realme-gt2pro.dts`, `usb_1` (`0xa600000`) is configured in USB 2.0 peripheral mode (`dr_mode = "peripheral"`) and `/chosen/bootargs` defaults to `"console=ttyGS0"`.
 
-When the initramfs binds a USB CDC-ACM function via configfs (e.g. `acm.usb0` attached to UDC `a600000.usb`, optionally alongside `ecm.usb0`/`rndis.usb0`/`ncm.usb0`), or loads `g_serial`/`g_cdc`, the kernel registers `ttyGS0` as a console with `CON_PRINTBUFFER` and replays `printk` output over USB-C. On the Linux host, attach a serial terminal to the resulting `/dev/ttyACM*` device:
+Include [`gadget-setup.sh`](gadget-setup.sh) (and [`initramfs-init.example`](initramfs-init.example) for a minimal BusyBox ramdisk) in `initramfs.cpio.gz` so the initramfs mounts configfs and binds `acm.usb0` (`ttyGS0`) + `rndis.usb0`/`ecm.usb0` (`usb0`) to `a600000.usb` automatically at boot. Once bound, the kernel replays `printk` (`CON_PRINTBUFFER`) over USB-C and exposes `/dev/ttyACM*` plus the USB Ethernet link (`usb0` / `enx*`) on the Linux host.
 
-```sh
-picocom -b 115200 /dev/ttyACM0
-```
+See [USB-GADGET.md](USB-GADGET.md) for initramfs hook/integration details, `gadget_net=ecm|rndis` overrides, and the full host-side `/dev/ttyACM0` console and SSH verification steps.
 
 ## 4. Packaging (`boot.img` / `vendor_boot.img`, Android Boot Image v4)
 

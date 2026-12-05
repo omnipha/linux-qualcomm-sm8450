@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Example minimal BusyBox initramfs /init for realme GT 2 Pro (SM8450) bring-up.
+# Packaged into initramfs.cpio.gz alongside /sbin/gadget-setup.sh for boot.img.
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+mkdir -p /proc /sys /dev /dev/pts /run /tmp
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+
+# Configure and bind USB-C gadget (ttyGS0 console + usb0 RNDIS/ECM).
+/sbin/gadget-setup.sh || echo "init: gadget-setup failed" >&2
+
+# Optional: start an SSH daemon (e.g. dropbear) over usb0 if installed in initramfs.
+if command -v dropbear >/dev/null 2>&1; then
+	mkdir -p /etc/dropbear
+	dropbear -R -B -p 172.16.42.1:22 || true
+fi
+
+# Hand off interactive console on /dev/ttyGS0 if available, else fallback shell.
+if [ -c /dev/ttyGS0 ]; then
+	while :; do
+		setsid sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || sleep 1
+	done
+fi
+
+exec /bin/sh

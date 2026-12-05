@@ -42,9 +42,9 @@ make O=out ARCH=arm64 LLVM=1 olddefconfig
 make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 Image.gz modules dtbs
 ```
 
-Outputs include `out/arch/arm64/boot/Image.gz` and `out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb`. The config enables built-in USB gadget serial console (`CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_DWC3_QCOM=y`) with `console=ttyGS0` so kernel `printk` is routed over USB-C as `/dev/ttyACM*` on the host.
+Outputs include `out/arch/arm64/boot/Image.gz` and `out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb`. The config enables built-in USB gadget serial console and networking (`CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_DWC3_QCOM=y`) with `console=ttyGS0` so kernel `printk` and SSH over USB-C can be brought up via `/dev/ttyACM*` and `usb0` on the host.
 
-See [Documentation/realme-gt2pro/BUILD.md](Documentation/realme-gt2pro/BUILD.md) for full prerequisites, Android Boot Image v4 (`boot.img` / `vendor_boot.img`) packaging, guarded-partition rules, and the owner fastboot flash/restore path.
+See [Documentation/realme-gt2pro/BUILD.md](Documentation/realme-gt2pro/BUILD.md) for full prerequisites, Android Boot Image v4 (`boot.img` / `vendor_boot.img`) packaging, guarded-partition rules, and the owner fastboot flash/restore path, and [Documentation/realme-gt2pro/USB-GADGET.md](Documentation/realme-gt2pro/USB-GADGET.md) for the initramfs gadget setup script (`gadget-setup.sh`) and host-side console/SSH verification.
 
 ## Related
 
