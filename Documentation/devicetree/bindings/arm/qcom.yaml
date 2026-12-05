@@ -1124,6 +1124,7 @@ properties:
           - enum:
               - qcom,sm8450-hdk
               - qcom,sm8450-qrd
+              - realme,gt2pro
               - samsung,r0q
               - sony,pdx223
               - sony,pdx224
