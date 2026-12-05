@@ -38,13 +38,30 @@
 	compatible = "realme,gt2pro", "qcom,sm8450";
 	chassis-type = "handset";
 
+	/* Match stock A12 base DT (/tmp/stock.dts) so Qualcomm ABL always selects this DTB. */
+	qcom,msm-id = <0x1c9 0x20000>;
+	qcom,board-id = <0 0>;
+
 	aliases {
 		serial0 = &uart7;
 	};
 
 	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
 		stdout-path = "serial0:115200n8";
-		bootargs = "console=ttyGS0";
+		bootargs = "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused";
+
+		framebuffer0: framebuffer@b8000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xb8000000 0x0 0x2b00000>;
+			width = <1080>;
+			height = <2412>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+		};
 	};
 
 	gpio-keys {
@@ -72,6 +89,23 @@
 
 		regulator-always-on;
 		regulator-boot-on;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * Qualcomm ABL only keeps the display hardware enabled when this
+		 * reserved-memory node is named 'splash_region' (verified in
+		 * downstream waipio-sde-display.dtsi: 0xb8000000, size 0x2b00000).
+		 */
+		splash_memory: splash_region {
+			reg = <0x0 0xb8000000 0x0 0x2b00000>;
+			label = "cont_splash_region";
+			no-map;
+		};
 	};
 };
 

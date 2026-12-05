@@ -51,9 +51,13 @@
 #       * lineageos-realmegt2pro/source/lineage-24.0/tools/tests/test_bootimg.py (dtb_addr = 0x1F00000)
 #       * pmaports-mirror/device/testing/device-oneplus-instantnoodlep/deviceinfo
 #         (deviceinfo_flash_offset_dtb="0x01f00000")
-#   - --cmdline "console=ttyGS0 earlycon" / --vendor_cmdline "console=ttyGS0":
-#       * arch/arm64/configs/omnipha_sm8450_defconfig (CONFIG_CMDLINE="console=ttyGS0")
-#       * arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts (/chosen/bootargs = "console=ttyGS0")
+#   - Image (uncompressed) in boot.img:
+#       * Verified against stock boot_a_A12.img (Linux kernel ARM64 boot executable Image,
+#         little-endian, 4K pages; header v4 expects uncompressed Image, not Image.gz)
+#   - --cmdline / --vendor_cmdline:
+#       * earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused
+#       * arch/arm64/configs/omnipha_sm8450_defconfig (CONFIG_CMDLINE)
+#       * arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts (/chosen/bootargs)
 #       * Documentation/realme-gt2pro/BUILD.md
 #
 # Owner-only flash and recovery path (NEVER invoked by this script):
@@ -107,8 +111,9 @@ JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
 BUSYBOX="${BUSYBOX:-}"
-CMDLINE="${CMDLINE:-console=ttyGS0 earlycon}"
-VENDOR_CMDLINE="${VENDOR_CMDLINE:-console=ttyGS0}"
+DEFAULT_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused"
+CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
+VENDOR_CMDLINE="${VENDOR_CMDLINE:-${DEFAULT_CMDLINE}}"
 
 CLEAN_BUILD=0
 SKIP_KERNEL=0
@@ -379,8 +384,21 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 
+log_msg() {
+	echo "$*" > /dev/kmsg 2>/dev/null || true
+	if [ -c /dev/tty0 ]; then
+		echo "$*" > /dev/tty0 2>/dev/null || true
+	fi
+}
+
+log_msg "initramfs: mounted /proc /sys /dev /dev/pts"
+
 # Configure and bind USB-C composite gadget (ttyGS0 console + usb0 RNDIS/ECM).
-/sbin/gadget-setup.sh || echo "init: gadget-setup failed" >&2
+if /sbin/gadget-setup.sh; then
+	log_msg "initramfs: usb gadget bound OK"
+else
+	log_msg "initramfs: gadget-setup failed (no UDC or configfs error)"
+fi
 
 # Optional: start an SSH daemon if dropbear is installed in a custom initramfs.
 if command -v dropbear >/dev/null 2>&1; then
@@ -395,14 +413,25 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	waited=$((waited + 1))
 done
 
-# Drop to an interactive shell on /dev/ttyGS0 if available, else fallback shell.
+# Drop to an interactive shell on /dev/ttyGS0 if available, else keep display/console alive.
 if [ -c /dev/ttyGS0 ]; then
+	log_msg "initramfs: starting shell on /dev/ttyGS0"
 	while :; do
 		setsid /bin/sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || sleep 1
 	done
 fi
 
-exec /bin/sh
+log_msg "initramfs: /dev/ttyGS0 unavailable; falling back to /dev/tty0 shell"
+if [ -c /dev/tty0 ]; then
+	while :; do
+		setsid /bin/sh -c 'exec /bin/sh </dev/tty0 >/dev/tty0 2>&1' || sleep 5
+	done
+fi
+
+# Never exit PID 1 (prevents 'Attempted to kill init!' panic).
+while :; do
+	sleep 60
+done
 EOF
 	chmod 0755 "${stage}/init"
 
@@ -455,9 +484,11 @@ verify_images() {
 	grep -qx "boot image header version: ${BOOT_HEADER_VERSION}" "${v_boot}/info.txt" || {
 		echo "ERROR: boot.img header version is not ${BOOT_HEADER_VERSION}" >&2; exit 1;
 	}
-	grep -q "command line args: .*console=ttyGS0" "${v_boot}/info.txt" || {
-		echo "ERROR: boot.img cmdline missing console=ttyGS0" >&2; exit 1;
-	}
+	for tok in earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused; do
+		grep -q "command line args: .*${tok}" "${v_boot}/info.txt" || {
+			echo "ERROR: boot.img cmdline missing ${tok}" >&2; exit 1;
+		}
+	done
 	cmp -s "${expected_kernel}" "${v_boot}/kernel" || {
 		echo "ERROR: unpacked boot.img kernel does not match ${expected_kernel}" >&2; exit 1;
 	}
@@ -504,9 +535,11 @@ verify_images() {
 	grep -qx "dtb address: 0x0000000001f00000" "${v_vboot}/info.txt" || {
 		echo "ERROR: vendor_boot.img dtb load address mismatch" >&2; exit 1;
 	}
-	grep -q "vendor command line args: .*console=ttyGS0" "${v_vboot}/info.txt" || {
-		echo "ERROR: vendor_boot.img vendor_cmdline missing console=ttyGS0" >&2; exit 1;
-	}
+	for tok in earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused; do
+		grep -q "vendor command line args: .*${tok}" "${v_vboot}/info.txt" || {
+			echo "ERROR: vendor_boot.img vendor_cmdline missing ${tok}" >&2; exit 1;
+		}
+	done
 	cmp -s "${expected_dtb}" "${v_vboot}/dtb" || {
 		echo "ERROR: unpacked vendor_boot.img dtb does not match ${expected_dtb}" >&2; exit 1;
 	}
@@ -559,7 +592,7 @@ prepare_vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz"
 
 mkbootimg \
 	--header_version "${BOOT_HEADER_VERSION}" \
-	--kernel "${DIST_DIR}/Image.gz" \
+	--kernel "${DIST_DIR}/Image" \
 	--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
 	--cmdline "${CMDLINE}" \
 	--output "${DIST_DIR}/boot.img"
@@ -578,7 +611,7 @@ mkbootimg \
 	--vendor_boot "${DIST_DIR}/vendor_boot.img"
 
 verify_images "${DIST_DIR}/boot.img" "${DIST_DIR}/vendor_boot.img" \
-	"${DIST_DIR}/Image.gz" "${DIST_DIR}/${DTB_BASENAME}"
+	"${DIST_DIR}/Image" "${DIST_DIR}/${DTB_BASENAME}"
 
 (
 	cd "${DIST_DIR}"

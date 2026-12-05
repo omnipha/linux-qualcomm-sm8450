@@ -35,11 +35,22 @@ To build only the device trees:
 make O=out ARCH=arm64 LLVM=1 dtbs
 ```
 
-## 3. USB Gadget Serial Console and Network (`console=ttyGS0` + RNDIS/ECM)
+## 3. Consoles: Visible Display (`simpledrm` + `tty0`), UART (`ttyMSM0`), and USB Gadget (`ttyGS0`)
 
-`omnipha_sm8450_defconfig` enables built-in USB gadget serial console and Ethernet support (`CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`) and sets `CONFIG_CMDLINE="console=ttyGS0"` (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`).
+`omnipha_sm8450_defconfig` enables:
 
-In `sm8450-realme-gt2pro.dts`, `usb_1` (`0xa600000`) is configured in USB 2.0 peripheral mode (`dr_mode = "peripheral"`) and `/chosen/bootargs` defaults to `"console=ttyGS0"`.
+- **Visible display console**: `CONFIG_DRM_SIMPLEDRM=y`, `CONFIG_SYSFB_SIMPLEFB=y`, `CONFIG_DRM_CLIENT_LIB=y`, `CONFIG_DRM_CLIENT_SELECTION=y`, `CONFIG_DRM_GEM_SHMEM_HELPER=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y`, `CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_VT=y`, `CONFIG_VT_CONSOLE=y`, `CONFIG_LOGO=y`, `CONFIG_FONT_8x8=y`, `CONFIG_FONT_8x16=y`.
+- **Serial UART**: `CONFIG_SERIAL_QCOM_GENI=y`, `CONFIG_SERIAL_QCOM_GENI_CONSOLE=y`.
+- **USB gadget serial console and Ethernet**: `CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`.
+- **Default cmdline (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`)**:
+  `earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused`
+
+In `sm8450-realme-gt2pro.dts`:
+
+- `/reserved-memory/splash_region` (`0xb8000000`, size `0x2b00000`, `label = "cont_splash_region"`, `no-map`) matches downstream `waipio-sde-display.dtsi` and instructs Qualcomm ABL to keep the display pipeline powered across kernel handoff.
+- `/chosen/framebuffer@b8000000` (`compatible = "simple-framebuffer"`, `1080x2412`, stride `4320`, `format = "a8r8g8b8"`) exposes the bootloader-initialized splash framebuffer (matching downstream `dsi-panel-oplus21631-samsung-1440-3216-dsc-cmd-t0.dtsi` default `cell-index = <0>` timing `timing@fhd_sdc_120`).
+- `/chosen/stdout-path = "serial0:115200n8"` (`serial0 = &uart7` at `0x99c000`, matching stock `/soc/qcom,qup_uart@99c000:115200n8`) and `/chosen/bootargs` enables `ttyMSM0`, `ttyGS0`, and `tty0` (with `earlycon=tty0`, `clk_ignore_unused`, and `pd_ignore_unused` so unused GCC display clocks and `MMCX` are not gated off while `simpledrm` scans out).
+- `usb_1` (`0xa600000`) is configured in USB 2.0 peripheral mode (`dr_mode = "peripheral"`).
 
 Include [`gadget-setup.sh`](gadget-setup.sh) (and [`initramfs-init.example`](initramfs-init.example) for a minimal BusyBox ramdisk) in `initramfs.cpio.gz` so the initramfs mounts configfs and binds `acm.usb0` (`ttyGS0`) + `rndis.usb0`/`ecm.usb0` (`usb0`) to `a600000.usb` automatically at boot. Once bound, the kernel replays `printk` (`CON_PRINTBUFFER`) over USB-C and exposes `/dev/ttyACM*` plus the USB Ethernet link (`usb0` / `enx*`) on the Linux host.
 
@@ -72,8 +83,8 @@ file usr/bin/busybox   # ELF 64-bit LSB executable, ARM aarch64, statically link
 
 SM8450 (`taro`, Android 12+ firmware) uses the split `boot` + `vendor_boot` v4 layout (4096-byte pages):
 
-- `boot.img` (header v4): `Image.gz` + generic/initramfs ramdisk + `--cmdline` (including `console=ttyGS0`)
-- `vendor_boot.img` (header v4): `sm8450-realme-gt2pro.dtb` + vendor ramdisk + `--vendor_cmdline "console=ttyGS0"` + explicit load addresses
+- `boot.img` (header v4): uncompressed `Image` (matching stock `boot_a_A12.img`, which ships an uncompressed ARM64 `Image`) + generic/initramfs ramdisk + `--cmdline`
+- `vendor_boot.img` (header v4): `sm8450-realme-gt2pro.dtb` + vendor ramdisk + `--vendor_cmdline` + explicit load addresses
 
 Derived `mkbootimg` parameters (and their reference-tree sources):
 
@@ -93,9 +104,9 @@ Equivalent manual `mkbootimg` commands:
 ```sh
 mkbootimg \
   --header_version 4 \
-  --kernel out/arch/arm64/boot/Image.gz \
+  --kernel out/arch/arm64/boot/Image \
   --ramdisk initramfs.cpio.gz \
-  --cmdline "console=ttyGS0 earlycon" \
+  --cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused" \
   --output boot.img
 
 mkbootimg \
@@ -107,16 +118,16 @@ mkbootimg \
   --tags_offset 0x00000100 \
   --dtb_offset 0x01f00000 \
   --dtb out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb \
-  --vendor_cmdline "console=ttyGS0" \
+  --vendor_cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused" \
   --vendor_ramdisk vendor_ramdisk.cpio.gz \
   --vendor_boot vendor_boot.img
 ```
 
-If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.gz`. Keep `cmdline` consistent with your root/initramfs setup (`console=ttyGS0` must be preserved so kernel `printk` routes to the USB gadget serial console).
+If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.gz`. Keep `cmdline` consistent with your root/initramfs setup (`console=tty0` and `console=ttyGS0` must be preserved so kernel `printk` routes to both the panel framebuffer console and the USB gadget serial console).
 
 ## 5. Owner Flash and Verified Recovery Path (Unlocked Bootloader)
 
-On SM8450 (`taro`, Android Boot Image v4), `boot.img` contains the compressed kernel (`Image.gz`) and `initramfs.cpio.gz`, while `vendor_boot.img` contains the device tree (`sm8450-realme-gt2pro.dtb`). The bootloader loads the DTB from `vendor_boot.img`, so a plain `fastboot boot boot.img` pairs the mainline kernel with the stock `vendor_boot` DTB and **cannot** boot the mainline kernel. Both `boot.img` and `vendor_boot.img` must be flashed together to the active slot; the bootloader itself (`xbl`, `xbl_config`, `abl`, `devcfg`) is left completely untouched.
+On SM8450 (`taro`, Android Boot Image v4), `boot.img` contains the uncompressed kernel (`Image`) and `initramfs.cpio.gz`, while `vendor_boot.img` contains the device tree (`sm8450-realme-gt2pro.dtb`). The bootloader loads the DTB from `vendor_boot.img`, so a plain `fastboot boot boot.img` pairs the mainline kernel with the stock `vendor_boot` DTB and **cannot** boot the mainline kernel. Both `boot.img` and `vendor_boot.img` must be flashed together to the active slot; the bootloader itself (`xbl`, `xbl_config`, `abl`, `devcfg`) is left completely untouched.
 
 Before any write:
 
@@ -144,7 +155,16 @@ Before any write:
 
    (Or target the slot explicitly per `fastboot getvar current-slot`, e.g. `fastboot flash boot_a out/dist/boot.img` and `fastboot flash vendor_boot_a out/dist/vendor_boot.img`.)
 
-4. Observe the host for `/dev/ttyACM*` (`1d6b:0104`) enumeration over USB-C and capture `printk` + BusyBox shell output on `/dev/ttyGS0` (see [USB-GADGET.md](USB-GADGET.md)).
+4. **What to look for on the device screen and USB-C host after `fastboot reboot`:**
+
+   - **Expected visible display console (`simpledrm` + `fbcon` on `/dev/tty0`):**
+     The realme splash logo remains lit (preserved by `/reserved-memory/splash_region`) until `simpledrm` binds to `/chosen/framebuffer@b8000000` (`1080x2412`), then Tux logo(s) and white-on-black Linux `7.3.0` kernel `printk` boot messages scroll on the panel (`[    0.000000] Booting Linux...` through driver probing and `initramfs:` status lines).
+   - **If the kernel reaches `/init`:**
+     Look for `initramfs: mounted /proc /sys /dev /dev/pts` and either `initramfs: usb gadget bound OK` + `initramfs: starting shell on /dev/ttyGS0` (followed by `/dev/ttyACM*` `1d6b:0104` appearing on the host, see [USB-GADGET.md](USB-GADGET.md)) or `initramfs: gadget-setup failed ...` with an interactive BusyBox shell on `/dev/tty0`.
+   - **If the kernel fails mid-boot:**
+     With `CONFIG_PANIC_TIMEOUT=0`, a kernel panic or oops halts on screen so you can photograph/read the last `Call trace:` / `Kernel panic` lines directly off the panel.
+   - **If the screen still stays stuck on the realme logo and reboot-loops without text:**
+     That indicates the failure happens before `simpledrm` / `fbcon` initializes (either inside ABL before kernel entry or very early in kernel startup prior to `arch_initcall_sync`). Recover to stock via step 5 and capture the exact timing (seconds on realme logo before reboot).
 
 5. **Verified Recovery Path (restore stock Android 12 `boot` and `vendor_boot`):**
 
