@@ -12,6 +12,8 @@ Host build tools (Ubuntu/Debian):
 - `clang`, `lld`, `llvm` (`LLVM=1` build)
 - `flex`, `bison`, `bc`, `libssl-dev`, `libelf-dev`, `pahole`, `python3`, `device-tree-compiler` (`dtc`)
 - `mkbootimg` (for Android Boot Image v4 packaging) and `android-sdk-platform-tools` (`adb`, `fastboot`)
+- `binutils` (`ar`), `tar`, `gzip`, `cpio`, `file`, and `apt` multi-arch `arm64` enabled (`dpkg --add-architecture arm64`) for reproducible `busybox-static:arm64` extraction
+- `payload_dumper` (for extracting stock `boot.img` and `vendor_boot.img` from OTA `payload.bin` during recovery)
 
 ## 2. Build the Kernel, Modules, and Device Trees
 
@@ -49,9 +51,21 @@ Use [`build-gt2pro.sh`](../../build-gt2pro.sh) from the repository root to build
 
 ```sh
 ./build-gt2pro.sh
-# Optional: supply an arm64 busybox or custom initramfs / vendor ramdisk
+# Optional: supply an explicit arm64 static busybox or custom initramfs / vendor ramdisk
 BUSYBOX=/path/to/aarch64-busybox ./build-gt2pro.sh
 INITRAMFS=/path/to/initramfs.cpio.gz VENDOR_RAMDISK=/path/to/vendor_ramdisk.cpio.gz ./build-gt2pro.sh
+```
+
+By default, `build-gt2pro.sh` packages a runnable POSIX `/init` alongside [`gadget-setup.sh`](gadget-setup.sh) (`/sbin/gadget-setup.sh`) and a static `aarch64` BusyBox (`/bin/busybox` with `/bin/sh -> busybox` and symlinks for `mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.). [`initramfs-init.example`](initramfs-init.example) remains in the documentation as a minimal reference example.
+
+To fetch the static `aarch64` BusyBox binary reproducibly (Ubuntu `busybox-static:arm64` `1:1.37.0-7ubuntu1`, ~1.98 MB; `build-gt2pro.sh` automates this into `out/tools/busybox-aarch64` when `BUSYBOX` is unset):
+
+```sh
+mkdir -p /tmp/busybox-arm64 && cd /tmp/busybox-arm64
+apt-get download busybox-static:arm64
+ar x busybox-static_*_arm64.deb
+tar -xf data.tar.* ./usr/bin/busybox
+file usr/bin/busybox   # ELF 64-bit LSB executable, ARM aarch64, statically linked
 ```
 
 `build-gt2pro.sh` pins `SOURCE_DATE_EPOCH`, `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION=1`, `KBUILD_BUILD_USER=omnipha`, `KBUILD_BUILD_HOST=sm8450`, `LC_ALL=C`, `TZ=UTC0`, `cpio --reproducible`, and `gzip -n -9` so repeated runs against the same inputs yield identical SHA-256 checksums. All outputs stay inside git-ignored `out/` (`out/dist/`).
@@ -100,7 +114,9 @@ mkbootimg \
 
 If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.gz`. Keep `cmdline` consistent with your root/initramfs setup (`console=ttyGS0` must be preserved so kernel `printk` routes to the USB gadget serial console).
 
-## 5. Owner Flash / Boot Procedure (Unlocked Bootloader)
+## 5. Owner Flash and Verified Recovery Path (Unlocked Bootloader)
+
+On SM8450 (`taro`, Android Boot Image v4), `boot.img` contains the compressed kernel (`Image.gz`) and `initramfs.cpio.gz`, while `vendor_boot.img` contains the device tree (`sm8450-realme-gt2pro.dtb`). The bootloader loads the DTB from `vendor_boot.img`, so a plain `fastboot boot boot.img` pairs the mainline kernel with the stock `vendor_boot` DTB and **cannot** boot the mainline kernel. Both `boot.img` and `vendor_boot.img` must be flashed together to the active slot; the bootloader itself (`xbl`, `xbl_config`, `abl`, `devcfg`) is left completely untouched.
 
 Before any write:
 
@@ -115,26 +131,33 @@ Before any write:
    fastboot getvar current-slot
    ```
 
-2. Back up the current slot's `boot`, `vendor_boot`, `dtbo`, `recovery`, `vbmeta`, `vbmeta_system`, and `vbmeta_vendor` images before making changes, and verify their SHA-256 checksums off-device.
+2. **Guarded partitions — NEVER flash or relock:**
+   `xbl`, `xbl_config`, `abl`, `devcfg`, `modem*`, `efs`, `fsc`, `fsg`, `persist`, `vbmeta`. Never run `fastboot flashing lock`. (Only `boot` and `vendor_boot` are written; bootloader, radio, and NV partitions are never touched.)
 
-3. **Guarded partitions — NEVER flash or relock:**
-   `xbl`, `xbl_config`, `abl`, `devcfg`, `modem*`, `efs`, `fsc`, `fsg`, `persist`. Never run `fastboot flashing lock`. (`vbmeta` may only be flashed with `--disable-verification` if AVB blocks a custom boot image.)
-
-4. **Test / Flash to active slot (e.g. `_a`, verify `current-slot` first):**
-
-   If ABL permits RAM-only `fastboot boot`, prefer testing without flashing first; otherwise flash only the active slot's `boot` and `vendor_boot` partitions so recovery remains possible via `fastboot flash boot_<slot>` with the backed-up stock images:
+3. **Flash paired mainline `boot.img` and `vendor_boot.img` (active slot, bootloader untouched):**
 
    ```sh
-   # Replace _a with the active slot reported by `fastboot getvar current-slot`
-   fastboot flash boot_a boot.img
-   fastboot flash vendor_boot_a vendor_boot.img
+   fastboot flash boot out/dist/boot.img
+   fastboot flash vendor_boot out/dist/vendor_boot.img
    fastboot reboot
    ```
 
-5. Observe the host for `/dev/ttyACM*` enumeration over USB-C and capture `printk` output. To restore stock boot on slot `_a`:
+   (Or target the slot explicitly per `fastboot getvar current-slot`, e.g. `fastboot flash boot_a out/dist/boot.img` and `fastboot flash vendor_boot_a out/dist/vendor_boot.img`.)
+
+4. Observe the host for `/dev/ttyACM*` (`1d6b:0104`) enumeration over USB-C and capture `printk` + BusyBox shell output on `/dev/ttyGS0` (see [USB-GADGET.md](USB-GADGET.md)).
+
+5. **Verified Recovery Path (restore stock Android 12 `boot` and `vendor_boot`):**
+
+   The original `boot` and `vendor_boot` partition images are preserved in the untouched CN OTA package at `~/mb009-build/cn/RMX3300_11_A_OTA_0250_all_CN.zip` (and its extracted `~/mb009-build/cn/payload.bin`). Because `xbl`, `xbl_config`, and `abl` are never touched or relocked, bootloader `fastboot` remains reachable to restore stock images at any time:
 
    ```sh
-   fastboot flash boot_a stock_boot_a.img
-   fastboot flash vendor_boot_a stock_vendor_boot_a.img
+   # If extracting directly from the OTA zip (already extracted at ~/mb009-build/cn/payload.bin):
+   # unzip -o ~/mb009-build/cn/RMX3300_11_A_OTA_0250_all_CN.zip payload.bin -d /tmp/stock-ota
+
+   payload_dumper --partitions boot,vendor_boot --out /tmp/stock-boot ~/mb009-build/cn/payload.bin
+   fastboot flash boot /tmp/stock-boot/boot.img
+   fastboot flash vendor_boot /tmp/stock-boot/vendor_boot.img
    fastboot reboot
    ```
+
+   (Or flash explicitly to the active slot, e.g. `boot_a` / `vendor_boot_a`.)

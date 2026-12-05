@@ -61,25 +61,32 @@
 #   bootloader already unlocked. Real bootloader fastboot is reachable via Deep Testing
 #   on Android 12 (USB 18d1:d00d, is-userspace: no, product: taro).
 #
-#   1. Verify unlocked bootloader & active slot, then back up stock partitions off-device:
+#   Why both boot and vendor_boot must be flashed:
+#     On SM8450 / Android Boot Image v4, the DTB lives in vendor_boot.img and the
+#     bootloader loads the DTB from vendor_boot. A plain `fastboot boot boot.img`
+#     would pair the mainline kernel with the stock vendor_boot DTB and cannot boot.
+#
+#   1. Verify unlocked bootloader & active slot before any write:
 #        adb reboot bootloader
 #        fastboot getvar is-userspace    # expect: no
 #        fastboot getvar product         # expect: taro
 #        fastboot getvar unlocked        # expect: yes
-#        fastboot getvar current-slot    # expect: a (or b -> use _b below)
+#        fastboot getvar current-slot    # expect: a (or b -> use _b)
 #
-#   2. Flash packaged images to the active slot (e.g. _a):
-#        fastboot flash boot_a out/dist/boot.img
-#        fastboot flash vendor_boot_a out/dist/vendor_boot.img
+#   2. Flash packaged images to the active slot (bootloader itself untouched):
+#        fastboot flash boot out/dist/boot.img
+#        fastboot flash vendor_boot out/dist/vendor_boot.img
 #        fastboot reboot
-#      (Or `fastboot flash boot out/dist/boot.img` when targeting the current slot;
-#       keep boot.img and vendor_boot.img paired so kernel + DTB match.)
+#      (Or explicitly `boot_a`/`vendor_boot_a` per `fastboot getvar current-slot`.)
 #
-#   3. Recovery path (restore backed-up stock images if boot fails):
-#        # Enter bootloader fastboot via Deep Testing on Android 12 / hardware keys
-#        fastboot flash boot_a stock_boot_a.img
-#        fastboot flash vendor_boot_a stock_vendor_boot_a.img
+#   3. Recovery path (restore stock boot/vendor_boot from untouched OTA in ~/mb009-build/cn/):
+#        payload_dumper --partitions boot,vendor_boot --out /tmp/stock-boot ~/mb009-build/cn/payload.bin
+#        # (or unzip -p ~/mb009-build/cn/RMX3300_11_A_OTA_0250_all_CN.zip payload.bin first)
+#        fastboot flash boot /tmp/stock-boot/boot.img
+#        fastboot flash vendor_boot /tmp/stock-boot/vendor_boot.img
 #        fastboot reboot
+#      Because xbl, xbl_config, abl, devcfg, modem*, efs, fsc, fsg, persist, and vbmeta
+#      are never modified or relocked, bootloader fastboot stays intact and recoverable.
 #
 #   4. Guarded partitions — NEVER flash or relock:
 #        xbl, xbl_config, abl, devcfg, modem*, efs, fsc, fsg, persist, vbmeta
@@ -129,7 +136,7 @@ Options:
   --with-modules           Also build kernel modules (Image.gz modules ${DTB_REL})
   --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
-  --busybox PATH           Include an aarch64 static busybox binary in generated initramfs
+  --busybox PATH           Use an explicit aarch64 static busybox binary (default: auto-fetch busybox-static:arm64)
   --out-dir PATH           Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH          Artifact output directory (default: <out-dir>/dist)
   -j, --jobs N             Parallel make jobs (default: nproc=${JOBS})
@@ -140,14 +147,15 @@ Environment overrides:
   CMDLINE, VENDOR_CMDLINE, SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP,
   KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
 
-Owner flash commands (never executed by this script):
-  fastboot flash boot_a <dist-dir>/boot.img
-  fastboot flash vendor_boot_a <dist-dir>/vendor_boot.img
+Owner flash commands (never executed by this script; bootloader untouched):
+  fastboot flash boot <dist-dir>/boot.img
+  fastboot flash vendor_boot <dist-dir>/vendor_boot.img
   fastboot reboot
 
-Recovery path (bootloader unlocked; fastboot reachable via Deep Testing on Android 12):
-  fastboot flash boot_a stock_boot_a.img
-  fastboot flash vendor_boot_a stock_vendor_boot_a.img
+Recovery path (extract stock boot/vendor_boot from ~/mb009-build/cn/payload.bin):
+  payload_dumper --partitions boot,vendor_boot --out /tmp/stock-boot ~/mb009-build/cn/payload.bin
+  fastboot flash boot /tmp/stock-boot/boot.img
+  fastboot flash vendor_boot /tmp/stock-boot/vendor_boot.img
   fastboot reboot
 EOF
 }
@@ -263,6 +271,72 @@ build_deterministic_cpio_gz() {
 	fi
 }
 
+verify_busybox_aarch64() {
+	local bb_path="$1"
+	[ -f "${bb_path}" ] || { echo "ERROR: BUSYBOX not found: ${bb_path}" >&2; exit 1; }
+	if command -v file >/dev/null 2>&1; then
+		local bb_desc
+		bb_desc="$(file -b "${bb_path}")"
+		case "${bb_desc}" in
+			*aarch64*|*ARM\ aarch64*) ;;
+			*)
+				echo "ERROR: BUSYBOX does not appear to be an aarch64 binary: ${bb_desc}" >&2
+				exit 1
+				;;
+		esac
+		case "${bb_desc}" in
+			*statically\ linked*) ;;
+			*)
+				echo "ERROR: BUSYBOX must be statically linked for initramfs: ${bb_desc}" >&2
+				exit 1
+				;;
+		esac
+	fi
+}
+
+resolve_busybox_aarch64() {
+	if [ -n "${BUSYBOX}" ]; then
+		verify_busybox_aarch64 "${BUSYBOX}"
+		printf '%s\n' "${BUSYBOX}"
+		return 0
+	fi
+
+	local cached_bb="${OUT_DIR}/tools/busybox-aarch64"
+	if [ -x "${cached_bb}" ]; then
+		verify_busybox_aarch64 "${cached_bb}"
+		printf '%s\n' "${cached_bb}"
+		return 0
+	fi
+
+	for tool in apt-get ar tar; do
+		if ! command -v "${tool}" >/dev/null 2>&1; then
+			echo "ERROR: ${tool} is required to fetch busybox-static:arm64 (or pass --busybox PATH)" >&2
+			exit 1
+		fi
+	done
+
+	local fetch_dir="${TMP_DIR}/busybox-fetch"
+	mkdir -p "${fetch_dir}" "${OUT_DIR}/tools"
+	echo "Fetching busybox-static:arm64 via apt-get download..." >&2
+	(
+		cd "${fetch_dir}"
+		apt-get download busybox-static:arm64 >/dev/null
+		local deb_file
+		deb_file="$(find . -maxdepth 1 -name 'busybox-static_*_arm64.deb' | head -n 1)"
+		[ -n "${deb_file}" ] || { echo "ERROR: busybox-static arm64 .deb not downloaded" >&2; exit 1; }
+		ar x "${deb_file}"
+		local data_tar
+		data_tar="$(find . -maxdepth 1 -name 'data.tar.*' | head -n 1)"
+		[ -n "${data_tar}" ] || { echo "ERROR: data.tar.* missing from ${deb_file}" >&2; exit 1; }
+		tar -xf "${data_tar}" ./usr/bin/busybox
+	)
+
+	local extracted_bb="${fetch_dir}/usr/bin/busybox"
+	verify_busybox_aarch64 "${extracted_bb}"
+	install -m 0755 "${extracted_bb}" "${cached_bb}"
+	printf '%s\n' "${cached_bb}"
+}
+
 prepare_initramfs() {
 	local out_cpio_gz="$1"
 	if [ -n "${INITRAMFS}" ]; then
@@ -271,37 +345,82 @@ prepare_initramfs() {
 		return 0
 	fi
 
+	local busybox_bin
+	busybox_bin="$(resolve_busybox_aarch64)"
+
 	local stage="${TMP_DIR}/initramfs_root"
-	mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/dev" "${stage}/etc" \
-		"${stage}/proc" "${stage}/run" "${stage}/sys" "${stage}/tmp"
+	mkdir -p "${stage}/bin" "${stage}/sbin" "${stage}/dev" "${stage}/dev/pts" \
+		"${stage}/etc" "${stage}/proc" "${stage}/root" "${stage}/run" \
+		"${stage}/sys" "${stage}/tmp"
 	chmod 0755 "${stage}" "${stage}/bin" "${stage}/sbin" "${stage}/dev" \
-		"${stage}/etc" "${stage}/proc" "${stage}/run" "${stage}/sys"
+		"${stage}/dev/pts" "${stage}/etc" "${stage}/proc" "${stage}/root" \
+		"${stage}/run" "${stage}/sys"
 	chmod 1777 "${stage}/tmp"
 
 	local gadget_src="${REPO_ROOT}/Documentation/realme-gt2pro/gadget-setup.sh"
-	local init_src="${REPO_ROOT}/Documentation/realme-gt2pro/initramfs-init.example"
 	[ -f "${gadget_src}" ] || { echo "ERROR: missing ${gadget_src}" >&2; exit 1; }
-	[ -f "${init_src}" ] || { echo "ERROR: missing ${init_src}" >&2; exit 1; }
 
 	install -m 0755 "${gadget_src}" "${stage}/sbin/gadget-setup.sh"
-	install -m 0755 "${init_src}" "${stage}/init"
 
-	if [ -n "${BUSYBOX}" ]; then
-		[ -f "${BUSYBOX}" ] || { echo "ERROR: BUSYBOX not found: ${BUSYBOX}" >&2; exit 1; }
-		if command -v file >/dev/null 2>&1; then
-			local bb_desc
-			bb_desc="$(file -b "${BUSYBOX}")"
-			case "${bb_desc}" in
-				*aarch64*|*ARM\ aarch64*) ;;
-				*)
-					echo "ERROR: BUSYBOX does not appear to be an aarch64 binary: ${bb_desc}" >&2
-					exit 1
-					;;
-			esac
-		fi
-		install -m 0755 "${BUSYBOX}" "${stage}/bin/busybox"
-		ln -s busybox "${stage}/bin/sh"
-	fi
+	cat <<'EOF' > "${stage}/init"
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Runnable BusyBox initramfs /init for realme GT 2 Pro (SM8450 / taro).
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export HOME=/root
+export TERM=vt100
+
+mkdir -p /proc /sys /dev /dev/pts /run /tmp /root
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+# Configure and bind USB-C composite gadget (ttyGS0 console + usb0 RNDIS/ECM).
+/sbin/gadget-setup.sh || echo "init: gadget-setup failed" >&2
+
+# Optional: start an SSH daemon if dropbear is installed in a custom initramfs.
+if command -v dropbear >/dev/null 2>&1; then
+	mkdir -p /etc/dropbear
+	dropbear -R -B -p 172.16.42.1:22 || true
+fi
+
+# Wait briefly for /dev/ttyGS0 if UDC binding completed asynchronously.
+waited=0
+while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
+	sleep 1
+	waited=$((waited + 1))
+done
+
+# Drop to an interactive shell on /dev/ttyGS0 if available, else fallback shell.
+if [ -c /dev/ttyGS0 ]; then
+	while :; do
+		setsid /bin/sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || sleep 1
+	done
+fi
+
+exec /bin/sh
+EOF
+	chmod 0755 "${stage}/init"
+
+	install -m 0755 "${busybox_bin}" "${stage}/bin/busybox"
+	for applet in \
+		sh ash \
+		mount umount mkdir rmdir mdev switch_root \
+		setsid cttyhack stty tty \
+		cat ls cp mv rm ln chmod chown touch stat readlink realpath \
+		grep sed awk cut tr sort uniq head tail wc find xargs \
+		echo printf true false test '[' \
+		sleep usleep date uname id env pwd basename dirname seq \
+		dmesg ps top kill df du free sync hexdump strings vi less more \
+		ip ifconfig ping route netstat \
+		tar gzip gunzip zcat reboot poweroff halt
+	do
+		ln -s busybox "${stage}/bin/${applet}"
+	done
 
 	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 1
 }
@@ -342,6 +461,26 @@ verify_images() {
 	cmp -s "${expected_kernel}" "${v_boot}/kernel" || {
 		echo "ERROR: unpacked boot.img kernel does not match ${expected_kernel}" >&2; exit 1;
 	}
+	if [ -z "${INITRAMFS}" ]; then
+		local ramdisk_list="${v_boot}/ramdisk.list"
+		local ramdisk_dir="${v_boot}/ramdisk_root"
+		mkdir -p "${ramdisk_dir}"
+		gzip -dc "${v_boot}/ramdisk" | cpio -t --quiet > "${ramdisk_list}"
+		for req in init sbin/gadget-setup.sh bin/busybox bin/sh bin/mount bin/setsid bin/cat bin/ls bin/mkdir bin/grep bin/ln bin/sleep bin/ip; do
+			grep -qx "${req}" "${ramdisk_list}" || {
+				echo "ERROR: unpacked boot.img ramdisk missing ${req}" >&2; exit 1;
+			}
+		done
+		(
+			cd "${ramdisk_dir}"
+			gzip -dc "${v_boot}/ramdisk" | cpio -idmu --quiet bin/busybox init sbin/gadget-setup.sh
+		)
+		verify_busybox_aarch64 "${ramdisk_dir}/bin/busybox"
+		if command -v busybox >/dev/null 2>&1; then
+			busybox sh -n "${ramdisk_dir}/init"
+			busybox sh -n "${ramdisk_dir}/sbin/gadget-setup.sh"
+		fi
+	fi
 
 	unpack_bootimg --boot_img "${vendor_boot_img}" --out "${v_vboot}" > "${v_vboot}/info.txt"
 	grep -qx "boot magic: VNDRBOOT" "${v_vboot}/info.txt" || {
@@ -456,17 +595,14 @@ verify_images "${DIST_DIR}/boot.img" "${DIST_DIR}/vendor_boot.img" \
 echo "Build and Boot Image v4 verification succeeded."
 echo "Artifacts in: ${DIST_DIR}"
 cat "${DIST_DIR}/SHA256SUMS"
-if [ -z "${INITRAMFS}" ] && [ -z "${BUSYBOX}" ]; then
-	echo "NOTE: initramfs.cpio.gz stages /init and /sbin/gadget-setup.sh without an arm64 /bin/sh."
-	echo "      Pass INITRAMFS=<arm64-initramfs.cpio.gz> or BUSYBOX=<arm64-busybox> for an interactive shell."
-fi
 echo ""
-echo "Owner flash commands (verify current-slot is _a first; NEVER run by agent):"
-echo "  fastboot flash boot_a ${DIST_DIR}/boot.img"
-echo "  fastboot flash vendor_boot_a ${DIST_DIR}/vendor_boot.img"
+echo "Owner flash commands (bootloader untouched; NEVER run by agent):"
+echo "  fastboot flash boot ${DIST_DIR}/boot.img"
+echo "  fastboot flash vendor_boot ${DIST_DIR}/vendor_boot.img"
 echo "  fastboot reboot"
 echo ""
-echo "Recovery path (bootloader unlocked; fastboot reachable via Deep Testing on Android 12):"
-echo "  fastboot flash boot_a stock_boot_a.img"
-echo "  fastboot flash vendor_boot_a stock_vendor_boot_a.img"
+echo "Recovery path (extract stock boot/vendor_boot from ~/mb009-build/cn/payload.bin):"
+echo "  payload_dumper --partitions boot,vendor_boot --out /tmp/stock-boot ~/mb009-build/cn/payload.bin"
+echo "  fastboot flash boot /tmp/stock-boot/boot.img"
+echo "  fastboot flash vendor_boot /tmp/stock-boot/vendor_boot.img"
 echo "  fastboot reboot"

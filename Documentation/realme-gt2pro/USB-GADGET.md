@@ -29,18 +29,33 @@ All required drivers and console hooks are built into the kernel (`=y`) so the g
 2. When early userspace creates `functions/acm.usb0` in configfs, `f_acm` allocates `ttyGS0` (`port_num = 0`) and `u_serial` registers the `ttyGS` console with `CON_PRINTBUFFER`.
 3. Once the gadget is bound to UDC `a600000.usb`, buffered kernel `printk` messages replay over USB-C and live kernel logs + `/dev/ttyGS0` tty traffic become available on the host.
 
-## 2. Initramfs Integration (For Issue #3 Boot Image Packaging)
+## 2. Initramfs Integration
 
 Two reference files are provided in `Documentation/realme-gt2pro/`:
 
 - [`gadget-setup.sh`](gadget-setup.sh): POSIX `sh` script (BusyBox-compatible) that mounts `proc`/`sysfs`/`devtmpfs`/`configfs`, waits for `a600000.usb`, configures `gt2pro` (`1d6b:0104`) with `rndis.usb0` (or `ecm.usb0`/`ncm.usb0`) + `acm.usb0`, sets Microsoft OS descriptors for RNDIS, binds the UDC, and assigns `172.16.42.1/24` to `usb0`.
-- [`initramfs-init.example`](initramfs-init.example): minimal BusyBox `/init` showing how `gadget-setup.sh`, an optional SSH server (`dropbear`), and an interactive shell on `/dev/ttyGS0` plug into `initramfs.cpio.gz`.
+- [`initramfs-init.example`](initramfs-init.example): minimal BusyBox `/init` example showing how `gadget-setup.sh`, an optional SSH server (`dropbear`), and an interactive shell on `/dev/ttyGS0` plug into `initramfs.cpio.gz`.
 
-### Option A: Minimal BusyBox Initramfs (`boot.img` ramdisk)
+### Option A: Packaged BusyBox Initramfs (`build-gt2pro.sh`, default)
 
-Include [`gadget-setup.sh`](gadget-setup.sh) at `/sbin/gadget-setup.sh` and use [`initramfs-init.example`](initramfs-init.example) as `/init` inside the initramfs root directory, then pack and pass it to `mkbootimg --ramdisk initramfs.cpio.gz` (see [BUILD.md](BUILD.md)):
+[`build-gt2pro.sh`](../../build-gt2pro.sh) packages a runnable `initramfs.cpio.gz` into `boot.img` automatically. It installs a static `aarch64` BusyBox binary at `/bin/busybox` with `/bin/sh -> busybox` and POSIX/bring-up symlinks (`mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.), copies [`gadget-setup.sh`](gadget-setup.sh) to `/sbin/gadget-setup.sh`, and writes a runnable POSIX `/init` that mounts `proc`/`sysfs`/`devtmpfs`/`devpts`, runs `/sbin/gadget-setup.sh`, and spawns an interactive shell on `/dev/ttyGS0`.
+
+To fetch the static `aarch64` BusyBox binary manually and reproducibly (Ubuntu `busybox-static:arm64`, e.g. `1:1.37.0-7ubuntu1`, ~1.98 MB; `build-gt2pro.sh` runs this automatically when `BUSYBOX` is unset):
 
 ```sh
+mkdir -p /tmp/busybox-arm64 && cd /tmp/busybox-arm64
+apt-get download busybox-static:arm64
+ar x busybox-static_*_arm64.deb
+tar -xf data.tar.* ./usr/bin/busybox
+file usr/bin/busybox
+```
+
+You can also pass a pre-fetched binary via `BUSYBOX=/tmp/busybox-arm64/usr/bin/busybox ./build-gt2pro.sh`, or pack a custom ramdisk manually using [`initramfs-init.example`](initramfs-init.example) as an example template:
+
+```sh
+install -m 0755 /tmp/busybox-arm64/usr/bin/busybox rootfs/bin/busybox
+ln -s busybox rootfs/bin/sh
+for cmd in mount setsid cat ls mkdir grep ln sleep ip; do ln -s busybox "rootfs/bin/$cmd"; done
 install -m 0755 Documentation/realme-gt2pro/gadget-setup.sh rootfs/sbin/gadget-setup.sh
 install -m 0755 Documentation/realme-gt2pro/initramfs-init.example rootfs/init
 (cd rootfs && find . -print0 | cpio --null -ov --format=newc | gzip -9) > initramfs.cpio.gz
