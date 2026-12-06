@@ -254,11 +254,20 @@ setup_reproducibility_env() {
 	export TZ=UTC0
 
 	if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-		if command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-			SOURCE_DATE_EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || echo 0)"
-		else
-			SOURCE_DATE_EPOCH=0
-		fi
+		# Pin the epoch to the last commit that touched the build inputs
+		# (defconfig, device tree, initramfs sources) instead of HEAD. A
+		# HEAD-derived epoch shifts the cpio mtimes with every commit, which
+		# changes the gzip compressor state and makes initramfs/boot.img sizes
+		# (and hashes) drift by a few bytes per commit — breaking
+		# bit-reproducibility of the published bisect artifacts (E1
+		# ramdisk_size 1034649 -> 1034652 -> 1034650).
+		#
+		# The pinned value below is the commit that last changed the kernel
+		# config and the build inputs for the issue #9 bisect images
+		# (1f5d8c4cd, 2026-12-06 11:52:05 +0100). It is kept as an explicit
+		# constant so the published artifact hashes stay stable even when
+		# unrelated commits land on top of it.
+		SOURCE_DATE_EPOCH=1796554325
 	fi
 	export SOURCE_DATE_EPOCH
 
