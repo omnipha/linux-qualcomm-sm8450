@@ -13,7 +13,10 @@
 #   - vendor_ramdisk.cpio.gz         (vendor ramdisk packed into vendor_boot.img)
 #   - boot.img                       (Android Boot Image header v4)
 #   - boot-minimal.img               (Test-D Android Boot Image header v4 with minimal initramfs)
+#   - boot-e1.img                    (E1 bisect: new Image + initramfs.cpio.gz for stock vendor_boot)
 #   - vendor_boot.img                (Android Vendor Boot Image header v4)
+#   - vendor_boot-e2.img             (E2 bisect: stock vendor_boot with only DTB swapped; when stock image available)
+#   - vendor_boot-e2.abgleich.txt    (E2 field-by-field and byte-level verification vs stock)
 #   - SHA256SUMS                     (reproducible SHA-256 manifest)
 #
 # Derived mkbootimg parameters and reference-tree sources:
@@ -112,6 +115,7 @@ DIST_DIR="${DIST_DIR:-}"
 JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
+STOCK_VENDOR_BOOT="${STOCK_VENDOR_BOOT:-${HOME}/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img}"
 BUSYBOX="${BUSYBOX:-}"
 DEFAULT_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
@@ -145,6 +149,7 @@ Options:
   --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
   --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
+  --stock-vendor-boot PATH Stock vendor_boot.img for E2 DTB-swap bisect (default: ~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img)
   --busybox PATH           Use an explicit aarch64 static busybox binary (default: auto-fetch busybox-static:arm64)
   --out-dir PATH           Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH          Artifact output directory (default: <out-dir>/dist)
@@ -152,9 +157,9 @@ Options:
   -h, --help               Show this help and exit
 
 Environment overrides:
-  OUT_DIR, DIST_DIR, JOBS, INITRAMFS, MINIMAL_INITRAMFS, VENDOR_RAMDISK, BUSYBOX,
-  CMDLINE, VENDOR_CMDLINE, SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP,
-  KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
+  OUT_DIR, DIST_DIR, JOBS, INITRAMFS, MINIMAL_INITRAMFS, VENDOR_RAMDISK,
+  STOCK_VENDOR_BOOT, BUSYBOX, CMDLINE, VENDOR_CMDLINE, SOURCE_DATE_EPOCH,
+  KBUILD_BUILD_TIMESTAMP, KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
 
 Owner flash commands (never executed by this script; bootloader untouched):
   fastboot flash boot <dist-dir>/boot.img
@@ -195,6 +200,10 @@ while [ "$#" -gt 0 ]; do
 			VENDOR_RAMDISK="$2"
 			shift 2
 			;;
+		--stock-vendor-boot)
+			STOCK_VENDOR_BOOT="$2"
+			shift 2
+			;;
 		--busybox)
 			BUSYBOX="$2"
 			shift 2
@@ -229,7 +238,7 @@ fi
 
 require_tools() {
 	local missing=0
-	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg cpio gzip sha256sum find sort; do
+	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc python3 cpio gzip sha256sum find sort; do
 		if ! command -v "${tool}" >/dev/null 2>&1; then
 			echo "ERROR: required tool not found in PATH: ${tool}" >&2
 			missing=1
@@ -724,11 +733,53 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 		}
 	done
 	MANIFEST_FILES+=(initramfs-minimal.cpio.gz boot-minimal.img)
+
+	mkbootimg \
+		--header_version "${BOOT_HEADER_VERSION}" \
+		--kernel "${DIST_DIR}/Image" \
+		--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
+		--cmdline "${CMDLINE}" \
+		--output "${DIST_DIR}/boot-e1.img"
+
+	v_e1="${TMP_DIR}/verify_boot_e1"
+	mkdir -p "${v_e1}"
+	unpack_bootimg --boot_img "${DIST_DIR}/boot-e1.img" --out "${v_e1}" > "${v_e1}/info.txt"
+	cmp -s "${DIST_DIR}/Image" "${v_e1}/kernel" || {
+		echo "ERROR: unpacked boot-e1.img kernel mismatch" >&2; exit 1;
+	}
+	cmp -s "${DIST_DIR}/initramfs.cpio.gz" "${v_e1}/ramdisk" || {
+		echo "ERROR: unpacked boot-e1.img ramdisk mismatch" >&2; exit 1;
+	}
+	python3 - "${DIST_DIR}/boot-e1.img" <<'PYEOF'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    hdr = f.read(44)
+magic = hdr[:8]
+k_sz, r_sz, os_ver, hdr_sz, _r0, _r1, _r2, _r3, hdr_ver = struct.unpack("<9I", hdr[8:44])
+assert magic == b"ANDROID!", f"bad magic: {magic!r}"
+assert os_ver == 0, f"expected os_version=0, got {os_ver}"
+assert hdr_sz == 1584, f"expected header_size=1584, got {hdr_sz}"
+assert hdr_ver == 4, f"expected header_version=4, got {hdr_ver}"
+PYEOF
+	MANIFEST_FILES+=(boot-e1.img)
+fi
+
+if [ -f "${STOCK_VENDOR_BOOT}" ]; then
+	python3 "${REPO_ROOT}/tools/mkvendorboot_dtb_swap.py" \
+		--stock "${STOCK_VENDOR_BOOT}" \
+		--dtb "${DIST_DIR}/${DTB_BASENAME}" \
+		--dtb-addr "${BOOT_DTB_OFFSET}" \
+		--output "${DIST_DIR}/vendor_boot-e2.img" \
+		--report "${DIST_DIR}/vendor_boot-e2.abgleich.txt"
+	MANIFEST_FILES+=(vendor_boot-e2.img)
+else
+	echo "NOTE: stock vendor_boot not found at ${STOCK_VENDOR_BOOT}; skipping vendor_boot-e2.img" >&2
 fi
 
 (
 	cd "${DIST_DIR}"
 	sha256sum "${MANIFEST_FILES[@]}" > SHA256SUMS
+	sha256sum -c SHA256SUMS >/dev/null
 )
 
 echo "Build and Boot Image v4 verification succeeded."
