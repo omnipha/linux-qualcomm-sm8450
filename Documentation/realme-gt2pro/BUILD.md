@@ -39,17 +39,18 @@ make O=out ARCH=arm64 LLVM=1 dtbs
 
 `omnipha_sm8450_defconfig` enables:
 
-- **Visible display console**: `CONFIG_DRM_SIMPLEDRM=y`, `CONFIG_SYSFB_SIMPLEFB=y`, `CONFIG_DRM_CLIENT_LIB=y`, `CONFIG_DRM_CLIENT_SELECTION=y`, `CONFIG_DRM_GEM_SHMEM_HELPER=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y`, `CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_VT=y`, `CONFIG_VT_CONSOLE=y`, `CONFIG_LOGO=y`, `CONFIG_FONT_8x8=y`, `CONFIG_FONT_8x16=y`.
+- **Visible display console**: `CONFIG_DRM_SIMPLEDRM=y`, `CONFIG_DRM_CLIENT_LIB=y`, `CONFIG_DRM_CLIENT_SELECTION=y`, `CONFIG_DRM_CLIENT_SETUP=y`, `CONFIG_DRM_GEM_SHMEM_HELPER=y`, `CONFIG_DRM_FBDEV_EMULATION=y`, `CONFIG_DRM_CLIENT_DEFAULT_FBDEV=y`, `CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y`, `# CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is not set`, `CONFIG_VT=y`, `CONFIG_VT_CONSOLE=y`, `CONFIG_LOGO=y`, `CONFIG_FONT_8x8=y`, `CONFIG_FONT_8x16=y`.
+- **Early-boot ARM64 / QCOM baseline**: 4K pages (`CONFIG_ARM64_4K_PAGES=y`), 39-bit VA / 48-bit PA (`CONFIG_ARM64_VA_BITS_39=y`, `CONFIG_ARM64_PA_BITS_48=y`, matching stock 5.10.66), `# CONFIG_ARM64_LPA2`, `MTE`, `PTR_AUTH`, `BTI`, `E0PD`, `EPAN`, `POE`, `HAFT`, `GCS`, `LSUI`, `SVE`, `SME`, and `RANDOMIZE_BASE` disabled to avoid EL2/MMU early-boot traps; `CONFIG_QCOM_TZMEM_MODE_GENERIC=y`, `CONFIG_QCOM_SOCINFO=y`, `CONFIG_QCOM_SCM=y`, `CONFIG_QCOM_RPMH=y`, `CONFIG_QCOM_SMEM=y`, `CONFIG_QCOM_AOSS_QMP=y`, `CONFIG_SM_GCC_8450=y`, `CONFIG_RESET_QCOM_PDC=y`, `CONFIG_POWER_RESET_QCOM_PON=y`, `CONFIG_QCOM_GPI_DMA=y`, `CONFIG_QCOM_LLCC=y`, `CONFIG_QCOM_PBS=y` all built-in (`=y`).
 - **Serial UART**: `CONFIG_SERIAL_QCOM_GENI=y`, `CONFIG_SERIAL_QCOM_GENI_CONSOLE=y`.
 - **USB gadget serial console and Ethernet**: `CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3=y`, `CONFIG_USB_DWC3_DUAL_ROLE=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`.
 - **Persistent crash logging (`pstore` / `ramoops`)**: `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y`, `CONFIG_PSTORE_PMSG=y`, `# CONFIG_PSTORE_COMPRESS is not set` (uncompressed plain-text logs).
 - **Default cmdline (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`)**:
-  `earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused`
+  `earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7`
 
 In `sm8450-realme-gt2pro.dts`:
 
 - `/memory` replaces the inherited `sm8450.dtsi` `memory@a0000000` node (`/delete-node/ memory@a0000000;`) with `reg = <0x0 0x0 0x0 0x0>` (matching the stock DTB), so Qualcomm ABL populates the real physical RAM base (`0x80000000`) and size rather than misaligning RAM above the `0x80000000..0x9f500000` firmware reserved regions.
-- `/reserved-memory/ramoops@e0000000` (`reg = <0x0 0xe0000000 0x0 0x280000>`, `record-size = <0x40000>`, `console-size = <0x40000>`, `pmsg-size = <0x200000>`, `mem-type = <0x02>`) captures oops/panic kmsg dumps and live console output across warm reboots; `/delete-node/ &qheebsp_reserved_mem;` frees `0xe0000000` (which has size `0` in the stock RMX3300 DTB).
+- `/reserved-memory/ramoops@e8000000` (`reg = <0x0 0xe8000000 0x0 0x280000>`, `record-size = <0x40000>`, `console-size = <0x40000>`, `pmsg-size = <0x200000>`, `no-map`) captures oops/panic kmsg dumps and live console output across warm reboots in write-combined (`mem-type = 0`) memory inside the `0xe5700000..0xe8800000` gap verified unreserved in both `sm8450.dtsi` and `/tmp/stock.dts` (completely clear of `qheebsp_reserved_mem@e0000000`).
 - `/reserved-memory/splash_region` (`0xb8000000`, size `0x2b00000`, `label = "cont_splash_region"`, `no-map`) matches downstream `waipio-sde-display.dtsi` and instructs Qualcomm ABL to keep the display pipeline powered across kernel handoff.
 - `/chosen/framebuffer@b8000000` (`compatible = "simple-framebuffer"`, `1080x2412`, stride `4320`, `format = "a8r8g8b8"`) exposes the bootloader-initialized splash framebuffer (matching downstream `dsi-panel-oplus21631-samsung-1440-3216-dsc-cmd-t0.dtsi` default `cell-index = <0>` timing `timing@fhd_sdc_120`).
 - `/chosen/stdout-path = "serial0:115200n8"` (`serial0 = &uart7` at `0x99c000`, matching stock `/soc/qcom,qup_uart@99c000:115200n8`) and `/chosen/bootargs` enables `ttyMSM0`, `ttyGS0`, and `tty0` (with `earlycon=tty0`, `clk_ignore_unused`, and `pd_ignore_unused` so unused GCC display clocks and `MMCX` are not gated off while `simpledrm` scans out).
@@ -70,7 +71,7 @@ BUSYBOX=/path/to/aarch64-busybox ./build-gt2pro.sh
 INITRAMFS=/path/to/initramfs.cpio.gz VENDOR_RAMDISK=/path/to/vendor_ramdisk.cpio.gz ./build-gt2pro.sh
 ```
 
-By default, `build-gt2pro.sh` packages a runnable POSIX `/init` alongside [`gadget-setup.sh`](gadget-setup.sh) (`/sbin/gadget-setup.sh`) and a static `aarch64` BusyBox (`/bin/busybox` with `/bin/sh -> busybox` and symlinks for `mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.). [`initramfs-init.example`](initramfs-init.example) remains in the documentation as a minimal reference example.
+By default, `build-gt2pro.sh` packages a runnable POSIX `/init` alongside [`gadget-setup.sh`](gadget-setup.sh) (`/sbin/gadget-setup.sh`) and a static `aarch64` BusyBox (`/bin/busybox` with `/bin/sh -> busybox` and symlinks for `mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.), as well as a Test-D minimal variant (`boot-minimal.img` + `initramfs-minimal.cpio.gz` with `/bin/sh` only and no `gadget-setup.sh`, also selectable as `boot.img` via `--minimal-initramfs`). [`initramfs-init.example`](initramfs-init.example) remains in the documentation as a minimal reference example.
 
 To fetch the static `aarch64` BusyBox binary reproducibly (Ubuntu `busybox-static:arm64` `1:1.37.0-7ubuntu1`, ~1.98 MB; `build-gt2pro.sh` automates this into `out/tools/busybox-aarch64` when `BUSYBOX` is unset):
 
@@ -109,7 +110,7 @@ mkbootimg \
   --header_version 4 \
   --kernel out/arch/arm64/boot/Image \
   --ramdisk initramfs.cpio.gz \
-  --cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused" \
+  --cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7" \
   --output boot.img
 
 mkbootimg \
@@ -121,7 +122,7 @@ mkbootimg \
   --tags_offset 0x00000100 \
   --dtb_offset 0x01f00000 \
   --dtb out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb \
-  --vendor_cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused" \
+  --vendor_cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7" \
   --vendor_ramdisk vendor_ramdisk.cpio.gz \
   --vendor_boot vendor_boot.img
 ```
@@ -165,7 +166,7 @@ Before any write:
    - **If the kernel reaches `/init`:**
      Look for `initramfs: mounted /proc /sys /dev /dev/pts` and either `initramfs: usb gadget bound OK` + `initramfs: starting shell on /dev/ttyGS0` (followed by `/dev/ttyACM*` `1d6b:0104` appearing on the host, see [USB-GADGET.md](USB-GADGET.md)) or `initramfs: gadget-setup failed ...` with an interactive BusyBox shell on `/dev/tty0`.
    - **If the kernel fails mid-boot or reboots before `/dev/ttyACM0` comes up:**
-     With `CONFIG_PANIC_TIMEOUT=0`, a kernel panic or oops halts on screen so you can photograph/read the last `Call trace:` / `Kernel panic` lines directly off the panel (`console=tty0`). If the device resets (or after a manual power-cycle into a working boot), the panic and console buffers are preserved in `ramoops` (`0xe0000000`).
+     With `CONFIG_PANIC_TIMEOUT=0`, a kernel panic or oops halts on screen so you can photograph/read the last `Call trace:` / `Kernel panic` lines directly off the panel (`console=tty0`). If the device resets (or after a manual power-cycle into a working boot), the panic and console buffers are preserved in `ramoops` (`0xe8000000`).
    - **If the screen still stays stuck on the realme logo and reboot-loops without text:**
      That indicates the failure happens before `simpledrm` / `fbcon` initializes (either inside ABL before kernel entry or very early in kernel startup prior to `arch_initcall_sync`). Recover to stock via step 6 and capture the exact timing (seconds on realme logo before reboot).
 
@@ -187,7 +188,7 @@ Before any write:
    cat /sys/fs/pstore/dmesg-ramoops-* /sys/fs/pstore/console-ramoops-*
    ```
 
-   Note that on the stock Android 12 kernel (`ramoops` placed dynamically via `alloc-ranges`), `pstore` will only see a fixed `0xe0000000` dump if the stock kernel is passed `ramoops.mem_address=0xe0000000` or if the mainline kernel itself boots past `postcore_initcall` (`ramoops_init`). Clear consumed crash files with `rm /sys/fs/pstore/*` once copied.
+   Note that on the stock Android 12 kernel (`ramoops` placed dynamically via `alloc-ranges`), `pstore` will only see a fixed `0xe8000000` dump if the stock kernel is passed `ramoops.mem_address=0xe8000000` or if the mainline kernel itself boots past `postcore_initcall` (`ramoops_init`). Clear consumed crash files with `rm /sys/fs/pstore/*` once copied.
 
 6. **Verified Recovery Path (restore stock Android 12 `boot` and `vendor_boot`):**
 

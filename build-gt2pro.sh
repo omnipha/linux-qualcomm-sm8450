@@ -9,8 +9,10 @@
 #   - Image.gz                       (gzip-compressed arm64 kernel packed into boot.img)
 #   - sm8450-realme-gt2pro.dtb       (device tree blob packed into vendor_boot.img)
 #   - initramfs.cpio.gz              (generic ramdisk packed into boot.img)
+#   - initramfs-minimal.cpio.gz      (Test-D minimal sh-only ramdisk, no gadget-setup.sh)
 #   - vendor_ramdisk.cpio.gz         (vendor ramdisk packed into vendor_boot.img)
 #   - boot.img                       (Android Boot Image header v4)
+#   - boot-minimal.img               (Test-D Android Boot Image header v4 with minimal initramfs)
 #   - vendor_boot.img                (Android Vendor Boot Image header v4)
 #   - SHA256SUMS                     (reproducible SHA-256 manifest)
 #
@@ -111,13 +113,14 @@ JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
 BUSYBOX="${BUSYBOX:-}"
-DEFAULT_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused"
+DEFAULT_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 VENDOR_CMDLINE="${VENDOR_CMDLINE:-${DEFAULT_CMDLINE}}"
 
 CLEAN_BUILD=0
 SKIP_KERNEL=0
 WITH_MODULES=0
+MINIMAL_INITRAMFS="${MINIMAL_INITRAMFS:-0}"
 
 # Derived SM8450 / taro (realme GT 2 Pro, ferrari) mkbootimg constants (header v4).
 BOOT_HEADER_VERSION=4
@@ -140,6 +143,7 @@ Options:
   --skip-kernel            Skip kernel/DTB make step (repackage existing OUT_DIR outputs)
   --with-modules           Also build kernel modules (Image.gz modules ${DTB_REL})
   --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
+  --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
   --busybox PATH           Use an explicit aarch64 static busybox binary (default: auto-fetch busybox-static:arm64)
   --out-dir PATH           Kbuild O= directory (default: ${REPO_ROOT}/out)
@@ -148,7 +152,7 @@ Options:
   -h, --help               Show this help and exit
 
 Environment overrides:
-  OUT_DIR, DIST_DIR, JOBS, INITRAMFS, VENDOR_RAMDISK, BUSYBOX,
+  OUT_DIR, DIST_DIR, JOBS, INITRAMFS, MINIMAL_INITRAMFS, VENDOR_RAMDISK, BUSYBOX,
   CMDLINE, VENDOR_CMDLINE, SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP,
   KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
 
@@ -182,6 +186,10 @@ while [ "$#" -gt 0 ]; do
 		--initramfs)
 			INITRAMFS="$2"
 			shift 2
+			;;
+		--minimal-initramfs)
+			MINIMAL_INITRAMFS=1
+			shift
 			;;
 		--vendor-ramdisk)
 			VENDOR_RAMDISK="$2"
@@ -455,6 +463,54 @@ EOF
 	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 1
 }
 
+prepare_minimal_initramfs() {
+	local out_cpio_gz="$1"
+	local busybox_bin
+	busybox_bin="$(resolve_busybox_aarch64)"
+
+	local stage="${TMP_DIR}/initramfs_minimal_root"
+	mkdir -p "${stage}/bin" "${stage}/dev" "${stage}/proc" "${stage}/sys" "${stage}/tmp"
+	chmod 0755 "${stage}" "${stage}/bin" "${stage}/dev" "${stage}/proc" "${stage}/sys"
+	chmod 1777 "${stage}/tmp"
+
+	cat <<'EOF' > "${stage}/init"
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Test-D minimal BusyBox initramfs /init (sh only, no gadget-setup.sh).
+
+export PATH=/bin
+export TERM=vt100
+
+mkdir -p /proc /sys /dev /sys/fs/pstore
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /sys/fs/pstore
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+
+echo "initramfs-minimal: PID 1 /init reached (Test D)" > /dev/kmsg 2>/dev/null || true
+if [ -c /dev/tty0 ]; then
+	echo "initramfs-minimal: PID 1 /init reached (Test D)" > /dev/tty0 2>/dev/null || true
+	while :; do
+		/bin/sh </dev/tty0 >/dev/tty0 2>&1 || sleep 5
+	done
+fi
+
+while :; do
+	sleep 60
+done
+EOF
+	chmod 0755 "${stage}/init"
+
+	install -m 0755 "${busybox_bin}" "${stage}/bin/busybox"
+	for applet in sh mount mkdir cat echo sleep dmesg ls; do
+		ln -s busybox "${stage}/bin/${applet}"
+	done
+
+	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 1
+}
+
 prepare_vendor_ramdisk() {
 	local out_cpio_gz="$1"
 	if [ -n "${VENDOR_RAMDISK}" ]; then
@@ -493,7 +549,7 @@ verify_images() {
 	cmp -s "${expected_kernel}" "${v_boot}/kernel" || {
 		echo "ERROR: unpacked boot.img kernel does not match ${expected_kernel}" >&2; exit 1;
 	}
-	if [ -z "${INITRAMFS}" ]; then
+	if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 		local ramdisk_list="${v_boot}/ramdisk.list"
 		local ramdisk_dir="${v_boot}/ramdisk_root"
 		mkdir -p "${ramdisk_dir}"
@@ -511,6 +567,24 @@ verify_images() {
 		if command -v busybox >/dev/null 2>&1; then
 			busybox sh -n "${ramdisk_dir}/init"
 			busybox sh -n "${ramdisk_dir}/sbin/gadget-setup.sh"
+		fi
+	elif [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 1 ]; then
+		local ramdisk_list="${v_boot}/ramdisk.list"
+		local ramdisk_dir="${v_boot}/ramdisk_root"
+		mkdir -p "${ramdisk_dir}"
+		gzip -dc "${v_boot}/ramdisk" | cpio -t --quiet > "${ramdisk_list}"
+		for req in init bin/busybox bin/sh bin/mount bin/sleep; do
+			grep -qx "${req}" "${ramdisk_list}" || {
+				echo "ERROR: unpacked minimal boot.img ramdisk missing ${req}" >&2; exit 1;
+			}
+		done
+		(
+			cd "${ramdisk_dir}"
+			gzip -dc "${v_boot}/ramdisk" | cpio -idmu --quiet bin/busybox init
+		)
+		verify_busybox_aarch64 "${ramdisk_dir}/bin/busybox"
+		if command -v busybox >/dev/null 2>&1; then
+			busybox sh -n "${ramdisk_dir}/init"
 		fi
 	fi
 
@@ -588,7 +662,11 @@ cp "${IMAGE_RAW}" "${DIST_DIR}/Image"
 cp "${IMAGE_GZ}" "${DIST_DIR}/Image.gz"
 cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
 
-prepare_initramfs "${DIST_DIR}/initramfs.cpio.gz"
+if [ "${MINIMAL_INITRAMFS}" -eq 1 ] && [ -z "${INITRAMFS}" ]; then
+	prepare_minimal_initramfs "${DIST_DIR}/initramfs.cpio.gz"
+else
+	prepare_initramfs "${DIST_DIR}/initramfs.cpio.gz"
+fi
 prepare_vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz"
 
 mkbootimg \
@@ -614,16 +692,43 @@ mkbootimg \
 verify_images "${DIST_DIR}/boot.img" "${DIST_DIR}/vendor_boot.img" \
 	"${DIST_DIR}/Image" "${DIST_DIR}/${DTB_BASENAME}"
 
+MANIFEST_FILES=(
+	Image
+	Image.gz
+	"${DTB_BASENAME}"
+	initramfs.cpio.gz
+	vendor_ramdisk.cpio.gz
+	boot.img
+	vendor_boot.img
+)
+
+if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
+	prepare_minimal_initramfs "${DIST_DIR}/initramfs-minimal.cpio.gz"
+	mkbootimg \
+		--header_version "${BOOT_HEADER_VERSION}" \
+		--kernel "${DIST_DIR}/Image" \
+		--ramdisk "${DIST_DIR}/initramfs-minimal.cpio.gz" \
+		--cmdline "${CMDLINE}" \
+		--output "${DIST_DIR}/boot-minimal.img"
+
+	v_min="${TMP_DIR}/verify_boot_minimal"
+	mkdir -p "${v_min}"
+	unpack_bootimg --boot_img "${DIST_DIR}/boot-minimal.img" --out "${v_min}" > "${v_min}/info.txt"
+	cmp -s "${DIST_DIR}/Image" "${v_min}/kernel" || {
+		echo "ERROR: unpacked boot-minimal.img kernel mismatch" >&2; exit 1;
+	}
+	gzip -dc "${v_min}/ramdisk" | cpio -t --quiet > "${v_min}/ramdisk.list"
+	for req in init bin/busybox bin/sh bin/mount bin/sleep; do
+		grep -qx "${req}" "${v_min}/ramdisk.list" || {
+			echo "ERROR: unpacked boot-minimal.img ramdisk missing ${req}" >&2; exit 1;
+		}
+	done
+	MANIFEST_FILES+=(initramfs-minimal.cpio.gz boot-minimal.img)
+fi
+
 (
 	cd "${DIST_DIR}"
-	sha256sum \
-		Image \
-		Image.gz \
-		"${DTB_BASENAME}" \
-		initramfs.cpio.gz \
-		vendor_ramdisk.cpio.gz \
-		boot.img \
-		vendor_boot.img > SHA256SUMS
+	sha256sum "${MANIFEST_FILES[@]}" > SHA256SUMS
 )
 
 echo "Build and Boot Image v4 verification succeeded."

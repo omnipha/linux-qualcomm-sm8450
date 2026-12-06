@@ -33,12 +33,6 @@
 #include "pmk8350.dtsi"
 #include "pmr735a.dtsi"
 
-/*
- * Stock qheebsp_reserved_region@e0000000 has size 0 on RMX3300 (/tmp/stock.dts),
- * leaving 0xe0000000..0xe0600000 free for persistent ramoops storage.
- */
-/delete-node/ &qheebsp_reserved_mem;
-
 / {
 	model = "realme GT 2 Pro (RE547F, RMX3300/RMX3301)";
 	compatible = "realme,gt2pro", "qcom,sm8450";
@@ -70,7 +64,7 @@
 		ranges;
 
 		stdout-path = "serial0:115200n8";
-		bootargs = "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused";
+		bootargs = "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7";
 
 		framebuffer0: framebuffer@b8000000 {
 			compatible = "simple-framebuffer";
@@ -126,16 +120,20 @@
 		};
 
 		/*
-		 * Persistent RAM oops/panic + console log buffer at 0xe0000000
-		 * (free on RMX3300 after deleting 0-sized qheebsp_reserved_mem).
+		 * Persistent RAM oops/panic + console log buffer at 0xe8000000
+		 * (2.5 MiB: 0xe8000000..0xe8280000), placed inside the 0xe5700000..0xe8800000
+		 * gap verified unreserved in both sm8450.dtsi and /tmp/stock.dts (above
+		 * trust_ui_vm_swiotlb@e5600000 and below tz_stat_region@e8800000).
+		 * Using no-map with default write-combined mapping (mem-type 0) avoids a
+		 * cached linear-map alias and flushes directly to DRAM across resets.
 		 */
-		ramoops@e0000000 {
+		ramoops@e8000000 {
 			compatible = "ramoops";
-			reg = <0x0 0xe0000000 0x0 0x280000>;
+			reg = <0x0 0xe8000000 0x0 0x280000>;
 			record-size = <0x40000>;
 			console-size = <0x40000>;
 			pmsg-size = <0x200000>;
-			mem-type = <0x02>;
+			no-map;
 		};
 	};
 };
