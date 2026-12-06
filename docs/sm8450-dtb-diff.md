@@ -167,4 +167,32 @@ Even if ABL completes DTB selection and DTBO overlay without aborting, pairing t
 | PSCI | `/soc/psci` (`compatible = "arm,psci-1.0"`, L1172-1173) | Root `/psci` (`compatible = "arm,psci-1.0"`, L570-571) | Downstream SMP/idle setup checks `/soc/psci` |
 | Clocks / TLMM | `qcom,waipio-gcc` (L761), `qcom,waipio-pinctrl` (L1477) | `qcom,gcc-sm8450` (L996), `qcom,sm8450-tlmm` (L3473) | Core clock and pinctrl drivers fail to probe on stock 5.10 kernel |
 
-Per Issue #10 scope, we intentionally **do not** port mainline `sm8450-realme-gt2pro.dts` to downstream `qcom,waipio` bindings. Once slot `_b` control (`ctl-stock-unmodified`) and in-place mainline DTB (`dtbtest-inplace-ourdtb`) are measured on hardware, the mainline DTB must be evaluated with a working mainline kernel (`Image.gz`), not only the downstream A12 kernel.
+Per Issue #10 scope, we intentionally **do not** port mainline `sm8450-realme-gt2pro.dts` to downstream `qcom,waipio` bindings. Once slot `_b` control (`ctl-real-stock`) and in-place mainline DTB (`dtbtest-inplace-ourdtb`) are evaluated on hardware, the mainline DTB must be evaluated with a working mainline kernel (`Image.gz`), not only the downstream A12 kernel.
+
+---
+
+## 7. Hardware Slot `_b` Control Measurement (`ctl-real-stock`) & Test Log Audit
+
+### 7.1 Invalidation of Earlier `test0`–`test2` Slot `_b` Runs
+
+The first three `DEAD` entries in `out/dist/flash-test.log` are **invalid as slot `_b` stock controls** because all three flashed `/tmp/vendor_boot-stock0.img` (`13,123,584` B, `sha256: 97ecc46ffa857b3b68cfbb64df9cc88a45b2d9d25470b44261e025316625b4cd`), which contains only a **single** FDT blob (`dtb_size = 493518`) instead of the stock 4-FDT chain (`dtb_size = 1972836`):
+
+- `test0-stock0-single-dtb` (`2026-12-06T13:42:48Z`): single-DTB by design (`DEAD`, `timeout_90s`, `PRE_SLOT=a`, `PRE_B_RETRY=7`).
+- `test1-ctl-stock-unmodified` (`2026-12-06T17:22:21Z`): accidentally flashed the same single-DTB `/tmp/vendor_boot-stock0.img` (`DEAD`, `timeout_75s`, `PRE_SLOT=b`, `PRE_B_RETRY=6`).
+- `test2-ctl-stock0-v2` (`2026-12-06T17:39:34Z`): again flashed `/tmp/vendor_boot-stock0.img` (`DEAD`, `timeout_75s`, `PRE_SLOT=b`, `PRE_B_RETRY=6`).
+
+### 7.2 Real Full-Chain Stock Control (`ctl-real-stock`)
+
+On `2026-12-06T17:50:46Z` (`18:50:46` CET), unit `b45e5986` (`RMX3300`, `RE547F`) was tested with byte-exact Android 12 stock images from slot `_a`:
+
+- `boot_b`: `/home/gregor/mb009-build/rescue/stock-partitions/boot_a_A12.img` (`201,326,592` B, `sha256: a41f8e0749a3beccd725b27966321aa389473261d1d12cb559e726c7e1c9d6c1`)
+- `vendor_boot_b`: `out/dist/vendor_boot-stock.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, full 4-FDT chain `dtb_size = 1972836`)
+- Pre-flash bootloader state: `PRE_SLOT=a`, `PRE_A_OK=yes`, `PRE_B_RETRY=0`
+- Flash & switch: `boot_b` (`5.322s` OKAY), `vendor_boot_b` (`5.243s` OKAY), `set_active b` (`0.069s` OKAY), `reboot` (`0.051s` OKAY)
+- **Measured result**: **`RESULT=DEAD`**, `DETAIL=timeout_120s`, no USB enumeration (`lsusb` shows zero `22d9:*`, `18d1:*`, `05c6:9008`, or `05c6:900e` devices; unit remains unreachable without manual button/power-cycle recovery).
+
+### 7.3 Root Cause: Slot `_b` Cross-Version Mismatch (`A15` vs. `A12`)
+
+Per the device rollback history (`phone-second-life/devices/mb009/rollback-android12.md`), the test unit ran CN Android 15 (`RMX3300_15.0.0.110(CN01)`) on **slot `_b`** prior to the `2026-12-02` rollback, which installed CN Android 12 (`RMX3300_11_A.25`) onto **slot `_a`**. Consequently, the remaining `_b` partitions (`abl_b`, `xbl_b`, `tz_b`, `dtbo_b`, `vbmeta_b`, `vbmeta_system_b`, `vbmeta_vendor_b`, `super`/dynamic `_b` partitions, etc.) are still Android 15 and `slot-retry-count:b` was `0`.
+
+Flashing only `boot_b` + `vendor_boot_b` with A12 stock images therefore cannot boot slot `_b`: **even the unmodified full-4-FDT stock control (`ctl-real-stock`) is `DEAD` on slot `_b`**. Because the unit did not re-enumerate on USB after `ctl-real-stock`, `dtbtest-inplace-ourdtb` (`out/dist/vendor_boot-dtbtest.img`, `sha256: 55fa6cec`) could not be executed in the same session, and a manual power-cycle/button recovery back to fastboot (and `fastboot set_active a`) is required before further hardware tests.
