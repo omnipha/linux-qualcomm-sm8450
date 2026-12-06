@@ -112,3 +112,59 @@ Inspection of [`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`](../arch/arm6
 - `gmu@3d6a000`, `crypto@1d88000`, `crypto@1dfa000`, `dma-controller@1dc4000`
 - `coresight` nodes (`cti@*`, `funnel@*`, `replicator@*`, `stm@*`, `tmc@*`, `tpda@*`, `tpdm@*`, `ete-0..7`)
 - `/reserved-memory/memory@9fd00000` (`qcom,rmtfs-mem`), `/reserved-memory/memory@bb000000`, and non-zero `memory@e0000000` (`0x600000`) / `memory@e0b00000` (`0x4af3000`).
+
+---
+
+## 5. Stock `dtbo.img` Index 2 Overlay Compatibility Analysis
+
+### 5.1 Stock `dtbo.img` Inspection & Target Entry
+
+Inspection of `/tmp/stock_dtbo/dtbo.img` (DTBO header `magic = 0xd7b7ab1e`, `total_size = 10,734,028` bytes, 19 entries) confirms entry `2` (`dtbo_2.dtb`, offset `0x124770`, size `892,297` bytes, `sha256: 2463098cdc17497a8389fcc96da1db4abd550ab7e3ad5e336388a378ec5945e4`) corresponds to the realme GT 2 Pro (`ferrari` / `RE547F`, `ro.boot.dtbo_idx=2`):
+
+- `model = "Qualcomm Technologies, Inc. Waipio MTP with PM8010,ferrari"`
+- `compatible = "qcom,waipio-mtp", "qcom,waipio", "qcom,mtp"`
+- `qcom,msm-id = <0x1c9 0x20000 0x1e2 0x20000 0x1c9 0x10000 0x1e2 0x10000>`
+- `qcom,board-id = <0x10008 0x00>`
+- `oplus,project-id = <0x216ac 0x547f>` (`136876`, `21631`)
+
+### 5.2 Overlay Application Tests (`fdtoverlay`)
+
+`dtbo_2.dtb` contains **125 fragments**, **0** `target-path` entries, and **120** external symbol references in `/__fixups__` (38 used as `fragment@N:target:0` targets and 82 used solely in property phandle fixups). Every fragment relies on base-DTB `/__symbols__` resolution:
+
+| Base DTB | `fdtoverlay` Result | Observed Error / Behavior |
+|---|---|---|
+| Stock `dtb0` (`/tmp/stock_dtbs/stock_0.dtb`, 1,469 `/__symbols__`) | **`rc=0`** | Applies cleanly (`0` of 120 `__fixups__` missing; 112 resolve to `/soc/...`, 8 to `/soc`, `/cpus/cpu@{0,400,700}`, `/firmware`, `/reserved-memory`, `/reserved-memory/{video,adsp}_region@...`) |
+| Mainline `out/dist/sm8450-realme-gt2pro.dtb` (no `-@`) | **`rc=1`** | Immediate `FDT_ERR_BADOFFSET`: `base blob does not have a '/__symbols__' node, make sure you have compiled the base blob with '-@' option` |
+| Mainline DTS compiled with `dtc -@` (542 `/__symbols__`, `/tmp` test) | **`rc=1`** | Immediate `FDT_ERR_NOTFOUND` due to 102 unresolved symbols |
+
+### 5.3 Symbol & Path Mismatch Breakdown (`18` matched / `102` missing)
+
+Even when compiled with `dtc -@` (542 symbols total), only **18 of 120** `__fixups__` symbol names from `dtbo_2` exist in the mainline DTB, and even those 18 differ in node paths, `#address-cells`/`#size-cells`, or bindings:
+
+- **18 matched symbol names (with structural path/binding differences)**:
+  - `soc` -> `/soc@0` (64-bit cells) vs. Stock `/soc` (32-bit cells); 18 fragments target `soc` directly (e.g., `fragment@13`, `fragment@19`, `fragment@29`, `fragment@51`, `fragment@97`, `fragment@98`, `fragment@120`).
+  - `tlmm` -> `/soc@0/pinctrl@f100000` vs. Stock `/soc/pinctrl@f000000` (90 fixup references).
+  - `spmi_bus` -> `/soc@0/spmi@c400000` vs. Stock `/soc/qcom,spmi@c42d000` (8 `target` fragments; `fragment@0` adds `qcom,pmk8350@0`, whereas mainline already defines `pmk8350@0` via `pmk8350.dtsi`).
+  - `reserved_memory` -> `/reserved-memory` (`fragment@99` adds `splash_region`, which is already defined in [`sm8450-realme-gt2pro.dts`](../arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts#L116-L120)).
+  - `apps_rsc`, `video_mem`, `adsp_mem`, `mdss_mdp` (`display-controller@ae01000` vs. `qcom,mdss_mdp@ae00000`), `mdss_dsi0`, `mdss_dsi1`, `sdhc_2` (`mmc@8804000` vs. `sdhci@8804000`), `pm8350_{l5,l6,l7,l9,s12}`, `pm8350c_{l6,l11}`.
+- **102 missing symbol names**:
+  - **29 missing fragment `target` symbols**: `ufshc_mem`, `ufsphy_mem`, `usb0`, `usb2_phy0`, `firmware`, `qupv3_se4_i2c`, `qupv3_se9_i2c`, `qupv3_se13_i2c`, `qupv3_se14_i2c`, `cam_cci0`, `cam_cci1`, `i2c_freq_{100Khz,400Khz,1Mhz}_cci0`, `i2c_freq_{400Khz,1Mhz}_cci1`, `sde_dp`, `lpi_tlmm`, `lpass_cdc`, `spf_core_platform`, `dai_mi2s2`, `va_cdc_dma_0_tx`, `battery_charger`, `ucsi`, `fsa4480`, `wlan`, `thermal_zones`, `L1D`, `L3C`.
+  - **73 remaining missing property-phandle symbols**: PMIC rail aliases (`BOB`, `S10B`, `L2C`, `L7C`, `L8C`, `L12C`, `L13C`, `L4H`), clock/GDSC/bus handles (`clock_camcc`, `clock_dispcc`, `cam_cc_titan_top_gdsc`, `gcc_ufs_phy_gdsc`, `qmp_aop`), CPU/thermal/GPU/subsystem handles (`CPU0`, `CPU4`, `CPU7`, `APC1_pause`, `cpu5..7_hotplug`, `msm_gpu`, `cdsp_sw`), and board pinctrl states (`ts_*`, `cam_sensor_*`, `nfc_*`, `spkr*_sd_n_*`, `sdc2_*`, `tert_mi2s_*`, `wcd938x_reset_*`).
+
+**Conclusion (DTBO Hypothesis)**: Stock ABL selects `dtbo` index `2` based on board/project IDs and applies it onto the base DTB from `vendor_boot` prior to kernel handoff. Because our mainline DTB omits `/__symbols__` and uses upstream `/soc@0` node paths and labels rather than the 120 downstream symbol names expected by `dtbo_2`, stock ABL overlay application cannot succeed (`FDT_ERR_BADOFFSET` without `-@`, `FDT_ERR_NOTFOUND` even with `-@`). This is a primary candidate for pre-kernel boot failure on `E2` even after fixing the 4-FDT chain via `mkvendorboot_dtb_inplace.py`, and must be tested once fastboot USB access to `b45e5986` is restored.
+
+---
+
+## 6. Downstream Android 12 Kernel Compatibility Boundary (Separate from Issue #10)
+
+Even if ABL completes DTB selection and DTBO overlay without aborting, pairing the unmodified stock Android 12 kernel (`boot_a_A12.img`, Linux 5.10 downstream) with an upstream Linux 7.3 mainline DTB hits a separate, non-DTBO compatibility boundary. Verified differences between `/tmp/stock_dtb0.dts` and our compiled mainline DTB (`out/dist/sm8450-realme-gt2pro.dtb`) include:
+
+| Subsystem | Stock A12 DTB (`/tmp/stock_dtb0.dts`) | Mainline 7.3 DTB (`out/dist/sm8450-realme-gt2pro.dtb`) | Downstream Impact |
+|---|---|---|---|
+| Root `compatible` | `"qcom,waipio"` (L5) | `"realme,gt2pro", "qcom,sm8450"` (L8) | Downstream board/mach matching expects `qcom,waipio` |
+| Serial / GENI UART | `compatible = "qcom,msm-geni-console"` under `/soc/qcom,qup_uart@99c000` (L10416) | `compatible = "qcom,geni-debug-uart"` under `/soc@0/geniqup@9c0000/serial@99c000` (L1549) | Downstream `msm_geni_serial` driver does not bind to `qcom,geni-debug-uart` |
+| SPMI bus | `/soc/qcom,spmi@c42d000` (`spmi_bus` / `spmi0_bus`, L9708) | `/soc@0/spmi@c400000` (L3146) | Downstream SPMI/PMIC drivers probe `qcom,spmi@c42d000` binding and single-bus layout |
+| PSCI | `/soc/psci` (`compatible = "arm,psci-1.0"`, L1172-1173) | Root `/psci` (`compatible = "arm,psci-1.0"`, L570-571) | Downstream SMP/idle setup checks `/soc/psci` |
+| Clocks / TLMM | `qcom,waipio-gcc` (L761), `qcom,waipio-pinctrl` (L1477) | `qcom,gcc-sm8450` (L996), `qcom,sm8450-tlmm` (L3473) | Core clock and pinctrl drivers fail to probe on stock 5.10 kernel |
+
+Per Issue #10 scope, we intentionally **do not** port mainline `sm8450-realme-gt2pro.dts` to downstream `qcom,waipio` bindings. Once slot `_b` control (`ctl-stock-unmodified`) and in-place mainline DTB (`dtbtest-inplace-ourdtb`) are measured on hardware, the mainline DTB must be evaluated with a working mainline kernel (`Image.gz`), not only the downstream A12 kernel.
