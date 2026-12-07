@@ -118,7 +118,7 @@ VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
 STOCK_VENDOR_BOOT="${STOCK_VENDOR_BOOT:-${HOME}/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img}"
 KERNEL_IMAGE="${KERNEL_IMAGE:-Image.gz}"
 BUSYBOX="${BUSYBOX:-}"
-DEFAULT_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7"
+DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 VENDOR_CMDLINE="${VENDOR_CMDLINE:-${DEFAULT_CMDLINE}}"
 

@@ -42,7 +42,7 @@ CONFIG_COMPAT=y
 # CONFIG_ARM64_GCS is not set
 # CONFIG_ARM64_LSUI is not set
 # CONFIG_ARM64_SVE is not set
-CONFIG_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7"
+CONFIG_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr"
 # CONFIG_EFI is not set
 CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
 CONFIG_ENERGY_MODEL=y

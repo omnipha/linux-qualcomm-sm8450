@@ -306,3 +306,58 @@ On `2026-12-07T15:44:48Z` (`16:44:48` CET), unit `b45e5986` (`RMX3300`, `RE547F`
 
 1. **Test logic & `dtb0` isolation confirmed**: replacing `dtb0` with `out/dist/dtb0-stock.bin` (`vendor_boot-stockdtb0.img`) eliminated the 10 s ABL fastboot fallback seen with `vendor_boot-framed.img` (`2f151572...`) and reproduced the Test A kernel-boot path (`DEAD` before USB init with `boot_a = out/dist/boot.img`). Thus ABL's rejection in `vendor_boot-framed.img` is caused strictly by the `dtb0` window `[12619776..13113294)` (either its DTB content under H2 or the mismatch against the stock `AVB0` hash descriptor at `14,602,240` covering `[0..14602240)`).
 2. **Hardware blocker (`Schritt 2` deferred)**: because the control probe entered the kernel-boot path and died before USB initialization, unit `b45e5986` is offline (`DEAD`) and post-reboot `slot-retry-count:a` could not be read. Manual button/power-cycle recovery back to bootloader fastboot (`18d1:d00d`) is required before running `Schritt 2` (binary slicing of `dtb0`, max 4 flash cycles) and checking whether `slot-retry-count:a` changed.
+
+---
+
+## 12. Display-Konsole & Kernel-Bringup-Debug (Hypothese H3 & Offline-Analysen, 2026-12-07)
+
+### 12.1 Hypothese H3 — `splash_region`, `simple-framebuffer` und `/chosen` (`dtc`-Vergleich)
+
+Decompilation via `dtc -I dtb -O dts` across stock `dtb0` (`/tmp/stock_dtb0.dtb`, `493,518` B, 22,496 DTS lines), our DTB (`out/dist/sm8450-realme-gt2pro.dtb`, `160,024` B after cmdline rebuild, 7,762 DTS lines), and the ferrari DTBO (`/tmp/dtbo_ferrari.dtb`, `892,297` B, 17,446 DTS lines) confirms:
+
+| Node / Property | Stock `dtb0` (`/tmp/stock_dtb0.dtb`) | Mainline DTB (`out/dist/sm8450-realme-gt2pro.dtb`) | Ferrari Overlay (`/tmp/dtbo_ferrari.dtb`) |
+|---|---|---|---|
+| `/chosen/stdout-path` | `"/soc/qcom,qup_uart@99c000:115200n8"` | `"serial0:115200n8"` | absent |
+| `/chosen/bootargs` | `"console=ttyMSM0,115200n8 loglevel=6 ..."` | `"earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr"` | absent |
+| `/chosen/framebuffer@b8000000` (`simple-framebuffer`) | **absent** | **present** (`compatible = "simple-framebuffer"`, `reg = <0x00 0xb8000000 0x00 0x2b00000>`, `width = <0x438>` = 1080, `height = <0x96c>` = 2412, `stride = <0x10e0>` = 4320, `format = "a8r8g8b8"`) | **absent** |
+| `/reserved-memory` | 52 child nodes (`hyp_region@80000000` .. `mem_dump_region`); **no `splash_region`** | 42 child nodes including `splash_region` (`reg = <0x00 0xb8000000 0x00 0x2b00000>`, `label = "cont_splash_region"`, `no-map`) and `ramoops@e8000000` | `fragment@99` (`target = <&reserved_memory>`) adds `splash_region` (`reg = <0x00 0xb8000000 0x00 0x2b00000>`, `label = "cont_splash_region"`) |
+| `/__symbols__` | `1,469` symbols (no `splash_memory`, no `framebuffer0`) | `544` symbols (`splash_memory = "/reserved-memory/splash_region"`, `framebuffer0 = "/chosen/framebuffer@b8000000"`) | `splash_memory = "/fragment@99/__overlay__/splash_region"` |
+
+**Result & Options (H3):**
+- Stock `dtb0` itself contains neither `splash_region` nor `simple-framebuffer`, yet `/tmp/dtbo_ferrari.dtb` `fragment@99` injects `splash_region` into `/reserved-memory` whenever the overlay is applied (verified by `fdtoverlay -i /tmp/stock_dtb0.dtb -o /tmp/stock_merged.dtb /tmp/dtbo_ferrari.dtb`, `rc=0`).
+- Removing `splash_region` from our base DTB alone is therefore insufficient as long as ABL applies `dtbo_ferrari` (`dtbo_idx=2`): `fragment@99` re-creates `/reserved-memory/splash_region`.
+- Options for controlling display handoff on `sm8450-realme-gt2pro.dtb`:
+  1. Keep `/chosen/framebuffer@b8000000` (`simple-framebuffer`) so `simpledrm` + `fbcon` can take over the continuous-splash buffer (`0xb8000000`, `0x2b00000`) when ABL leaves the display pipe active.
+  2. Omit `splash_region` **and** `framebuffer0` in a base DTB **without** overlay application (or with a modified/disabled `fragment@99` if DTBO is ever customized — noting `dtbo` is a guarded partition and must not be flashed without owner approval), or omit `reserved_memory` from `/__symbols__` if avoiding `fragment@99` (which would also block `fragment@31` targeting `reserved_memory`).
+
+### 12.2 Kernel Cmdline Rebuild, Header v4 Verification & Display-Console Flash Test (`label=display-console`)
+
+- **Updated cmdline** in [`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`](../arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts#L67), [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha_sm8450_defconfig#L45), and [`build-gt2pro.sh`](../build-gt2pro.sh#L121):
+  ```
+  earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr
+  ```
+- **Build & header v4 verification** (`./build-gt2pro.sh`, `Image.gz` + `mkbootimg --header_version 4`):
+  - `out/dist/Image.gz`: `8,270,910` B (`sha256: cd67fd11049b41f9aba54b76feb67133ce6d27ff369d2afd072d54f9e0a8a0ab`).
+  - `out/dist/boot.img`: `9,314,304` B (`sha256: 06ae3cb79562e816cf7be0673851c40ce1c01db80cf677a37c34b49a7433040a`).
+  - Binary header check (`boot_img_hdr_v4`): `magic = b'ANDROID!'`, `header_version@40 = 4`, `header_size@20 = 1584`, `kernel_size@8 = 8270910` (`== Image.gz`), `ramdisk_size@12 = 1034649`, `cmdline@44` exact match.
+- **Hardware Flash & 120 s Measurement (`2026-12-07T16:00:12Z` .. `16:02:22Z`, `b45e5986`, slot `_a`):**
+  - Pre-flash: `pgrep -a -x fastboot` empty, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`, `is-userspace: no`.
+  - Flashed `boot_a` = `out/dist/boot.img` (`0.494s` OKAY) + `vendor_boot_a` = byte-exact stock `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8...`, `6.956s` OKAY), `set_active a` (`0.001s` OKAY, `slot-retry-count:a: 7`), `reboot` at `16:00:21Z` (`0.001s` OKAY).
+  - **USB/Host Measurement (121 s, 24 samples at 5 s intervals)**: **`RESULT=DEAD`** (`FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`); `journalctl -k`: `Dez 07 17:00:21 vmware007 kernel: usb 1-1: USB disconnect, device number 29` with no subsequent USB enumeration.
+  - **Display status**: Physical display output cannot be observed from the host; owner visual check / photo is required to determine whether kernel text appeared on the screen or only the realme logo remained visible. Raw log in local `out/dist/flash-test.log` (`label=display-console`).
+
+### 12.3 Offline Display-Console & DTB Variant Verification (Aufgabe 3)
+
+1. **`fdtoverlay` on rebuilt DTB (`out/dist/sm8450-realme-gt2pro.dtb` + `/tmp/dtbo_ferrari.dtb`)**:
+   - `fdtoverlay -i out/dist/sm8450-realme-gt2pro.dtb -o /tmp/merged.dtb /tmp/dtbo_ferrari.dtb` -> **`rc=0`**.
+   - Verified in `/tmp/merged.dtb` via `fdtget`: `/chosen:bootargs` retains the full updated cmdline (`earlycon=tty0,115200n8 ... nokaslr`), `/reserved-memory/splash_region` (`label = "cont_splash_region"`, `reg = <0x0 0xb8000000 0x0 0x2b00000>`) is present, and `/chosen/framebuffer@b8000000:compatible = "simple-framebuffer"` is preserved.
+2. **Second DTB variant without `splash_region` and without `/chosen/framebuffer@b8000000` (`/tmp/nosplash.dtb`, `159,590` B)**:
+   - Compiled with `dtc -@` from `sm8450-realme-gt2pro.dts` minus `framebuffer@b8000000` and `splash_region` (leaving only `stdout-path` + `bootargs` in `/chosen`).
+   - `fdtoverlay -i /tmp/nosplash.dtb -o /tmp/nosplash_merged.dtb /tmp/dtbo_ferrari.dtb` -> **`rc=0`** (`1,001,323` B).
+   - Verified in `/tmp/nosplash_merged.dtb`: `fragment@99` re-injects `/reserved-memory/splash_region` (`reg = <0x0 0xb8000000 0x0 0x2b00000>`, `label = "cont_splash_region"`), `/chosen:bootargs` stays intact, and `/chosen/framebuffer@b8000000` remains absent (`FDT_ERR_NOTFOUND`).
+3. **Kernel framebuffer/DRM config check** (`arch/arm64/configs/omnipha_sm8450_defconfig` & `out/.config`):
+   - Enabled (`=y`): `CONFIG_FB=y` (defconfig L370 / `.config` L3370), `CONFIG_FRAMEBUFFER_CONSOLE=y` (L779 / L3428), `CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y` (L780 / L3430), `CONFIG_DRM_SIMPLEDRM=y` (L369 / L3346), `CONFIG_VT_CONSOLE=y` (L782 / L2148).
+   - Disabled: `# CONFIG_DRM_MSM is not set` (`.config` L3290) and all `CONFIG_DRM_PANEL_*` panel drivers are unset (`.config` L3296–L3330, L3352). Consequently, `simple-framebuffer` (`simpledrm` + `fbcon`) is the only active display-console driver path in this kernel; note also that stock `vendor_boot` (`dtb0` + `dtbo_ferrari`) does not statically contain a `/chosen/framebuffer@*` node (ABL must inject it at runtime, or an accepted mainline DTB must carry `framebuffer@b8000000`).
+4. **RAM base confirmation**:
+   - Both stock `dtb0` and `out/dist/sm8450-realme-gt2pro.dtb` set `/memory` to `reg = <0x00 0x00 0x00 0x00>` for ABL population.
+   - Physical RAM base `0x80000000` (not `0xa0000000` from `sm8450.dtsi`) is confirmed by commit `706087b00` and `phone-second-life/devices/mb009/README.md` (`hyp_region@80000000` .. `qtee_region@e9b00000` in live FDT `/sys/firmware/devicetree/base`).
