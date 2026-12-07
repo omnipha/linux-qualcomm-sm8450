@@ -702,6 +702,47 @@ Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha
    - `ramoops` in `T2.1` entspricht noch dem Stock-`ramoops_region` (`alloc-ranges`, `size = 0x240000`, `console-size = 0x40000`, `pmsg-size = 0x200000`, **ohne** `record-size` und **ohne** `no-map`); `T2.2` (`vendor_boot-t2_2.img` mit `ramoops@e8000000`, `record-size = 0x40000`, `no-map`) liegt verifiziert bereit, falls nach Recovery weiterhin Pstore benötigt wird.
 4. **Aktueller Hardware-Blocker**: Nach `T2.1` (`RESULT=DEAD`) befindet sich `b45e5986` offline vor USB-Init (kein `fastboot`, kein `adb`, letzter Kernel-Log `usb 1-1: USB disconnect, device number 44` um `20:27:22`). Für weitere Bisection-Schritte (binäre Suche auf Stock-`dtb0` vs. unser DTB bzw. `T2.2`) ist zunächst ein Display-Foto (Aufgabe B) und danach manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) erforderlich.
 
+---
+
+## 19. mb005-Weg (`boot.img` v2 mit DTB) & Mainline-Adaption auf Stock-`dtb0`-Basis (cont13, 2026-12-07)
+
+### 19.1 Aufgabe A — `boot.img` mit DTB (`test3-mb005-bootdtb`)
+
+1. **Offline-Prüfung `/usr/bin/mkbootimg` (AOSP)**:
+   - `/usr/bin/mkbootimg` unterstützt `--header_version 4` **nicht** mit `--dtb`: `write_header_v3_and_above()` schreibt kein `dtb_size`/`dtb_offset`-Feld, und `write_data()` hängt `args.dtb` ausschließlich bei `--header_version == 2` an. Ein Testbau mit `--header_version 4 --dtb out/dist/sm8450-realme-gt2pro.dtb` war byte-identisch mit `out/dist/boot.img`.
+   - Daraufhin wurde nach mb005-Muster `out/dist/boot-mb005-v2.img` (`9,994,240` B, `sha256: 63a35268a01efa020626506e209b8dfca0bfaa3e9ee4af61b804b394cbddf5b8`) mit `--header_version 2 --base 0x00000000 --kernel_offset 0x00008000 --ramdisk_offset 0x01000000 --second_offset 0x00000000 --tags_offset 0x00000100 --dtb_offset 0x01f00000 --pagesize 4096` aus `out/dist/Image.gz` (`8,788,289` B), `out/dist/initramfs.cpio.gz` (`1,034,649` B) und `out/dist/sm8450-realme-gt2pro.dtb` (`159,934` B, `sha256: 95d28c27f07d70d3711a40cda496f5e960452bde5552c19a18371de053c478ee`) gebaut.
+   - **Binär-Check (`boot-mb005-v2.img`)**: `magic = ANDROID!`, `kernel_size@8 = 8788289`, `ramdisk_size@16 = 1034649`, `header_version@40 = 2`, `header_size@1644 = 1660`, `dtb_size@1648 = 159934`, `dtb_addr@1652 = 0x1f00000`, `cmdline@64 = "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr"`, `unpack_bootimg`-Abgleich für Kernel/Ramdisk/DTB byte-identisch.
+2. **Hardware-Messung (`b45e5986`, Slot `_a`, `label=test3-mb005-bootdtb`)**:
+   - **Pre-Flash (`19:48:41Z`)**: `pgrep -a -x fastboot` leer, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`, `is-userspace: no`, `product: taro`.
+   - **Flash**: `boot_a` = `out/dist/boot-mb005-v2.img` (`0.517s` OKAY), `vendor_boot_a` = Stock `vendor_boot_a_A12.img` (`sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.502s` OKAY), `set_active a`, `reboot` (`19:48:50Z`).
+   - **Ergebnis**: **`BOOTED_FASTBOOT_FALLBACK`** nach `5` s (`20:48:50 -> 20:48:55` lokal, `ELAPSED_S=9`), `slot-retry-count:a: 7`, `slot-unbootable:a: no`. Der SM8450-ABL akzeptiert `boot.img` v2 (mb005-Weg) **nicht**; der Pfad ist damit widerlegt.
+
+### 19.2 Aufgabe B — Live-DTB-Status
+
+- Nicht ausführbar in cont13, da `b45e5986` zu Beginn im Bootloader-Fastboot (`18d1:d00d`, `adb devices` leer) stand und nach `test3-mb005-bootdtb` direkt wieder in Fastboot zurückkehrte. Ein Boot nach Stock-Android wurde nicht durchgeführt, um keinen Verlust des Fastboot-Kanals über den in Abschnitt 14.3 belegten MIDI-ohne-ADB-Zustand (`18d1:4ee8`) zu riskieren.
+
+### 19.3 Aufgabe C — Mainline-Adaption auf Stock-`dtb0`-Basis (`test3-stockdtb-mainline`)
+
+1. **Aufbau & Offline-Verifikation (`out/dist/test3/vendor_boot-t3_mainline.img`)**:
+   - Ausgehend von `out/dist/test2/stock_base.dts` (`out/dist/dtb0-stock.bin`, `/soc` 32-bit, Stock-`qcom,waipio`, `/ddr-regions`, `/idle-states`, `/sram@17D09400`) wurden die P1-Mainline-Anpassungen eingespielt:
+     - `/reserved-memory`: `ramoops@e8000000` (`reg = <0 0xe8000000 0 0x280000>`, `record-size = <0x40000>`, `console-size = <0x40000>`, `pmsg-size = <0x200000>`, `no-map;`) sowie `splash_region` (`reg = <0 0xb8000000 0 0x2b00000>`, `label = "cont_splash_region"`, **`no-map;`**).
+     - `/chosen`: `stdout-path = "framebuffer0"`, `bootargs` (`earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr`), `framebuffer@b8000000` (`simple-framebuffer`, `memory-region` auf `splash_region`, 5 MDSS-Clocks `DISP_CC_MDSS_AHB_CLK`/`GCC_DISP_HF_AXI_CLK`/`GCC_DISP_SF_AXI_CLK`/`DISP_CC_MDSS_VSYNC_CLK`/`DISP_CC_MDSS_MDP_CLK` + `power-domains = <&dispcc MDSS_GDSC>`).
+     - `/soc`: `clock-controller@100000` (`qcom,gcc-sm8450`, `#power-domain-cells = <1>`), `clock-controller@af00000` (`qcom,sm8450-dispcc`, `#power-domain-cells = <1>`, `status = "okay"`), `rsc@17a00000/qcom,rpmhclk` (`qcom,sm8450-rpmh-clk`), `power-controller` (`qcom,sm8450-rpmhpd` + `opp-table`/`opp4`), `regulators-0` (`qcom,pm8350-rpmh-regulators` mit `smps11/12`, `ldo2/5`) & `regulators-1` (`qcom,pm8350c-rpmh-regulators` mit `bob`, `ldo1`) + `/vph-pwr-regulator`, `phy-ml@88e3000` (`qcom,sm8450-usb-hs-phy`, `qcom,usb-snps-hs-7nm-phy`), `usb-ml@a600000` (`qcom,sm8450-dwc3`, `qcom,snps-dwc3`, `dr_mode = "peripheral"`, `maximum-speed = "high-speed"`, `qcom,select-utmi-as-pipe-clk`, ohne `usb-role-switch`), `geniqup-ml@9c0000` + `serial@99c000` (`qcom,geni-debug-uart`); stock-`ssusb@a600000` auf `status = "disabled"` gesetzt sowie `ufshc@1d84000` / `qcom,kgsl-3d0@3d00000` / `qcom,adreno-smmu` vom `vmlinux`-Match entkoppelt.
+   - Zur Einhaltung des `493,518`-B-Slots wurden `450` unbenutzte Coresight/Debug-Einträge aus `/__symbols__` entfernt (alle `120` `__fixups__`-Symbole von `dtbo_ferrari.dtb` plus `framebuffer0` blieben erhalten) und Strings suffix-dedupliziert (`462,675` B, per `size_dt_strings` auf `493,518` B gepaddet, `sha256: e925e4081c7369b437b02b79ee8ff509052ef2c3f614755d63406a4d1c2d84d8`).
+   - **Offline-Abnahme**: `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb` ergab `rc=0` sowohl auf dem Roh-DTB als auch auf dem aus `vendor_boot-t3_mainline.img` (`201,326,592` B, `sha256: 530e6c00c9372894d1d07e2840800dfb54f5ac97418b72a665e88011e82adcba`) extrahierten eingebetteten `dtb0`; `0` Diff-Bytes außerhalb `[12619776..13113294)`; im gemergten DTB blieben `splash_region/no-map`, `ramoops@e8000000` und `usb-ml@a600000` (`peripheral`, ohne `usb-role-switch`) intakt und `ssusb@a600000` `disabled`.
+2. **Hardware-Messung (`b45e5986`, Slot `_a`, `label=test3-stockdtb-mainline`)**:
+   - **Pre-Flash (`19:55:59Z`)**: `pgrep -a -x fastboot` leer, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`, `is-userspace: no`, `product: taro`.
+   - **Flash**: `boot_a` = `out/dist/boot.img` (`sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, `0.525s` OKAY), `vendor_boot_a` = `out/dist/test3/vendor_boot-t3_mainline.img` (`sha256: 530e6c00c9372894d1d07e2840800dfb54f5ac97418b72a665e88011e82adcba`, `7.054s` OKAY), `set_active a`, `reboot` (`19:56:08Z`).
+   - **Ergebnis (`19:56:12Z .. 19:58:08Z`, 120 s)**: **`RESULT=DEAD`** (`DETAIL=timeout_120s`, `ELAPSED_S=120`, `journalctl -k`: `usb 1-1: USB disconnect, device number 47` um `20:56:08`, kein Fastboot-Fallback, kein USB-Gadget).
+
+### 19.4 Aufgabe D — Bewertung & aktueller Hardware-Blocker
+
+1. **ABL-Akzeptanz für Mainline-Nodes auf Stock-`dtb0`-Basis belegt**: Im Gegensatz zu unserem DTS (`ourdtb`, selbst mit `/soc`-32-bit in `T2.5`) akzeptiert der ABL die mainline-adaptierte Stock-`dtb0`-Variante `t3_mainline.dtb` (inkl. `qcom,gcc-sm8450`, `qcom,sm8450-dispcc`, `qcom,sm8450-rpmh-clk`, `qcom,sm8450-rpmhpd`, `qcom,pm8350/c-rpmh-regulators`, `qcom,sm8450-dwc3`, `qcom,sm8450-usb-hs-phy`, `framebuffer@b8000000` mit Clocks/GDSC, `ramoops@e8000000` und `splash_region/no-map`) ohne Fastboot-Fallback und startet den Kernel-Boot-Pfad.
+2. **Nächste Schritte (Aufgabe D)**:
+   - **Display-Foto vom Owner anfordern** vor einem Reboot, um zu prüfen, ob `simpledrm`/`fbcon` mit den nun gebundenen MDSS-Clocks/`MDSS_GDSC`/`splash_region no-map;` erste Kernel-Zeilen ausgibt.
+   - **Hardware-Blocker**: Nach `RESULT=DEAD` ist `b45e5986` offline vor USB-Init (kein `fastboot`, kein `adb`). Für weitere Tests (bzw. Pstore-Readback mit `T2.2`) ist manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) nötig (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol−` halten; `slot-retry-count:a` vor nächstem Flash prüfen).
+
+
 
 
 
