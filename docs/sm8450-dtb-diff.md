@@ -408,3 +408,52 @@ Decompilation via `dtc -I dtb -O dts` across stock `dtb0` (`/tmp/stock_dtb0.dtb`
   - Geflasht: `boot` = `out/dist/boot.img` (`0.531s` OKAY), `vendor_boot` = byte-exakter Stock `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.323s` OKAY), `set_active a` (`0.032s` OKAY), `reboot` (`16:23:41Z`, `0.051s` OKAY).
   - **Ergebnis (122 s, 5-s-Takt)**: `DETECTED=none`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`; `journalctl -k`: `Dez 07 17:23:41 vmware007 kernel: usb 1-1: USB disconnect, device number 30` (keine erneute USB-Enumeration). Rohlog in `out/dist/flash-test.log` (`label=fb-console`).
   - **Hinweis**: Da `vendor_boot` per Vorgabe byte-exakter Stock blieb (weil `out/dist/vendor_boot.img` unter H2 noch in Fastboot zurückfällt), bootete der Kernel (`CONFIG_DRM_MSM=y`, `CONFIG_DRM_SIMPLEDRM=y`) gegen das Stock-`dtb0` + `dtbo_ferrari` (ohne `framebuffer@b8000000` im Basis-DTB). Physische Display-Ausgabe (Text vs. nur realme-Logo) erfordert Owner-Sichtprüfung vor Ort sowie ggf. Tasten-Recovery zurück in Fastboot (`18d1:d00d`).
+
+---
+
+## 14. Pstore-/Ramoops-Analyse & Hardware-Probe (cont10, `label=pstore-readback`, 2026-12-07)
+
+### 14.1 Stock-DTB/`bootargs` vs. Mainline-DTS/Kconfig (`ramoops` / `pstore`)
+
+1. **Stock `dtb0` (`/tmp/stock_dtb0.dtb`) & `dtbo_ferrari` (`/tmp/dtbo_ferrari.dtb`)**:
+   - `/reserved-memory/ramoops_region` existiert in Stock `dtb0` (`dtc -I dtb -O dts /tmp/stock_dtb0.dtb`):
+     - `compatible = "ramoops";`
+     - `alloc-ranges = <0x00 0x00 0xffffffff 0xffffffff>;` (dynamische Allokation ohne festes `reg` und ohne `no-map`)
+     - `size = <0x00 0x240000>;` (`2,25` MiB)
+     - `pmsg-size = <0x200000>;` (`2` MiB)
+     - `console-size = <0x40000>;` (`256` KiB)
+     - `mem-type = <0x02>;` (`MEM_TYPE_NORMAL`, gecacht)
+     - **kein `record-size`** (Stock nutzt `console-ramoops-0` und `pmsg-ramoops-0`, keine `dmesg-ramoops-*`-Zone).
+   - Stock `/chosen/bootargs`: `console=ttyMSM0,115200n8 loglevel=6 ... ftrace_dump_on_oops pstore.compress=none ...`
+   - `/tmp/dtbo_ferrari.dtb` enthält keinen `ramoops`-Knoten.
+
+2. **Mainline-DTS (`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts` L129–136) & Kconfig (`out/.config`)**:
+   - `/reserved-memory/ramoops@e8000000` in unserem DTS / `out/dist/sm8450-realme-gt2pro.dtb`:
+     - `compatible = "ramoops";`
+     - `reg = <0x0 0xe8000000 0x0 0x280000>;` (`2,5` MiB fest)
+     - `record-size = <0x40000>;` (`256` KiB)
+     - `console-size = <0x40000>;` (`256` KiB — ausreichend für `initcall_debug`)
+     - `pmsg-size = <0x200000>;` (`2` MiB)
+     - `no-map;` (`mem-type` weggelassen → Default `0` = write-combined)
+     - `dump_oops` / `max-reason`: `no-dump-oops` und `max-reason` nicht gesetzt → [`fs/pstore/ram.c`](../fs/pstore/ram.c#L675-L678) setzt `pdata->max_reason = KMSG_DUMP_OOPS` (entspricht `dump_oops=1`).
+   - Kconfig (`arch/arm64/configs/omnipha_sm8450_defconfig` & `out/.config`):
+     - `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y`, `CONFIG_PSTORE_PMSG=y`, `# CONFIG_PSTORE_COMPRESS is not set`, `# CONFIG_PSTORE_BLK is not set`, `CONFIG_PSTORE_DEFAULT_KMSG_BYTES=10240`.
+     - Ein eigenes Kconfig-Symbol `CONFIG_PSTORE_RECORD_BACKEND` existiert in `fs/pstore/Kconfig` (Linux 7.3) nicht; das Backend stellt `CONFIG_PSTORE_RAM=y` (`ramoops`).
+
+3. **Architektur-Hinweis für den Stock-Readback**:
+   - Solange `vendor_boot` byte-exakt Stock (`vendor_boot_a_A12.img`) ist, erhält unser Kernel vom ABL das **Stock-`dtb0`** (nicht `sm8450-realme-gt2pro.dtb`) und nutzt daher `/reserved-memory/ramoops_region` (`alloc-ranges`, `size=0x240000`, `console-size=0x40000`, `pmsg-size=0x200000`, `mem-type=2`, `record-size=0`).
+   - In Linux 7.3 wird der Plattform-Device-Eintrag für `/reserved-memory/ramoops_region` erst in `of_platform_default_populate_init()` (`arch_initcall_sync`, [`drivers/of/platform.c`](../drivers/of/platform.c#L566-L573)) angelegt. Stirbt unser Kernel davor, oder vergibt `memblock_phys_alloc_range` in 7.3 eine andere physische Adresse als im Stock-5.10-Kernel, oder löscht der harte PMIC-Reset beim Tasten-Recovery den DRAM, bleibt `/sys/fs/pstore/` nach dem Stock-Boot leer.
+
+### 14.2 Hardware-Flash & 120-s-Messung (`label=pstore-readback`)
+
+- **Pre-Flash (`2026-12-07T17:17:41Z`, Unit `b45e5986`, Slot `_a`)**:
+  - `pgrep -a -x fastboot` leer, `current-slot: a`, `slot-retry-count:a: 7` (`< 8`), `slot-unbootable:a: no`, `slot-successful:a: no`, `unlocked: yes`, `is-userspace: no`, `product: taro`.
+  - `out/dist/boot.img`: `9,830,400` B (`sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`), `header_version@40 = 4`, `kernel_size@8 = 8,788,289`, `ramdisk_size@12 = 1,034,649`, `cmdline@44 = 'earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr'`.
+- **Flash & Reboot**:
+  - `boot_a` = `out/dist/boot.img` (`0.528s` OKAY), `vendor_boot_a` = Stock `vendor_boot_a_A12.img` (`sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.409s` OKAY), `set_active a` (`0.031s` OKAY), `reboot` (`0.051s` OKAY).
+- **120-s-Messung (`17:17:49Z` .. `17:19:52Z`, 24 Samples im 5-s-Takt)**:
+  - **`RESULT=DEAD`** (`DETECTED=none`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`).
+  - `journalctl -k`: `Dez 07 18:17:51 vmware007 kernel: usb 1-1: USB disconnect, device number 31` (danach keine USB-Enumeration). Rohlog in `out/dist/flash-test.log` (`label=pstore-readback`).
+- **Blocker vor Schritt 5 (Stock-Kernel-Rückflash & Pstore-Readback)**:
+  - Da der Kernel im `DEAD`-Zustand ohne Fastboot-Fallback hängt, ist `fastboot` für Schritt 5 (`flash boot boot_a_A12.img` → Android booten → `/sys/fs/pstore/` auslesen) ohne physische Tasten-Recovery (`Vol+ + Power` bis schwarz, dann `Vol−` laut `devices/mb009/tastenkombis-usb-modes.md`) nicht erreichbar.
+
