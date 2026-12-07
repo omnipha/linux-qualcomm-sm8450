@@ -361,3 +361,50 @@ Decompilation via `dtc -I dtb -O dts` across stock `dtb0` (`/tmp/stock_dtb0.dtb`
 4. **RAM base confirmation**:
    - Both stock `dtb0` and `out/dist/sm8450-realme-gt2pro.dtb` set `/memory` to `reg = <0x00 0x00 0x00 0x00>` for ABL population.
    - Physical RAM base `0x80000000` (not `0xa0000000` from `sm8450.dtsi`) is confirmed by commit `706087b00` and `phone-second-life/devices/mb009/README.md` (`hyp_region@80000000` .. `qtee_region@e9b00000` in live FDT `/sys/firmware/devicetree/base`).
+
+---
+
+## 13. Display-Konsole nach mb005-Muster (`label=fb-console`, 2026-12-07)
+
+### 13.1 Offline-Belegarbeit: DTS-Labels, `splash_region`-Test & Kconfig-Prüfung
+
+1. **Verifizierte `sm8450.dtsi`-Bezeichner für `framebuffer0`** (`arch/arm64/boot/dts/qcom/sm8450.dtsi`):
+   - Provider: `&dispcc` (`dispcc: clock-controller@af00000`, L3690) und `&gcc`.
+   - Power-Domain: `<&dispcc MDSS_GDSC>` (L3333).
+   - Alle 9 Clocks aus dem mb005-Muster (`sm8250-oneplus-instantnoodlep.dts`) existieren 1:1 in `sm8450.dtsi`:
+     - `<&dispcc DISP_CC_MDSS_AHB_CLK>` (L3335, L3360, L3532)
+     - `<&gcc GCC_DISP_HF_AXI_CLK>` (L3336, L3358, L3533)
+     - `<&gcc GCC_DISP_SF_AXI_CLK>` (L3337, L3359)
+     - `<&dispcc DISP_CC_MDSS_VSYNC_CLK>` (L3363, L3371)
+     - `<&dispcc DISP_CC_MDSS_MDP_CLK>` (L3338, L3362)
+     - `<&dispcc DISP_CC_MDSS_BYTE0_CLK>` (L3528)
+     - `<&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>` (L3529)
+     - `<&dispcc DISP_CC_MDSS_PCLK0_CLK>` (L3530)
+     - `<&dispcc DISP_CC_MDSS_ESC0_CLK>` (L3531)
+   - Zusätzlich in [`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`](../arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts): `stdout-path` auf `"framebuffer0"` umgestellt (mit Beibehaltung von `console=ttyMSM0,115200n8` in `bootargs`) und `&dispcc` von `status = "disabled"` auf `status = "okay"` gesetzt, damit `simpledrm` nicht durch ein deaktiviertes `dispcc` im `-EPROBE_DEFER` hängen bleibt.
+
+2. **`splash_region`-Entfernung & `fdtoverlay`-Rückholtest**:
+   - `splash_memory: splash_region` wurde aus `/reserved-memory` in [`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`](../arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts) entfernt (`fdtget -l out/dist/sm8450-realme-gt2pro.dtb /reserved-memory` listet nur noch `ramoops@e8000000`, kein `splash_region`).
+   - `fdtoverlay -i out/dist/sm8450-realme-gt2pro.dtb -o /tmp/merged.dtb /tmp/dtbo_ferrari.dtb` → **`rc=0`**.
+   - **Belegter Befund (`splash_region` = ja)**: `fdtget -l /tmp/merged.dtb /reserved-memory` zeigt erneut `splash_region` (`reg = <0x0 0xb8000000 0x0 0x2b00000>`, `label = "cont_splash_region"`), weil `dtbo_ferrari` `fragment@99` (`target = <&reserved_memory>`) den Knoten wieder injiziert. Außerdem bleiben `/chosen/stdout-path = "framebuffer0"`, `/chosen/framebuffer@b8000000` (inkl. `clocks` + `power-domains`) und `/soc@0/clock-controller@af00000` (`status = "okay"`) in `/tmp/merged.dtb` erhalten.
+
+3. **Kconfig-Prüfung (`omnipha_sm8450_defconfig` & `out/.config`)**:
+   - Geprüft in `drivers/gpu/drm/msm/Kconfig`, `drivers/gpu/drm/panel/Kconfig` und `drivers/video/fbdev/Kconfig`:
+     - Existieren: `CONFIG_DRM_MSM` (L3), `CONFIG_DRM_MSM_KMS` (L63, `def_bool n`), `CONFIG_DRM_MSM_KMS_FBDEV` (L74, `def_bool DRM_FBDEV_EMULATION`), `CONFIG_DRM_MSM_MDSS` (L79, `bool`), `CONFIG_DRM_PANEL` (`drivers/gpu/drm/panel/Kconfig:2`, `bool`).
+     - Existiert **nicht**: `CONFIG_FB_SIMPLE_FRAMEBUFFER` (in `drivers/video/fbdev/Kconfig:1762` existiert nur `config FB_SIMPLE`, das `depends on !DRM_SIMPLEDRM` hat und damit bei aktivem `CONFIG_DRM_SIMPLEDRM=y` nicht aktivierbar ist) → weggelassen.
+   - Falle bei `CONFIG_DRM_MSM=y`: `CONFIG_QCOM_OCMEM` (`drivers/soc/qcom/Kconfig:73`) steht auf `default m if ARCH_QCOM`, und `DRM_MSM` hat `depends on QCOM_OCMEM || QCOM_OCMEM=n`. Ohne explizites `# CONFIG_QCOM_OCMEM is not set` stuft `olddefconfig` `CONFIG_DRM_MSM` auf `=m` herunter. Mit `# CONFIG_QCOM_OCMEM is not set` und `CONFIG_DRM_MSM=y` in [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha_sm8450_defconfig) bestätigt `out/.config`:
+     - `CONFIG_DRM_MSM=y`, `CONFIG_DRM_MSM_KMS=y`, `CONFIG_DRM_MSM_MDSS=y`, `CONFIG_DRM_MSM_KMS_FBDEV=y`, `CONFIG_DRM_PANEL=y`, `CONFIG_DRM_SIMPLEDRM=y`, `CONFIG_FB=y`, `CONFIG_FRAMEBUFFER_CONSOLE=y`, `CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y`, `CONFIG_VT=y`, `CONFIG_VT_CONSOLE=y`.
+
+### 13.2 Build-, Header-v4- & Hardware-Messung (`label=fb-console`)
+
+- **Build (`./build-gt2pro.sh`) & Header-v4-Prüfung**:
+  - `out/dist/Image`: `20,695,048` B (`sha256: a8022b3f5df18af5b60ed7ba6e37cb66cca3ab23c4a016e854bbdc9161221dd2`).
+  - `out/dist/Image.gz`: `8,788,022` B (`sha256: cd5272615a2b86752c4e168aeccab1c3c48ab818b69cdad13f0ffd091532e93d`).
+  - `out/dist/sm8450-realme-gt2pro.dtb`: `159,950` B (`sha256: 7e119f9af8f93214e1c82c34936081569ed25aa11ad993ba0cee7bcd2e406926`, mit `dtc -@`).
+  - `out/dist/boot.img`: `9,830,400` B (`sha256: 8a4774d882ba4194ef09bb4b849596cf928ebf489d16b6a7af13f59e4d9e754d`).
+  - Binäre Header-Prüfung: `magic = b'ANDROID!'`, `header_version@40 = 4`, `header_size@20 = 1584`, `kernel_size@8 = 8,788,022` (`== Image.gz`), `ramdisk_size@12 = 1,034,649`, Kernel-Bereich `0x8000..0x869836` (`< 0x1000000`, kein Kernel/Ramdisk-Overlap), `cmdline@44 = 'earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr'`.
+- **Hardware-Flash & 120-s-Messung (`2026-12-07T16:23:32Z` .. `16:25:43Z`, `b45e5986`, Slot `_a`)**:
+  - Vorprüfung: `pgrep -a -x fastboot` leer, `is-userspace: no`, `product: taro`, `unlocked: yes`, `current-slot: a`, `slot-retry-count:a: 7` (`< 8`).
+  - Geflasht: `boot` = `out/dist/boot.img` (`0.531s` OKAY), `vendor_boot` = byte-exakter Stock `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.323s` OKAY), `set_active a` (`0.032s` OKAY), `reboot` (`16:23:41Z`, `0.051s` OKAY).
+  - **Ergebnis (122 s, 5-s-Takt)**: `DETECTED=none`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`; `journalctl -k`: `Dez 07 17:23:41 vmware007 kernel: usb 1-1: USB disconnect, device number 30` (keine erneute USB-Enumeration). Rohlog in `out/dist/flash-test.log` (`label=fb-console`).
+  - **Hinweis**: Da `vendor_boot` per Vorgabe byte-exakter Stock blieb (weil `out/dist/vendor_boot.img` unter H2 noch in Fastboot zurückfällt), bootete der Kernel (`CONFIG_DRM_MSM=y`, `CONFIG_DRM_SIMPLEDRM=y`) gegen das Stock-`dtb0` + `dtbo_ferrari` (ohne `framebuffer@b8000000` im Basis-DTB). Physische Display-Ausgabe (Text vs. nur realme-Logo) erfordert Owner-Sichtprüfung vor Ort sowie ggf. Tasten-Recovery zurück in Fastboot (`18d1:d00d`).

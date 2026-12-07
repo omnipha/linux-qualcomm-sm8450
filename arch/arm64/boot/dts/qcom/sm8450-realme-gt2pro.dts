@@ -63,7 +63,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		stdout-path = "serial0:115200n8";
+		stdout-path = "framebuffer0";
 		bootargs = "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr";
 
 		framebuffer0: framebuffer@b8000000 {
@@ -73,6 +73,16 @@
 			height = <2412>;
 			stride = <(1080 * 4)>;
 			format = "a8r8g8b8";
+			clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+				 <&gcc GCC_DISP_HF_AXI_CLK>,
+				 <&gcc GCC_DISP_SF_AXI_CLK>,
+				 <&dispcc DISP_CC_MDSS_VSYNC_CLK>,
+				 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>,
+				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
+				 <&dispcc DISP_CC_MDSS_ESC0_CLK>;
+			power-domains = <&dispcc MDSS_GDSC>;
 		};
 	};
 
@@ -107,17 +117,6 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
-
-		/*
-		 * Qualcomm ABL only keeps the display hardware enabled when this
-		 * reserved-memory node is named 'splash_region' (verified in
-		 * downstream waipio-sde-display.dtsi: 0xb8000000, size 0x2b00000).
-		 */
-		splash_memory: splash_region {
-			reg = <0x0 0xb8000000 0x0 0x2b00000>;
-			label = "cont_splash_region";
-			no-map;
-		};
 
 		/*
 		 * Persistent RAM oops/panic + console log buffer at 0xe8000000
@@ -596,7 +595,7 @@
 };
 
 &dispcc {
-	status = "disabled";
+	status = "okay";
 };
 
 &pm8350_gpios {
