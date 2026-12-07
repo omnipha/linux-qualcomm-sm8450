@@ -777,6 +777,45 @@ Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha
 - **Abbruch nach Schritt 2 (`PACKAGE_BLOCKED #11 live_dtb_readback_denied`)**: Da beide Device-Tree-Pfade (`/proc/device-tree/` und `/sys/firmware/devicetree/base/`) sowie `/sys/firmware/fdt` für `shell` (`SELinux Enforcing`) `Permission denied` liefern und weder `su` noch `adb root` verfügbar sind, ist kein Live-DTB-Blob-Readback möglich. Gemäß Auftragsabbruchbedingung wurden Schritt 3 (`adb reboot bootloader`) und Schritt 4 (`test4-v1`..`v4`) **nicht** ausgeführt.
 - **Aktueller Gerätestand**: `b45e5986` läuft im Stock-Android 12 auf Slot `_a` mit aktivem ADB (`b45e5986 device`, `sys.boot_completed=1`).
 
+---
+
+## 21. Kernel-Log-Readback, E8-Bestätigung & V1-Test (`test5-v1`, cont15, 2026-12-07)
+
+### 21.1 Kernel-Log- & Live-DTB-Readback (nur lesend unter Stock-Android 12)
+
+1. **Logcat / dmesg / pstore / Dropbox (`b45e5986`, Stock-A12 `S.202206110251`, `uid=2000`, `SELinux Enforcing`)**:
+   - `out/dist/logcat-kernel.txt`: `0` B (`logcat -b kernel` leer; `out/dist/logcat-all.txt` `2,893,461` B / `24,276` Zeilen enthält nur `crash`, `events`, `radio`, `system`, `main`).
+   - `out/dist/dmesg.txt`: `dmesg: klogctl: Permission denied`.
+   - `out/dist/lastkmsg-ls.txt`: `/proc/last_kmsg: No such file or directory`, `/sys/fs/pstore/: Permission denied`.
+   - `out/dist/bootreason.txt`: `bootloader,1517231264` / `bootloader,1517219257` / `bootloader,1517188245` / `bootloader,1517141943`.
+   - `out/dist/logcat-crash.txt` (`457` B): nur `2` Stock-`init`-`SIGABRT`-Meldungen (`crash_dump helper failed to exec, or was killed`).
+   - `out/dist/dropbox.txt` (`2,000` Zeilen / `135,199` B) & `out/dist/dropbox-index.txt` (`117` Einträge: `87x system_server_wtf`, `17x SYSTEM_BOOT`, `6x event_data`, `5x storage_trim`, `2x event_log`): kein `SYSTEM_LAST_KMSG`, kein Kernel-Panic/Oops.
+   - **Keyword-Audit (`logcat-all.txt` & `dropbox.txt`)**:
+     - `0` Treffer in beiden Dateien für `panic`, `Oops`, `Unable to handle`, `Call trace`, `internal error`, `Kernel panic`, `subsystem restart`, `reboot: `, `qcom_geni`, `dispcc`, `ufshcd`, `dwc3`, `simple-framebuffer`.
+     - Ausschließlich Userspace-/Substring-Treffer in `logcat-all.txt`: `BUG:` (`4`x `debug:` in `heytap.market`/`OplusWIFICapCenterManager`), `watchdog` (`5`x `Watchdog`/`adbd`), `rpmh` (`196`x `RpmhManager`/`midas@1.0-service` `errno:2` auf `/sys/power/rpmh_stats/*`), `spmi` (`2`x `com.tencent.qqspmi`/`getSPMiid`), `drm` (`148`x `HWDeviceDRM`/`DRMPanelFeatureMgr`/`MediaPlayer`).
+     - Letzte Logcat-Zeile: `01-29 14:29:19.238  1282  1282 D vendor.oplus.hardware.charger@1.0-service: wireless adapter power -22`.
+   - **Ergebnis**: Kein Kernel-Log unseres Mainline-Kernels über `logcat`/`dmesg`/`pstore`/`dropbox` auslesbar → kein V5-Panic-Fix möglich, weiter mit inkrementellem **V1**.
+2. **Live-DTB-Werte — E8 bestätigt (`out/dist/live-base.tar` & `dd`/`od`)**:
+   - `out/dist/live-base.tar` (`43,520` B) nach `out/dist/live-base-fs` entpackt: `83` Verzeichnisse, `0` reguläre Property-Dateien (`find ... -type f` = `0`).
+   - `dd if=/proc/device-tree/{chosen/bootargs,model}` und `/sys/firmware/devicetree/base/{chosen/bootargs,model}` liefern jeweils `Permission denied` (`0 bytes copied`).
+   - **E8**: Das Auslesen von Live-DTB-Property-Werten ist auf diesem Stock-Production-Build (`uid=2000`, `SELinux Enforcing`) unmöglich.
+
+### 21.2 V1-Test (`test5-v1` — `vendor_boot-v1.img`, nur `/chosen/bootargs` auf Stock-`dtb0`)
+
+1. **Aufbau & Offline-Verifikation (`out/dist/test5/`)**:
+   - Basis `out/dist/test2/stock_base.dts` (strukturell exaktes Stock-`dtb0`), ausschließlich `/chosen/bootargs` ersetzt durch `earlycon=tty0,115200n8 console=tty0,115200n8 console=ttyMSM0,115200n8 console=ttyGS0,115200n8 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr` (`out/dist/test5/v1.dts`).
+   - `dtc -@ -I dts -O dtb` → `out/dist/test5/v1_raw.dtb` (`493,300` B, `sha256: abb141d87202d4213843b11633907ae4067e2fb213cb5d6bdc655f46f242e4f2`), per [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) auf `493,518` B in-place in `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` eingesetzt + Stock-Tail `[14602240..201326592)` → `out/dist/test5/vendor_boot-v1.img` (`201,326,592` B, `sha256: a3d5c20e33817d7c9c2c1d3f1eb06aa8adb208d4e833a4ae2bf573a94e06c37d`).
+   - Byte-Diff gegen Stock: `332,112` Bytes ausschließlich in `[12619790..13113292]` (innerhalb `dtb0` `[12619776..13113294)`). `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb`: `rc=0` auf `v1_raw.dtb` und eingebettetem `v1_emb.dtb` (`sha256: f32bbc1ccb930b6e674c88c3325d520a88276582611589cf0bf134e62cb2fdbb`).
+2. **Hardware-Flash & 120-s-Messung (`b45e5986`, Slot `_a`, `label=test5-v1`)**:
+   - `adb -s b45e5986 reboot bootloader` → nach `8` s Fastboot (`18d1:d00d`, `is-userspace: no`, `product: taro`, `unlocked: yes`, `current-slot: a`, `slot-retry-count:a: 7`, `slot-unbootable:a: no`).
+   - Flash (`21:37:00Z .. 21:37:08Z`): `boot_a` = `out/dist/boot.img` (`9,830,400` B, `Image.gz`, Header v4, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, `0.526s` OKAY), `vendor_boot_a` = `out/dist/test5/vendor_boot-v1.img` (`7.258s` OKAY), `set_active a` (`0.032s` OKAY), `reboot` (`0.051s` OKAY).
+   - **Ergebnis (`21:37:08Z .. 21:39:08Z`, 120 s)**: **`RESULT=DEAD`** (`DETAIL=timeout_120s`, `ELAPSED_S=120`, `FIRST_FB_S=None`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`). `journalctl -k`: `Dez 07 22:37:08 vmware007 kernel: usb 1-1: USB disconnect, device number 56`, danach keine USB-Enumeration. Rohlog in `out/dist/flash-test.log`.
+
+### 21.3 Bewertung & aktueller Blocker
+
+- **V1 bestätigt Kernel-Pfad**: Auch mit exakt strukturiertem Stock-`dtb0` und nur geänderten `/chosen/bootargs` wird `vendor_boot-v1.img` vom ABL ohne Fastboot-Fallback akzeptiert und startet unseren Mainline-Kernel, der vor USB-Init im Boot-Pfad stehenbleibt (`DEAD`).
+- **Blocker (`PACKAGE_BLOCKED #10 v1_dead_needs_button_recovery`)**: Vor jedem weiteren Flash sind **(1) ein Foto des Displays** (ob Kernel-Text auf dem Panel sichtbar ist) und **(2) manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`)** nötig (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol-` halten).
+
 
 
 
