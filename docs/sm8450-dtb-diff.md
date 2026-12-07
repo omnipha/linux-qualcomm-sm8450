@@ -637,6 +637,35 @@ Beide Varianten wurden auf Basis einer byte-exakten Kopie von `/home/gregor/mb00
 3. **Nächster Pfad (Aufgabe C)**: Unser Kernel muss zunächst mit dem vom ABL akzeptierten **Stock-`dtb0`** bootfähig gemacht werden (oder über einen minimalen DTB-/`chosen`-Patch am Stock-`dtb0` bzw. binäre Bisection zwischen Stock-`dtb0` und unserem DTB eingegrenzt werden).
 4. **Aktueller Gerätezustand**: `b45e5986` steht sauber im Bootloader-Fastboot (`18d1:d00d`, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`), mit `boot_a = out/dist/boot.img` (`80354e7c...`) und `vendor_boot_a = out/dist/vendor_boot-ourdtb.img` (`7079117d...`). Rohlogs in lokalem `out/dist/flash-test.log`.
 
+---
+
+## 17. Test 1 (`vendor_boot-padcandidate.img`): 1-Byte-AVB-Hash-Test & Test-2-Vorbereitung (cont12, 2026-12-07)
+
+### 17.1 Aufbau & Byte-Verifikation (`out/dist/vendor_boot-padcandidate.img`)
+
+Um zu isolieren, ob der ABL veränderte `vendor_boot`-Images wegen des `AVB0`-Hash-Deskriptors oder wegen des `dtb0`-Inhalts verwirft, wurde `out/dist/vendor_boot-padcandidate.img` (`201,326,592` B, `sha256: 65ab033c37866f7433f2cf21b8dbebb2b50832834db63f0722b62eac8483fe31`) konstruiert:
+
+1. **Stock-`dtb0`-Framing**: `out/dist/dtb0-stock.bin` (`493,518` B, `sha256: 82489ec3ef922807b6f50330dfc009e6f225394449dbb250f97a6e609b2bb49d`) per [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) in `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` eingesetzt (`14,602,240` B Payload = `0` Diff-Bytes gegen Stock) und den Stock-Tail `[14602240..201326592)` (`AVB0` + Padding + `AVBf`) unverändert angehängt.
+2. **DTB-/Padding-Prüfung**: Im unveränderten Stock-`dtb0` (und ebenso in `dtb1..dtb3`) ist `off_dt_strings + size_dt_strings == totalsize` (`449636 + 43882 = 493518`), es existiert also kein Null-Padding innerhalb der einzelnen FDT-Blobs. Die `4`-KiB-Seiten-Nullpadding-Zone hinter den FDT-`totalsize`-Grenzen (zwischen Ende der 4 FDTs bei `14,592,612` und `vtab` bei `14,594,048`) umfasst `[14592612..14594048)` (`1,436` Null-Bytes).
+3. **Gezielte 1-Byte-Änderung**: Genau ein Byte in dieser Null-Padding-Zone bei Offset `14594047` (letztes Padding-Byte der DTB-Sektion vor `vtab`, außerhalb aller 4 FDT-Strukturen, außerhalb `dtb_size = 1972836`, außerhalb `__symbols__` und FDT-Header) von `0x00` auf `0x01` geändert.
+4. **AVB0-Prüfung**: Der Stock-`AVB0`-HashDescriptor bei `14,602,240` deckt `image_size = 14602240` Bytes (`[0..14602240)`) mit SHA-256 `f6d393ffafc48b6bbebdb064e1f4f20f2e46192506ebcd831cc40131987f1877` ab (gegen Stock verifiziert). Byte `14594047` liegt innerhalb `[0..14602240)` und invalidiert somit den `AVB0`-SHA-256-Hash exakt wie eine Änderung in `dtb0`.
+5. **Vollbild-Diff gegen Stock**: exakt `1` abweichendes Byte über alle `201,326,592` Bytes (Offset `14594047`: `0x00 -> 0x01`).
+
+### 17.2 Hardware-Flash & 120-s-Messung (`label=test1-padcandidate-1byte`)
+
+- **Pre-Flash (`2026-12-07T18:46:35Z`, Unit `b45e5986`, Slot `_a`)**: `pgrep -a -x fastboot` leer, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`, `is-userspace: no`, `product: taro`. `boot_a` blieb `out/dist/boot.img` (`9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`).
+- **Flash & Reboot**: `fastboot -s b45e5986 flash vendor_boot out/dist/vendor_boot-padcandidate.img` (`Sending 6.831s`, `Writing 0.382s`, `Total time: 7.365s` OKAY), `set_active a` (`0.032s` OKAY, `slot-retry-count:a: 7`), `reboot` at `18:46:44Z` (`0.051s` OKAY).
+- **120-s-Messung (`18:46:49Z` .. `18:48:44Z`, 24 Samples im 5-s-Takt)**:
+  - **Ergebnis**: **`DEAD`** (`FIRST_FB_S=None`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`).
+  - `journalctl -k`: `Dez 07 19:46:44 vmware007 kernel: usb 1-1: USB disconnect, device number 39`, danach keine USB-Enumeration. Rohlog in `out/dist/flash-test.log` (`label=test1-padcandidate-1byte`).
+
+### 17.3 Auswertung & Test-2-Vorbereitung (Offline-Befund + Blocker)
+
+1. **AVB-Hash als Ursache falsifiziert — ABL validiert den DTB-Inhalt**: Obwohl `vendor_boot-padcandidate.img` den `AVB0`-SHA-256-Hash über `[0..14602240)` bricht, hat der ABL **keinen** Fastboot-Fallback ausgelöst, sondern den Kernel gestartet (`DEAD`, identisch zu unverändertem Stock-`dtb0`). Damit ist belegt, dass die Verwerfung unseres `vendor_boot-ourdtb.img` nicht an AVB0/Signatur, sondern am **Inhalt von `dtb0`** liegt. Test 1b entfällt.
+2. **Offline-Befund für Test 2 Schritt 1 (`dtc`-Roundtrip)**: `dtc -I dtb -O dts` + `dtc -@ -I dts -O dtb` (DTC `1.7.2`, auch ohne `-@`) auf `out/dist/dtb0-stock.bin` erzeugt `493,540` B (`size_dt_struct = 449580` unverändert, `size_dt_strings = 43904` statt `43882`, also `+22` B) und wendet `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb` mit `rc=0` an. Da `493,540 > 493,518` B, passt ein `dtc`-Rekompilat von Stock-`dtb0` nicht ohne Verschiebung von `dtb1..dtb3` in den `493,518`-B-Slot von [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) (`1,436` B Page-Padding hinter `dtb3` reichen jedoch für `+22` B und aktualisiertes `dtb_size = 1972858`).
+3. **Hardware-Blocker vor Test 2**: Da der Kernel in Test 1 im `DEAD`-Zustand vor der USB-Initialisierung starb, ist `b45e5986` offline (weder `fastboot` noch `adb` am USB). Für Test 2 (DTB-Bisection) ist zunächst manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) nötig (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol-` halten; danach `slot-retry-count:a` prüfen, Stopp falls `>= 8`).
+
+
 
 
 
