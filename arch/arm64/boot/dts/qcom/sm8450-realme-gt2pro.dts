@@ -136,6 +136,119 @@
 			no-map;
 		};
 	};
+
+	firmware: firmware { };
+
+	/*
+	 * Stub nodes providing __symbols__ entries required by the stock
+	 * ferrari DTBO overlay (dtbo_idx=2, 120 fixups total). Keeping these
+	 * under a compatible-less container prevents mainline of_platform
+	 * from probing downstream overlay payloads while letting ABL apply
+	 * the overlay cleanly.
+	 */
+	dtbo-stubs {
+		APC1_pause: stub-apc1-pause { };
+		BOB: stub-bob { };
+		CPU0: stub-cpu0 { };
+		CPU4: stub-cpu4 { };
+		CPU7: stub-cpu7 { };
+		L12C: stub-l12c { };
+		L13C: stub-l13c { };
+		L1D: stub-l1d { };
+		L2C: stub-l2c { };
+		L3C: stub-l3c { };
+		L4H: stub-l4h { };
+		L7C: stub-l7c { };
+		L8C: stub-l8c { };
+		S10B: stub-s10b { };
+		audio_gpr: stub-audio-gpr { };
+		battery_charger: stub-battery-charger { };
+		cam_cc_titan_top_gdsc: stub-cam-cc-titan-top-gdsc { };
+		cam_cci0: stub-cam-cci0 { };
+		cam_cci1: stub-cam-cci1 { };
+		cam_sensor_active_rst1: stub-cam-sensor-active-rst1 { };
+		cam_sensor_active_rst3: stub-cam-sensor-active-rst3 { };
+		cam_sensor_active_rst5: stub-cam-sensor-active-rst5 { };
+		cam_sensor_active_rst6: stub-cam-sensor-active-rst6 { };
+		cam_sensor_suspend_rst1: stub-cam-sensor-suspend-rst1 { };
+		cam_sensor_suspend_rst3: stub-cam-sensor-suspend-rst3 { };
+		cam_sensor_suspend_rst5: stub-cam-sensor-suspend-rst5 { };
+		cam_sensor_suspend_rst6: stub-cam-sensor-suspend-rst6 { };
+		cdsp_sw: stub-cdsp-sw { };
+		clock_camcc: stub-clock-camcc { };
+		clock_dispcc: stub-clock-dispcc { };
+		cpu5_hotplug: stub-cpu5-hotplug { };
+		cpu5_pause: stub-cpu5-pause { };
+		cpu6_hotplug: stub-cpu6-hotplug { };
+		cpu7_hotplug: stub-cpu7-hotplug { };
+		cpu_6_7_pause: stub-cpu-6-7-pause { };
+		dai_mi2s2: stub-dai-mi2s2 { };
+		display_fps: stub-display-fps { };
+		fsa4480: stub-fsa4480 { };
+		gcc_ufs_phy_gdsc: stub-gcc-ufs-phy-gdsc { };
+		i2c_freq_100Khz_cci0: stub-i2c-freq-100khz-cci0 { };
+		i2c_freq_1Mhz_cci0: stub-i2c-freq-1mhz-cci0 { };
+		i2c_freq_1Mhz_cci1: stub-i2c-freq-1mhz-cci1 { };
+		i2c_freq_400Khz_cci0: stub-i2c-freq-400khz-cci0 { };
+		i2c_freq_400Khz_cci1: stub-i2c-freq-400khz-cci1 { };
+		lpass_audio_hw_vote: stub-lpass-audio-hw-vote { };
+		lpass_cdc: stub-lpass-cdc { };
+		lpass_core_hw_vote: stub-lpass-core-hw-vote { };
+		lpi_tlmm: stub-lpi-tlmm { };
+		mdss_dsi_phy0: stub-mdss-dsi-phy0 { };
+		mdss_dsi_phy1: stub-mdss-dsi-phy1 { };
+		modem_lte_dsc: stub-modem-lte-dsc { };
+		modem_nr_dsc: stub-modem-nr-dsc { };
+		modem_nr_scg_dsc: stub-modem-nr-scg-dsc { };
+		msm_gpu: stub-msm-gpu { };
+		nfc_enable_active: stub-nfc-enable-active { };
+		nfc_enable_suspend: stub-nfc-enable-suspend { };
+		nfc_int_active: stub-nfc-int-active { };
+		nfc_int_suspend: stub-nfc-int-suspend { };
+		qmp_aop: stub-qmp-aop { };
+		qupv3_se13_i2c: stub-qupv3-se13-i2c { };
+		qupv3_se14_i2c: stub-qupv3-se14-i2c { };
+		qupv3_se4_i2c: stub-qupv3-se4-i2c { };
+		qupv3_se9_i2c: stub-qupv3-se9-i2c { };
+		sdc2_off: stub-sdc2-off { };
+		sdc2_on: stub-sdc2-on { };
+		sde_dp: stub-sde-dp { };
+		sde_rscc: stub-sde-rscc { };
+		smmu_sde_sec: stub-smmu-sde-sec { };
+		smmu_sde_unsec: stub-smmu-sde-unsec { };
+		spf_core_platform: stub-spf-core-platform { };
+		spkr2_1_sd_n_active: stub-spkr2-1-sd-n-active { };
+		spkr2_1_sd_n_sleep: stub-spkr2-1-sd-n-sleep { };
+		spkr2_2_sd_n_active: stub-spkr2-2-sd-n-active { };
+		spkr2_2_sd_n_sleep: stub-spkr2-2-sd-n-sleep { };
+		spkr_1_sd_n_active: stub-spkr-1-sd-n-active { };
+		spkr_1_sd_n_sleep: stub-spkr-1-sd-n-sleep { };
+		spkr_2_sd_n_active: stub-spkr-2-sd-n-active { };
+		spkr_2_sd_n_sleep: stub-spkr-2-sd-n-sleep { };
+		stub_codec: stub-stub-codec { };
+		tert_mi2s_sck_active: stub-tert-mi2s-sck-active { };
+		tert_mi2s_sck_sleep: stub-tert-mi2s-sck-sleep { };
+		tert_mi2s_sd0_active: stub-tert-mi2s-sd0-active { };
+		tert_mi2s_sd0_sleep: stub-tert-mi2s-sd0-sleep { };
+		tert_mi2s_sd1_active: stub-tert-mi2s-sd1-active { };
+		tert_mi2s_sd1_sleep: stub-tert-mi2s-sd1-sleep { };
+		tert_mi2s_ws_active: stub-tert-mi2s-ws-active { };
+		tert_mi2s_ws_sleep: stub-tert-mi2s-ws-sleep { };
+		thermal_zones: stub-thermal-zones { };
+		ts_active: stub-ts-active { };
+		ts_int_suspend: stub-ts-int-suspend { };
+		ts_release: stub-ts-release { };
+		ts_reset_suspend: stub-ts-reset-suspend { };
+		ucsi: stub-ucsi { };
+		ufshc_mem: stub-ufshc-mem { };
+		ufsphy_mem: stub-ufsphy-mem { };
+		usb0: stub-usb0 { };
+		usb2_phy0: stub-usb2-phy0 { };
+		va_cdc_dma_0_tx: stub-va-cdc-dma-0-tx { };
+		wcd938x_reset_active: stub-wcd938x-reset-active { };
+		wcd938x_reset_sleep: stub-wcd938x-reset-sleep { };
+		wlan: stub-wlan { };
+	};
 };
 
 &apps_rsc {

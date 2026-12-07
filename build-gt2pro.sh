@@ -116,6 +116,7 @@ JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
 STOCK_VENDOR_BOOT="${STOCK_VENDOR_BOOT:-${HOME}/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img}"
+KERNEL_IMAGE="${KERNEL_IMAGE:-Image.gz}"
 BUSYBOX="${BUSYBOX:-}"
 DEFAULT_CMDLINE="earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
@@ -149,7 +150,8 @@ Options:
   --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
   --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
-  --stock-vendor-boot PATH Stock vendor_boot.img for E2 DTB-swap bisect (default: ~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img)
+  --stock-vendor-boot PATH Stock vendor_boot.img for in-place DTB0 swap (default: ~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img)
+  --kernel NAME            Kernel image name to pack into boot.img: Image.gz (default) or Image
   --busybox PATH           Use an explicit aarch64 static busybox binary (default: auto-fetch busybox-static:arm64)
   --out-dir PATH           Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH          Artifact output directory (default: <out-dir>/dist)
@@ -202,6 +204,10 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--stock-vendor-boot)
 			STOCK_VENDOR_BOOT="$2"
+			shift 2
+			;;
+		--kernel)
+			KERNEL_IMAGE="$2"
 			shift 2
 			;;
 		--busybox)
@@ -547,6 +553,7 @@ verify_images() {
 	local vendor_boot_img="$2"
 	local expected_kernel="$3"
 	local expected_dtb="$4"
+	local inplace_vboot="${5:-0}"
 
 	local v_boot="${TMP_DIR}/verify_boot"
 	local v_vboot="${TMP_DIR}/verify_vendor_boot"
@@ -628,14 +635,38 @@ verify_images() {
 	grep -qx "dtb address: 0x0000000001f00000" "${v_vboot}/info.txt" || {
 		echo "ERROR: vendor_boot.img dtb load address mismatch" >&2; exit 1;
 	}
-	for tok in earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused; do
-		grep -q "vendor command line args: .*${tok}" "${v_vboot}/info.txt" || {
-			echo "ERROR: vendor_boot.img vendor_cmdline missing ${tok}" >&2; exit 1;
+	if [ "${inplace_vboot}" -eq 1 ]; then
+		grep -qx "dtb size: 1972836" "${v_vboot}/info.txt" || {
+			echo "ERROR: in-place vendor_boot.img dtb size is not 1972836" >&2; exit 1;
 		}
-	done
-	cmp -s "${expected_dtb}" "${v_vboot}/dtb" || {
-		echo "ERROR: unpacked vendor_boot.img dtb does not match ${expected_dtb}" >&2; exit 1;
-	}
+		python3 - "${v_vboot}/dtb" "${expected_dtb}" <<'PYEOF'
+import struct, sys
+region = open(sys.argv[1], "rb").read()
+expected = open(sys.argv[2], "rb").read()
+off, count = 0, 0
+while off + 8 <= len(region):
+    if region[off:off+4] == b"\xd0\x0d\xfe\xed":
+        sz = struct.unpack(">I", region[off+4:off+8])[0]
+        assert sz >= 8 and off + sz <= len(region), f"corrupt FDT at {off}"
+        count += 1
+        off += sz
+    elif region[off] == 0:
+        off += 1
+    else:
+        raise AssertionError(f"unexpected byte at {off}")
+assert count == 4, f"expected 4 FDTs, got {count}"
+assert region[8:len(expected)] == expected[8:], "dtb#0 payload mismatch"
+PYEOF
+	else
+		for tok in earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused; do
+			grep -q "vendor command line args: .*${tok}" "${v_vboot}/info.txt" || {
+				echo "ERROR: vendor_boot.img vendor_cmdline missing ${tok}" >&2; exit 1;
+			}
+		done
+		cmp -s "${expected_dtb}" "${v_vboot}/dtb" || {
+			echo "ERROR: unpacked vendor_boot.img dtb does not match ${expected_dtb}" >&2; exit 1;
+		}
+	fi
 }
 
 require_tools
@@ -687,28 +718,46 @@ else
 fi
 prepare_vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz"
 
+case "${KERNEL_IMAGE}" in
+	Image|Image.gz) ;;
+	*)
+		echo "ERROR: --kernel must be 'Image' or 'Image.gz' (got '${KERNEL_IMAGE}')" >&2
+		exit 1
+		;;
+esac
+
 mkbootimg \
 	--header_version "${BOOT_HEADER_VERSION}" \
-	--kernel "${DIST_DIR}/Image" \
+	--kernel "${DIST_DIR}/${KERNEL_IMAGE}" \
 	--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
 	--cmdline "${CMDLINE}" \
 	--output "${DIST_DIR}/boot.img"
 
-mkbootimg \
-	--header_version "${BOOT_HEADER_VERSION}" \
-	--pagesize "${BOOT_PAGE_SIZE}" \
-	--base "${BOOT_BASE}" \
-	--kernel_offset "${BOOT_KERNEL_OFFSET}" \
-	--ramdisk_offset "${BOOT_RAMDISK_OFFSET}" \
-	--tags_offset "${BOOT_TAGS_OFFSET}" \
-	--dtb_offset "${BOOT_DTB_OFFSET}" \
-	--dtb "${DIST_DIR}/${DTB_BASENAME}" \
-	--vendor_cmdline "${VENDOR_CMDLINE}" \
-	--vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz" \
-	--vendor_boot "${DIST_DIR}/vendor_boot.img"
+INPLACE_VBOOT=0
+if [ -f "${STOCK_VENDOR_BOOT}" ]; then
+	python3 "${REPO_ROOT}/tools/mkvendorboot_dtb_inplace.py" \
+		--stock "${STOCK_VENDOR_BOOT}" \
+		--dtb "${DIST_DIR}/${DTB_BASENAME}" \
+		--out "${DIST_DIR}/vendor_boot.img" \
+		--report "${DIST_DIR}/vendor_boot.abgleich.txt"
+	INPLACE_VBOOT=1
+else
+	mkbootimg \
+		--header_version "${BOOT_HEADER_VERSION}" \
+		--pagesize "${BOOT_PAGE_SIZE}" \
+		--base "${BOOT_BASE}" \
+		--kernel_offset "${BOOT_KERNEL_OFFSET}" \
+		--ramdisk_offset "${BOOT_RAMDISK_OFFSET}" \
+		--tags_offset "${BOOT_TAGS_OFFSET}" \
+		--dtb_offset "${BOOT_DTB_OFFSET}" \
+		--dtb "${DIST_DIR}/${DTB_BASENAME}" \
+		--vendor_cmdline "${VENDOR_CMDLINE}" \
+		--vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz" \
+		--vendor_boot "${DIST_DIR}/vendor_boot.img"
+fi
 
 verify_images "${DIST_DIR}/boot.img" "${DIST_DIR}/vendor_boot.img" \
-	"${DIST_DIR}/Image" "${DIST_DIR}/${DTB_BASENAME}"
+	"${DIST_DIR}/${KERNEL_IMAGE}" "${DIST_DIR}/${DTB_BASENAME}" "${INPLACE_VBOOT}"
 
 MANIFEST_FILES=(
 	Image
@@ -724,7 +773,7 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 	prepare_minimal_initramfs "${DIST_DIR}/initramfs-minimal.cpio.gz"
 	mkbootimg \
 		--header_version "${BOOT_HEADER_VERSION}" \
-		--kernel "${DIST_DIR}/Image" \
+		--kernel "${DIST_DIR}/${KERNEL_IMAGE}" \
 		--ramdisk "${DIST_DIR}/initramfs-minimal.cpio.gz" \
 		--cmdline "${CMDLINE}" \
 		--output "${DIST_DIR}/boot-minimal.img"
@@ -732,7 +781,7 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 	v_min="${TMP_DIR}/verify_boot_minimal"
 	mkdir -p "${v_min}"
 	unpack_bootimg --boot_img "${DIST_DIR}/boot-minimal.img" --out "${v_min}" > "${v_min}/info.txt"
-	cmp -s "${DIST_DIR}/Image" "${v_min}/kernel" || {
+	cmp -s "${DIST_DIR}/${KERNEL_IMAGE}" "${v_min}/kernel" || {
 		echo "ERROR: unpacked boot-minimal.img kernel mismatch" >&2; exit 1;
 	}
 	gzip -dc "${v_min}/ramdisk" | cpio -t --quiet > "${v_min}/ramdisk.list"
@@ -745,7 +794,7 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 
 	mkbootimg \
 		--header_version "${BOOT_HEADER_VERSION}" \
-		--kernel "${DIST_DIR}/Image" \
+		--kernel "${DIST_DIR}/${KERNEL_IMAGE}" \
 		--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
 		--cmdline "${CMDLINE}" \
 		--output "${DIST_DIR}/boot-e1.img"
@@ -753,7 +802,7 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 	v_e1="${TMP_DIR}/verify_boot_e1"
 	mkdir -p "${v_e1}"
 	unpack_bootimg --boot_img "${DIST_DIR}/boot-e1.img" --out "${v_e1}" > "${v_e1}/info.txt"
-	cmp -s "${DIST_DIR}/Image" "${v_e1}/kernel" || {
+	cmp -s "${DIST_DIR}/${KERNEL_IMAGE}" "${v_e1}/kernel" || {
 		echo "ERROR: unpacked boot-e1.img kernel mismatch" >&2; exit 1;
 	}
 	cmp -s "${DIST_DIR}/initramfs.cpio.gz" "${v_e1}/ramdisk" || {
