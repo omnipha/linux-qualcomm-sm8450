@@ -213,3 +213,23 @@ On `2026-12-07T13:43:13Z` (`14:43:13` CET), unit `b45e5986` (`RMX3300`, `RE547F`
 - USB re-enumerated from `Bus 001 Device 025` to `Bus 001 Device 026: ID 18d1:d00d Google Inc. Xiaomi Mi/Redmi 2 (fastboot)` within 9 s (`13:43:24Z`) and remained in `b45e5986 fastboot` for the entire 92 s observation window.
 - Post-measurement bootloader state: `current-slot: a`, `slot-retry-count:a: 7`, `slot-unbootable:a: no`, `slot-successful:a: no`, `is-userspace: no`.
 - Raw log recorded in local `out/dist/flash-test.log` (`label=schritt-c-b1e3421a8`).
+
+---
+
+## 9. Isolation Test A: `out/dist/boot.img` + Stock `vendor_boot_a_A12.img` on Slot `_a` (2026-12-07)
+
+On `2026-12-07T13:51:30Z` (`14:51:30` CET), unit `b45e5986` (`RMX3300`, `RE547F`) in bootloader fastboot (`18d1:d00d`, `is-userspace: no`, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`) kept `boot_a = out/dist/boot.img` (`9,318,400` B, `sha256: ed57519f29362a60a48aea9ae36cd7006840c7843930327b845de7f90f219e76`) from Schritt C and had `vendor_boot` flashed with the byte-exact stock full dump `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`):
+
+- `fastboot -s b45e5986 flash vendor_boot /home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` -> `Sending 'vendor_boot' (196608 KB) OKAY [6.807s]`, `Writing 'vendor_boot' OKAY [0.356s]` (`Total time: 7.314s`).
+- `fastboot -s b45e5986 set_active a` -> `OKAY [0.001s]`; `getvar slot-retry-count:a` remained `7`.
+- `fastboot -s b45e5986 reboot` at `2026-12-07T13:51:39Z` -> `OKAY [0.001s]`.
+
+**Measured result (`2026-12-07T13:51:43Z` .. `13:53:39Z`, 90 s loop + checks up to 115 s since reboot):**
+- **Result**: **`DEAD`** (`no_fastboot_fallback_no_adb_no_usb_120s_after_reboot`).
+- Unlike Schritt C (`out/dist/vendor_boot.img`, which returned to `18d1:d00d` fastboot within 9 s with `slot-retry-count:a: 7`), pairing `out/dist/boot.img` with stock `vendor_boot_a_A12.img` **did not trigger ABL fastboot fallback** — ABL accepted `out/dist/boot.img` and proceeded to boot the kernel, which hung/died before USB gadget initialization (`lsusb` showed zero `18d1:*`, `22d9:*`, `1d6b:0104`, or `05c6:*` devices; `adb devices` and `fastboot devices` empty).
+- Post-reboot `slot-retry-count:a` could not be queried because the unit dropped off USB completely and requires manual button/power-cycle recovery back to fastboot.
+- Raw log recorded in local `out/dist/flash-test.log` (`label=test-a-ourboot-stockvboot`).
+
+**Byte-level `vendor_boot.img` vs. stock audit:**
+- Direct comparison of `out/dist/vendor_boot.img` (`14,602,240` B) against the first `14,602,240` bytes of `vendor_boot_a_A12.img` confirms **0 differing bytes** in the header/page 0 (`[0..4096)`), `vendor_ramdisk`, `dtb1..dtb3`, `vendor_ramdisk_table`, and `vendor_bootconfig` — all `311,881` differing bytes lie strictly inside `dtb0` (`[12619776..13113294)`).
+- `14,602,240` B is the exact page-aligned v4 payload size (`4096 + 12615680 + 1974272 + 4096 + 4096`); in `vendor_boot_a_A12.img`, the `AVB0` metadata block begins immediately at offset `14,602,240` (with `AVBf` footer at `201,326,528`). Thus the ABL fastboot fallback in Schritt C was triggered specifically by either the `dtb0` payload (e.g. `dtbo_2` overlay/path compatibility) or the missing `AVB0`/`AVBf` trailing structure on `vendor_boot_a`, not by header/ramdisk/table/bootconfig layout.
