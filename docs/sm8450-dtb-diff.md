@@ -233,3 +233,42 @@ On `2026-12-07T13:51:30Z` (`14:51:30` CET), unit `b45e5986` (`RMX3300`, `RE547F`
 **Byte-level `vendor_boot.img` vs. stock audit:**
 - Direct comparison of `out/dist/vendor_boot.img` (`14,602,240` B) against the first `14,602,240` bytes of `vendor_boot_a_A12.img` confirms **0 differing bytes** in the header/page 0 (`[0..4096)`), `vendor_ramdisk`, `dtb1..dtb3`, `vendor_ramdisk_table`, and `vendor_bootconfig` — all `311,881` differing bytes lie strictly inside `dtb0` (`[12619776..13113294)`).
 - `14,602,240` B is the exact page-aligned v4 payload size (`4096 + 12615680 + 1974272 + 4096 + 4096`); in `vendor_boot_a_A12.img`, the `AVB0` metadata block begins immediately at offset `14,602,240` (with `AVBf` footer at `201,326,528`). Thus the ABL fastboot fallback in Schritt C was triggered specifically by either the `dtb0` payload (e.g. `dtbo_2` overlay/path compatibility) or the missing `AVB0`/`AVBf` trailing structure on `vendor_boot_a`, not by header/ramdisk/table/bootconfig layout.
+
+---
+
+## 10. Stock-Framed `vendor_boot` Test (H1 Evaluation) & Step 3 Offline Analysis (2026-12-07)
+
+### 10.1 Build & Byte Verification (`out/dist/vendor_boot-framed.img`)
+
+To isolate Hypothesis **H1** (missing `AVB0`/`AVBf` footer on `out/dist/vendor_boot.img`), `out/dist/vendor_boot-framed.img` (`201,326,592` B, `sha256: 2f151572e894b0ae87ec6e03251a547c89880fa96f569c9b39e1653ac784f8ac`) was constructed from a byte-exact copy of `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`), replacing **only** `dtb0` `[12619776..13113294)` with `out/dist/sm8450-realme-gt2pro.dtb` zero-padded to `493,518` B (`sha256: 7c9a4d569d6d80f8d6a1e5cc7d7e7e3afdad28e9c73fb0a7f81fac3fff5460a0`):
+
+- **Full-image byte diff vs. stock**: exactly `311,881` differing bytes, all within `[12619789..13113292]` (strictly inside `dtb0`); `0` differing bytes anywhere outside `[12619776..13113294)`.
+- **Tail & AVB framing**: `[14602240..201326528)` and `[201326528..201326592)` are byte-identical to stock (`AVB0` at `14,602,240`; `AVBf` at `201,326,528`).
+- **Offline DTBO check**: `fdtoverlay -i out/dist/sm8450-realme-gt2pro.dtb -o /tmp/merged.dtb /tmp/dtbo_ferrari.dtb` -> `rc=0`; `fdtoverlay` on the padded `493,518` B `dtb0` slice -> `rc=0`.
+
+### 10.2 Hardware Flash & 120 s Measurement (`label=framed-vendor-boot`)
+
+On `2026-12-07T15:22:26Z` (`16:22:26` CET), unit `b45e5986` (`RMX3300`, `RE547F`) in bootloader fastboot (`current-slot: a`, `slot-retry-count:a: 7`, `boot_a` keeping `out/dist/boot.img` `sha256: ed57519f...`) was flashed with `out/dist/vendor_boot-framed.img`:
+
+- `fastboot -s b45e5986 flash vendor_boot out/dist/vendor_boot-framed.img` -> `Sending 'vendor_boot' (196608 KB) OKAY [6.151s]`, `Writing 'vendor_boot' OKAY [0.345s]`, `Total time: 6.648s`.
+- `fastboot -s b45e5986 set_active a` -> `OKAY [0.001s]`; `slot-retry-count:a: 7`.
+- `fastboot -s b45e5986 reboot` at `15:22:35Z` -> `OKAY [0.001s]`.
+- **120 s measurement (`15:22:40Z` .. `15:24:36Z`, 5 s polling)**:
+  - **Result**: **`BOOTED_FASTBOOT_FALLBACK`** (H1 **falsified**).
+  - At `t=10s` (`15:22:45Z`), USB re-enumerated directly into `Bus 001 Device 028: ID 18d1:d00d Google Inc. Xiaomi Mi/Redmi 2 (fastboot)` (`b45e5986 fastboot`) and stayed there for the entire `121` s window (`ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`).
+  - Post-measurement bootloader state (`15:24:36Z`): `current-slot: a`, `slot-retry-count:a: 7` (no increment), `slot-unbootable:a: no`, `slot-successful:a: no`, `is-userspace: no`.
+  - Raw log recorded in local `out/dist/flash-test.log` (`label=framed-vendor-boot`).
+
+### 10.3 Step 3 Offline Header, DTB & DTBO Analysis (H2)
+
+Because `vendor_boot-framed.img` differs from booting stock `vendor_boot_a_A12.img` **only** in `dtb0` `[12619776..13113294)` (and the resulting SHA-256 mismatch against the stock `AVB0` hash descriptor), offline checks were recorded in `out/dist/vendor_boot.abgleich.txt`:
+
+1. **Header `[0..4096)` byte-by-byte & field-by-field vs. stock**:
+   - `0` differing bytes across `[0..4096)` between stock `vendor_boot_a_A12.img`, `out/dist/vendor_boot-framed.img`, and `out/dist/vendor_boot.img` (`header_size = 2128`, trailing `[2128..4096)` all-zero in all three).
+   - Every v4 field matches identically: `magic = VNDRBOOT`, `header_version = 4`, `page_size = 4096`, `kernel_addr = 0x8000`, `ramdisk_addr = 0x1000000`, `vendor_ramdisk_size = 12615520`, `cmdline = 'video=vfb:640x400,bpp=32,memsize=3072000 msm_geni_serial.con_enabled=0 bootconfig'`, `tags_addr = 0x100`, `name = ''`, `dtb_size = 1972836`, `dtb_addr = 0x1f00000`, `vendor_ramdisk_table_size = 108`, `vendor_ramdisk_table_entry_num = 1`, `vendor_ramdisk_table_entry_size = 108`, `vendor_bootconfig_size = 85` (`dtbo_size` is N/A in `vendor_boot` v4).
+2. **`/chosen` & `/chosen/bootargs` structural check**:
+   - `out/dist/sm8450-realme-gt2pro.dtb` contains `/chosen` with `bootargs = "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7";`, `stdout-path = "serial0:115200n8";`, and `framebuffer@b8000000`. Stock `dtb0` contains `/chosen` with `bootargs` and `stdout-path = "/soc/qcom,qup_uart@99c000:115200n8";` (so `/chosen/bootargs` is not missing).
+3. **DTBO Entry 2 (`dtbo_idx=2`) / `qcom,board-id` / `qcom,pmic-id` & post-overlay structure (Open Hypothesis H2)**:
+   - Base `out/dist/sm8450-realme-gt2pro.dtb` has `qcom,msm-id = <0x1c9 0x20000>` and `qcom,board-id = <0x00 0x00>` (no root `qcom,pmic-id`), matching stock `dtb0`.
+   - DTBO Entry 2 (`/tmp/dtbo_ferrari.dtb`) has `qcom,msm-id = <0x1c9 0x20000 0x1e2 0x20000 0x1c9 0x10000 0x1e2 0x10000>`, `qcom,board-id = <0x10008 0x00>`, `qcom,pmic-id = <0x2f 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x41 0x41>`, `qcom,pmic-id-size = <0x0a>`, and `oplus,project-id = <0x216ac 0x547f>`.
+   - Although `fdtoverlay` returns `rc=0` on both raw and padded `dtb0`, **Hypothesis H2** remains open: ABL may reject the merged DTB after applying `dtbo_idx=2` (e.g., `qcom,board-id` `<0x00 0x00>` vs `<0x10008 0x00>` / `qcom,pmic-id` validation, missing `/ddr-regions` node populated by ABL, `/soc@0` 64-bit cells vs stock `/soc` 32-bit cells, `dtbo-stubs` nodes, or FDT `totalsize = 493518` padding beyond `off_strings + size_strings = 159964`). Separately, stock `vendor_boot_a_A12.img` carries an `AVB0` HashDescriptor at `14,602,240` for stock payload digest `f6d393ff...` (vs. `332f2584...` in `vendor_boot-framed.img`), though unlocked ABL booted `out/dist/boot.img` without an `AVB0` footer in Test A.
