@@ -272,3 +272,37 @@ Because `vendor_boot-framed.img` differs from booting stock `vendor_boot_a_A12.i
    - Base `out/dist/sm8450-realme-gt2pro.dtb` has `qcom,msm-id = <0x1c9 0x20000>` and `qcom,board-id = <0x00 0x00>` (no root `qcom,pmic-id`), matching stock `dtb0`.
    - DTBO Entry 2 (`/tmp/dtbo_ferrari.dtb`) has `qcom,msm-id = <0x1c9 0x20000 0x1e2 0x20000 0x1c9 0x10000 0x1e2 0x10000>`, `qcom,board-id = <0x10008 0x00>`, `qcom,pmic-id = <0x2f 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x41 0x41>`, `qcom,pmic-id-size = <0x0a>`, and `oplus,project-id = <0x216ac 0x547f>`.
    - Although `fdtoverlay` returns `rc=0` on both raw and padded `dtb0`, **Hypothesis H2** remains open: ABL may reject the merged DTB after applying `dtbo_idx=2` (e.g., `qcom,board-id` `<0x00 0x00>` vs `<0x10008 0x00>` / `qcom,pmic-id` validation, missing `/ddr-regions` node populated by ABL, `/soc@0` 64-bit cells vs stock `/soc` 32-bit cells, `dtbo-stubs` nodes, or FDT `totalsize = 493518` padding beyond `off_strings + size_strings = 159964`). Separately, stock `vendor_boot_a_A12.img` carries an `AVB0` HashDescriptor at `14,602,240` for stock payload digest `f6d393ff...` (vs. `332f2584...` in `vendor_boot-framed.img`), though unlocked ABL booted `out/dist/boot.img` without an `AVB0` footer in Test A.
+
+---
+
+## 11. `dtb0` Stock-Control Test (H2 Confirmation & Hardware Blocker, 2026-12-07)
+
+### 11.1 `dtb0` Extraction, Byte-Diff & Control Image (`out/dist/vendor_boot-stockdtb0.img`)
+
+- **Extracted stock `dtb0` (`out/dist/dtb0-stock.bin`)**: `[12619776..13113294)` (`493,518` B, `sha256: 82489ec3ef922807b6f50330dfc009e6f225394449dbb250f97a6e609b2bb49d`) from `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`).
+- **Byte diff vs. padded `dtb0` slice in `out/dist/vendor_boot-framed.img`** (`493,518` B, `sha256: 7c9a4d569d6d80f8d6a1e5cc7d7e7e3afdad28e9c73fb0a7f81fac3fff5460a0`):
+  - `311,881 / 493,518` differing bytes across `58,583` contiguous ranges (`[13..493517)` relative to `dtb0`, i.e., `[12619789..13113293)` in image).
+  - Stock `dtb0` FDT header: `totalsize = 493518`, `off_dt_struct = 56`, `size_dt_struct = 449580`, `off_dt_strings = 449636`, `size_dt_strings = 43882` (`used_end = 493518`).
+  - Framed `dtb0` FDT header: `totalsize = 493518`, `off_dt_struct = 56`, `size_dt_struct = 147704`, `off_dt_strings = 147760`, `size_dt_strings = 12204` (`used_end = 159964`, followed by `333,554` bytes of zero padding).
+- **Control image (`out/dist/vendor_boot-stockdtb0.img`)**: byte-exact copy of `vendor_boot_a_A12.img` with `[12619776..13113294)` replaced by `out/dist/dtb0-stock.bin` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, **`0` differing bytes** vs. stock).
+- **Offline `fdtoverlay` & `fdtget` check (`dtb0-stock.bin` + `/tmp/dtbo_ferrari.dtb`)**:
+  - `fdtoverlay` -> `rc=0`.
+  - `/chosen:bootargs = "console=ttyMSM0,115200n8 ..."`, `/chosen:stdout-path = "/soc/qcom,qup_uart@99c000:115200n8"`, `/:qcom,board-id = <0 0>`, `/:qcom,msm-id = <457 131072>`, `/:oplus,project-id = FDT_ERR_NOTFOUND` (same `0 0` / `457 131072` / missing `oplus,project-id` as `fdtoverlay` on `out/dist/sm8450-realme-gt2pro.dtb`).
+
+### 11.2 Hardware Flash & 120 s Measurement (`label=dtb0-stock-control`)
+
+On `2026-12-07T15:44:48Z` (`16:44:48` CET), unit `b45e5986` (`RMX3300`, `RE547F`) in bootloader fastboot (`18d1:d00d`, `is-userspace: no`, `unlocked: yes`, `current-slot: a`, `slot-retry-count:a: 7`, `boot_a` keeping `out/dist/boot.img` `sha256: ed57519f...`) was flashed with `out/dist/vendor_boot-stockdtb0.img`:
+
+- `fastboot -s b45e5986 flash vendor_boot out/dist/vendor_boot-stockdtb0.img` -> `Sending 'vendor_boot' (196608 KB) OKAY [6.870s]`, `Writing 'vendor_boot' OKAY [0.384s]`, `Total time: 7.406s`.
+- `fastboot -s b45e5986 set_active a` -> `OKAY [0.002s]`; `slot-retry-count:a: 7`.
+- `fastboot -s b45e5986 reboot` at `15:44:57Z` -> `OKAY [0.001s]`.
+- **120 s measurement (`15:45:01Z` .. `15:46:57Z`, 5 s polling)**:
+  - **Result**: **`DEAD`** (`no_fastboot_fallback_no_adb_no_usb_120s_after_reboot`).
+  - `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`.
+  - Host `journalctl -k` USB history: `16:22:35` (`15:22:35Z`) disconnect dev 27 -> `16:22:40` (`15:22:40Z`) re-enumerate `18d1:d00d` (`b45e5986`) dev 28 -> `16:44:57` (`15:44:57Z`) `usb 1-1: USB disconnect, device number 28`, with **no** subsequent USB enumeration.
+  - Raw log recorded in local `out/dist/flash-test.log` (`label=dtb0-stock-control`).
+
+### 11.3 Conclusion & Next Step
+
+1. **Test logic & `dtb0` isolation confirmed**: replacing `dtb0` with `out/dist/dtb0-stock.bin` (`vendor_boot-stockdtb0.img`) eliminated the 10 s ABL fastboot fallback seen with `vendor_boot-framed.img` (`2f151572...`) and reproduced the Test A kernel-boot path (`DEAD` before USB init with `boot_a = out/dist/boot.img`). Thus ABL's rejection in `vendor_boot-framed.img` is caused strictly by the `dtb0` window `[12619776..13113294)` (either its DTB content under H2 or the mismatch against the stock `AVB0` hash descriptor at `14,602,240` covering `[0..14602240)`).
+2. **Hardware blocker (`Schritt 2` deferred)**: because the control probe entered the kernel-boot path and died before USB initialization, unit `b45e5986` is offline (`DEAD`) and post-reboot `slot-retry-count:a` could not be read. Manual button/power-cycle recovery back to bootloader fastboot (`18d1:d00d`) is required before running `Schritt 2` (binary slicing of `dtb0`, max 4 flash cycles) and checking whether `slot-retry-count:a` changed.
