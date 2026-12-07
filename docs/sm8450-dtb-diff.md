@@ -457,3 +457,19 @@ Decompilation via `dtc -I dtb -O dts` across stock `dtb0` (`/tmp/stock_dtb0.dtb`
 - **Blocker vor Schritt 5 (Stock-Kernel-Rückflash & Pstore-Readback)**:
   - Da der Kernel im `DEAD`-Zustand ohne Fastboot-Fallback hängt, ist `fastboot` für Schritt 5 (`flash boot boot_a_A12.img` → Android booten → `/sys/fs/pstore/` auslesen) ohne physische Tasten-Recovery (`Vol+ + Power` bis schwarz, dann `Vol−` laut `devices/mb009/tastenkombis-usb-modes.md`) nicht erreichbar.
 
+### 14.3 Stock-Rückflash & Pstore-Readback-Versuch (cont10b, `label=pstore-readback-2`, 2026-12-07)
+
+- **Ausgangslage & Pre-Flash (`17:52Z`, Unit `b45e5986`, Slot `_a`)**:
+  - `pgrep -a -x fastboot` leer, `fastboot -s b45e5986 devices` → `b45e5986 fastboot`, `slot-retry-count:a: 7` (`< 8`), `current-slot: a`, `is-userspace: no`, `unlocked: yes`.
+- **Stock-Kernel-Flash & Reboot (`boot_a` only; `vendor_boot_a` unverändert Stock)**:
+  - `boot_a` = `/home/gregor/mb009-build/rescue/stock-partitions/boot_a_A12.img` (`201,326,592` B, `sha256: a41f8e0749a3beccd725b27966321aa389473261d1d12cb559e726c7e1c9d6c1`) → `OKAY` (`7.260s`); `getvar partition-size:boot_a` = `0xC000000`, `partition-type:boot_a` = `raw`.
+  - `set_active a` → `OKAY` (`0.032s`), `reboot` → `OKAY` (`0.051s`).
+- **Android-Boot & USB-Übergang (Unit `b45e5986` lebt in Stock-Android, aber ohne ADB-Interface)**:
+  - `t=15s` (`17:52:41Z` / `18:52:37` lokal): `22d9:2769` (`WAIPIO-MTP _SN:B45E5986`), `adb devices` meldete kurzzeitig `b45e5986 device`.
+  - `t=20s` (`18:52:42` lokal): `22d9:2769` trennte noch vor dem `adb shell`-Abruf, wechselte `18:52:43..44` kurz auf `22d9:2766` (RNDIS) und blieb ab `18:52:45` auf `18d1:4ee8` (`Google Inc. Nexus/Pixel Device (MIDI)`, `Product: WAIPIO-MTP _SN:B45E5986`, `SerialNumber: b45e5986`).
+  - `lsusb -d 18d1:4ee8 -v`: exponiert ausschließlich `bInterfaceClass 1 Audio / Control Device` + `MIDI Streaming` — **kein ADB-Interface**. `adb devices` (auch nach `adb kill-server`) leer; `out/dist/pstore-readback.log` enthielt daher nur `adb: device 'b45e5986' not found` und wurde nicht als Readback gewertet. Rohlog in `out/dist/flash-test.log` (`label=pstore-readback-2`).
+- **Kritischer Hinweis für den nächsten Schritt (NICHT neu starten!)**:
+  - Stock-Android läuft aktuell auf dem Gerät. Ein Reboot würde `console-ramoops-0` mit dem Console-Log des aktuell laufenden Stock-Boots überschreiben.
+  - Statt Reboot muss am laufenden Gerät der Screen entsperrt bzw. in den Entwickleroptionen / der USB-Benachrichtigung USB-Debugging / Dateiübertragung aktiviert werden, sodass `b45e5986` wieder im ADB erscheint und `/sys/fs/pstore/` direkt ausgelesen werden kann.
+
+
