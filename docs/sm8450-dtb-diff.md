@@ -472,4 +472,171 @@ Decompilation via `dtc -I dtb -O dts` across stock `dtb0` (`/tmp/stock_dtb0.dtb`
   - Stock-Android läuft aktuell auf dem Gerät. Ein Reboot würde `console-ramoops-0` mit dem Console-Log des aktuell laufenden Stock-Boots überschreiben.
   - Statt Reboot muss am laufenden Gerät der Screen entsperrt bzw. in den Entwickleroptionen / der USB-Benachrichtigung USB-Debugging / Dateiübertragung aktiviert werden, sodass `b45e5986` wieder im ADB erscheint und `/sys/fs/pstore/` direkt ausgelesen werden kann.
 
+---
+
+## 15. DTB-Fehlerstellenkatalog & Hypothese H6 (cont11, 2026-12-07)
+
+### 15.1 Hypothese H6 — Offline-Prüfung (`compatible`, `model`, `qcom,pmic-id`)
+
+Offline-Abgleich zwischen `/tmp/stock_dtb0.dts` (`493,518` B, `22,496` DTS-Zeilen), `/tmp/dtbo_ferrari.dts` (Entry 2) und unserem aktuellen DTB (`out/dist/sm8450-realme-gt2pro.dtb`, `159,950` B, `7,756` dekompilierte DTS-Zeilen):
+
+| Property / Pfad | Stock `dtb0` (`/tmp/stock_dtb0.dts`) | Ferrari DTBO (`/tmp/dtbo_ferrari.dts`) | Unser DTB (`sm8450-realme-gt2pro.dtb`) | Befund H6 |
+|---|---|---|---|---|
+| `/` `model` | `"Qualcomm Technologies, Inc. Waipio v2 SoC"` (L4) | `"Qualcomm Technologies, Inc. Waipio MTP with PM8010,ferrari"` (L7) | `"realme GT 2 Pro (RE547F, RMX3300/RMX3301)"` | Abweichend |
+| `/` `compatible` | `"qcom,waipio"` (L5) | `"qcom,waipio-mtp", "qcom,waipio", "qcom,mtp"` (L8) | `"realme,gt2pro", "qcom,sm8450"` | **H6-Hauptverdacht**: ABL prüft `"qcom,waipio"` statt `"qcom,sm8450"` |
+| `/` `qcom,msm-id` | `<0x1c9 0x20000>` (L6) | `<0x1c9 0x20000 0x1e2 0x20000 0x1c9 0x10000 0x1e2 0x10000>` | `<0x1c9 0x20000>` | Identisch |
+| `/` `qcom,board-id` | `<0x00 0x00>` (L10) | `<0x10008 0x00>` | `<0x00 0x00>` | Identisch |
+| `/` `qcom,pmic-id` | **nicht vorhanden** (`grep -n 'pmic-id' /tmp/stock_dtb0.dts` leer, `FDT_ERR_NOTFOUND`) | `<0x2f 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x41 0x41>` (`qcom,pmic-id-size = <0x0a>`, L4–5) | nicht vorhanden | Base-DTB im Stock hat **kein** `qcom,pmic-id` (nur DTBO) |
+| `/chosen/stdout-path` | `"/soc/qcom,qup_uart@99c000:115200n8"` | — | `"framebuffer0"` | Bleibt für unseren Kernel erhalten |
+| `/chosen/bootargs` | A12-Cmdline | — | `earlycon=tty0 ... console=tty0 console=ttyMSM0,115200n8 ... initcall_debug ... nokaslr` | Bleibt für unseren Kernel erhalten |
+
+Hinweis zur Mainline-Kernel-Verträglichkeit von `compatible = "qcom,waipio"` (ohne `"qcom,sm8450"`): Im Linux-7.3-Tree prüfen nur vier optionale Treiber direkt auf Root-`compatible = "qcom,sm8450"` ([`drivers/cpufreq/cpufreq-dt-platdev.c`](../drivers/cpufreq/cpufreq-dt-platdev.c#L187), [`drivers/soc/qcom/qcom_pd_mapper.c`](../drivers/soc/qcom/qcom_pd_mapper.c#L662), [`drivers/soc/qcom/ubwc_config.c`](../drivers/soc/qcom/ubwc_config.c#L163), [`drivers/misc/fastrpc.c`](../drivers/misc/fastrpc.c#L2527)). Core-Arm64-Init, GICv3, Timer, PSCI, GCC/DISPCC, TLMM, SPMI, RPMh, GENI-UART, DWC3-USB, `simpledrm` und `ramoops` binden ausschließlich über Subnode-`compatible`-Strings und benötigen Root-`"qcom,sm8450"` nicht für den Early-Boot.
+
+### 15.2 Vollständiger DTB-Subsystem-Abgleich (Stock `dtb0` + `dtbo_ferrari` vs. Mainline)
+
+Auswertung per `dtc -I dtb -O dts` über `/tmp/stock_dtb0.dts` (`3,130` Knoten), `/tmp/stock_merged.dts` (`dtb0` + `dtbo_ferrari`, `4,355` Knoten) und unseren DTB (`1,040` Knoten):
+
+#### 1. `regulator` / PMIC (SPMI, `pm8350`, `pm8350b`, `pm8350c`, `pm8450`, `pmr735a/b`, `pmk8350`, `pm8010`)
+
+| Bereich / Node | Stock (`dtb0` / `stock_merged`) | Unser DTB (`sm8450-realme-gt2pro.dtb`) | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **SPMI-Bus** | Dual-Bus `/soc/qcom,spmi@c42d000` (`bus-id=0`) + `@c432000` (`bus-id=1`) + `qcom,pmic_glink` (`spmi_glink_debug`) | Konsolidierter Bus `/soc@0/spmi@c400000` (`qcom,spmi-pmic-arb`) | Upstream-Treiber (`drivers/spmi/spmi-pmic-arb.c`) nutzt konsolidierte 5-Regionen-Map (`sm8450.dtsi`) |
+| **PMIC-Knoten am SPMI** | `pmk8350@0`, `pm8350@1`, `pm8350c@2`, `pm8350b@3`, `pmr735a@4`, `pmr735b@5`, `pm8450@7`, `pm8010i@8`, `pm8010j@9` (im DTBO) | `pmk8350@0`, `pm8350@1`, `pm8350c@2`, `pm8350b@3`, `pmr735a@4`, `pm8450@7` (fehlend: `pmr735b@5`, `pm8010@8/9`) | `pm8350b@3` nur für PON/ADC/GPIO (`drivers/pinctrl/qcom/pinctrl-spmi-gpio.c`); `pmr735b.dtsi` + `pm8010.dtsi` erst für Kamera/Audio/Modem nötig (P2) |
+| **RPMh-Regulatoren (VRM)** | 41 aktive VRM-Rails inkl. `pm8350b_l1` (`1.2–1.296 V`), `pmr735b_l1/l2/l4/l5/l6`, `pm8350_l5/l6_{ao,so}`, `pm8350c_bob` (`3.008–3.96 V`) | 40 RPMh-Rails (`pm8350`, `pm8350c`, `pm8450`, `pmr735a`, `vreg_bob`), **ohne `pm8350b_l1` und `pmr735b_*`** | [`drivers/regulator/qcom-rpmh-regulator.c`](../drivers/regulator/qcom-rpmh-regulator.c#L1390-L1874) unterstützt `pm8350b_vreg_data` (`ldo1`) und `pmr735b_vreg_data`; `pm8350b_l1` ist in P2 zu ergänzen (`_ao`/`_so` in Mainline nicht nötig) |
+| **RPMh-ARC-Level-Regulatoren** | 17 `qcom,rpmh-arc-regulator`-Nodes (`pm8350_s5_level`, `pm8350_l8_level`, `pm8350c_s2/s4/s6_*`, `pm8450_s2/s4/s6/l1_*`) | Ersetzt durch `/soc@0/rsc@17a00000/power-controller` (`qcom,sm8450-rpmhpd`) | Mainline verwendet [`drivers/pmdomain/qcom/rpmhpd.c`](../drivers/pmdomain/qcom/rpmhpd.c) statt ARC-Regulatoren |
+| **`regulator-*`-Flags & Display-Regler** | DTBO fügt `display_panel_avdd` (`qti-regulator-fixed`, `regulator-boot-on`) sowie `pm8350b` `amoled` (`ibb`, `ab`, `oledb`, `regulator-allow-set-load`) hinzu; `pm8350c_bob` ohne `initial-mode` | `vph_pwr` hat `regulator-always-on; regulator-boot-on;`; `pm8350*_ldo*` haben `regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>` (`vreg_bob` `AUTO`), `pmr735a_*` ohne `initial-mode` | Für Early-Boot reicht `vph_pwr` + genutzte LDOs (`pm8350_l2/l5`, `pm8350c_l1`); Panel-AMOLED-Regler (`ibb/ab/oledb` / `display_panel_avdd`) werden erst für natives `DRM_MSM`-Panel (P2) gebraucht |
+
+#### 2. `clocks` / `power-domains` je Node
+
+| Subsystem / Node | Stock (`dtb0`) | Unser DTB | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **Core Clocks** | `/soc/clocks/{xo_board=76.8MHz, sleep_clk=32000Hz}`, `qcom,waipio-{gcc,rpmh-clk,aoss-qmp}` | `/clocks/{xo-board=76.8MHz, sleep-clk=32764Hz}`, `qcom,gcc-sm8450`, `qcom,sm8450-rpmh-clk`, `qcom,sm8450-aoss-qmp` | P1-Pflicht über [`drivers/clk/qcom/gcc-sm8450.c`](../drivers/clk/qcom/gcc-sm8450.c) und [`drivers/clk/qcom/clk-rpmh.c`](../drivers/clk/qcom/clk-rpmh.c); `sleep-clk` Abweichung (32000 vs 32764 Hz) ist Downstream-Rundung |
+| **GDSC / Power-Domains** | 21 eigenständige `/soc/qcom,gdsc@*`-Nodes + `/soc/psci/{cpu-pd0..7,cluster-pd}` | GDSCs in Clock-Controllern (`#power-domain-cells = <1>` an `gcc`, `dispcc`, `gpucc`, `videocc`, `camcc`), `rpmhpd`, `/psci/power-domain-cpu*` | Mainline nutzt integrierte Clock-Controller-GDSCs + [`drivers/pmdomain/qcom/rpmhpd.c`](../drivers/pmdomain/qcom/rpmhpd.c) |
+| **`dispcc` (`af00000`) & `framebuffer0`** | `qcom,waipio-dispcc` (`ok`); `framebuffer0` fehlt im Stock-DTB | `qcom,sm8450-dispcc` (`status = "okay"`); `framebuffer0` mit 9 `dispcc`/`gcc`-Clocks und `power-domains = <&dispcc MDSS_GDSC>` | P1 für Display-Konsole via [`drivers/clk/qcom/dispcc-sm8450.c`](../drivers/clk/qcom/dispcc-sm8450.c) + [`drivers/gpu/drm/sysfb/simpledrm.c`](../drivers/gpu/drm/sysfb/simpledrm.c) |
+| **`gpucc` (`3d90000`), `videocc` (`aaf0000`), `camcc` (`ade0000`), LPASS-Makros (`31e0000..3240000`)** | Aktiviert für A12-Subsysteme | In `sm8450.dtsi` implizit `okay` (ohne Firmware/Consumers) | [`drivers/clk/qcom/gpucc-sm8450.c`](../drivers/clk/qcom/gpucc-sm8450.c), [`videocc-sm8450.c`](../drivers/clk/qcom/videocc-sm8450.c), [`camcc-sm8450.c`](../drivers/clk/qcom/camcc-sm8450.c) proben passiv; erst mit GPU/Video/Cam-Nutzung relevant (P2) |
+| **`gcc` Parent-Clock-Referenz `usb3_phy_wrapper_gcc_usb30_pipe_clk`** | `ssphy@88e8000` ist `ok` | `gcc` referenziert `<&usb_1_qmpphy QMP_USB43DP_USB3_PIPE_CLK>`, obwohl `usb_1_qmpphy` `disabled` ist | Unkritisch (P3): `gcc-sm8450.c` meldet fehlende optionale Parent-Clock nur als unregistriert, da `usb_1` `qcom,select-utmi-as-pipe-clk` nutzt |
+
+#### 3. `interrupts` / `interrupt-parent`
+
+| Controller / Node | Stock (`dtb0`) | Unser DTB | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **GICv3 & PDC** | `/soc/interrupt-controller@17100000` (`arm,gic-v3`, `3` cells), `/soc/interrupt-controller@b220000` (`qcom,pdc`, `2` cells) | Identisch unter `/soc@0/` (`qcom,sm8450-pdc`, `qcom,pdc`) | P1-Basis (`drivers/irqchip/irq-gic-v3.c`, `drivers/irqchip/qcom-pdc.c`) vollständig vorhanden |
+| **TLMM / SPMI-GPIO / IPCC / SMP2P** | `qcom,waipio-pinctrl` (`2` cells), `qcom,ipcc` (`3` cells), `spmi@c42d000` (`4` cells), `smp2p-*` | `qcom,sm8450-tlmm` (`2` cells), `pm8350/b/c/8450/pmk8350/pmr735a` GPIOs (`2` cells), `qcom,sm8450-ipcc` (`3` cells), `smp2p-*` | Vorhanden (`drivers/pinctrl/qcom/pinctrl-sm8450.c`, `pinctrl-spmi-gpio.c`); `smp2p-dsps` heißt in Mainline `smp2p-slpi` |
+| **Peripheral-IRQs (UART7 / USB / UFS)** | UART7 GIC_SPI `608` (`0x260`); USB `dwc3` GIC_SPI `133, 130, 131` + PDC `14, 15, 17`; UFS GIC_SPI `265` (`0x109`) | Identische IRQ-Nummern in `sm8450.dtsi` | P1 (`uart7`, `usb_1`) stimmt 1:1 |
+
+#### 4. `pinctrl`-Zustände (USB / UFS / Display / UART / Keys)
+
+| Subsystem | Stock (`stock_merged`) | Unser DTB | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **UART7 (`99c000`)** | `qupv3_se7_2uart_active` (`gpio26`, `gpio27`, `qup7`, `drive-strength=2`, `bias-disable`) | `qup_uart7_rx` (`gpio26`) + `qup_uart7_tx` (`gpio27`, `qup7`, `drive-strength=2`, `bias-disable`) | P1 für serielle Konsole (`drivers/tty/serial/qcom_geni_serial.c`) — identisch |
+| **USB (`a600000` / `88e8000`)** | `usb_phy_ps` (`gpio91`, `usb_phy`) am `ssphy@88e8000` + `pm8350` `usbtemp_{l,r}_gpio_default`; HS-PHY ohne Pinmux | Keine TLMM-Pinctrl an `usb_1` / `usb_1_hsphy` | Für USB 2.0 HS-Peripheral (P1) nicht nötig (`drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c`); `gpio91` (SS-Mux) erst für USB3/Type-C (P2) |
+| **UFS (`1d84000`)** | `reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>` (kein TLMM-Pinctrl-Block nötig) | `ufs_mem_hc` `disabled` (ohne `reset-gpios` in `sm8450-realme-gt2pro.dts`) | Für Initramfs-Boot P2; für Rootfs-Zugriff über [`drivers/ufs/host/ufs-qcom.c`](../drivers/ufs/host/ufs-qcom.c) nötig (`gpio210` aktiv low) |
+| **Display (`ae00000`)** | `pmx_sde` (`gpio3` Reset, `gpio4` Secondary), `pmx_sde_te` (`gpio86`/`87` `mdp_vsync`), `display_gpio_regulator@1` Pin | Nur `simple-framebuffer` (`framebuffer0`) ohne Panel-/TE-Pinctrl | P1-`simpledrm` nutzt vorinitialisiertes Panel ohne GPIO-Toggle; für natives [`drivers/gpu/drm/msm/msm_drv.c`](../drivers/gpu/drm/msm/msm_drv.c) (P2) nötig |
+| **Keys** | `gpio_keys`: PM8350 GPIO 6 (`KEY_VOLUMEDOWN` = `0x72`) | `pm8350_gpios` `gpio6` (`vol_down_n`) + `pon_pwrkey` + `pon_resin` (`KEY_VOLUMEUP`) | P2/P3 vorhanden |
+
+#### 5. `phy` / `usb` / `ufs` / `i2c` / `spi`
+
+| Subsystem | Stock (`stock_merged`) | Unser DTB | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **USB-Controller (`a600000`)** | `qcom,dwc-usb3-msm` + `dwc3@a600000`, `dr_mode="otg"`, `qcom,ucsi-glink` (`pmic_glink`) | `qcom,sm8450-dwc3` mit `dr_mode="peripheral"`, `maximum-speed="high-speed"`, `phys=<&usb_1_hsphy>`, **aber `usb-role-switch;` und `ports` aus `sm8450.dtsi` geerbt** | **P1-Risiko** in [`drivers/usb/dwc3/dwc3-qcom.c`](../drivers/usb/dwc3/dwc3-qcom.c#L686-L699) und [`drivers/usb/dwc3/core.c`](../drivers/usb/dwc3/core.c#L95): Bei gesetztem `usb-role-switch` ohne Type-C-Switch (`pmic_glink`/`ucsi`) sollte `usb-role-switch` per `/delete-property/` entfernt werden, bis `pmic_glink` + `ucsi_glink` (P2: [`drivers/soc/qcom/pmic_glink.c`](../drivers/soc/qcom/pmic_glink.c), [`drivers/usb/typec/ucsi/ucsi_glink.c`](../drivers/usb/typec/ucsi/ucsi_glink.c)) verdrahtet sind |
+| **USB PHYs (`88e3000`, `88e8000`)** | `hsphy` (`qcom,usb-hsphy-snps-femto`, `ok`) + `ssphy` (`qcom,usb-ssphy-qmp-dp-combo`, `ok`, Init-Sequenz) | `usb_1_hsphy` (`okay`, `pm8350_l5`, `pm8350c_l1`, `pm8350_l2`); `usb_1_qmpphy` `disabled` | P1-Gadget läuft mit [`drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c`](../drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c); USB3/DP braucht [`phy-qcom-qmp-combo.c`](../drivers/phy/qualcomm/phy-qcom-qmp-combo.c) (P2) |
+| **UFS (`1d84000`, `1d87000`)** | Im DTBO `ok`, `vdd-hba`, `vcc` (`pm8350_l7`), `vccq` (`pm8350_l9`), `vdda-phy` (`pm8350_l5`), `vdda-pll` (`pm8350_l6`), `reset-gpios = <&tlmm 210>` | Beide `disabled` (`sm8450.dtsi`) | P2 für UFS-Storage via [`drivers/ufs/host/ufs-qcom.c`](../drivers/ufs/host/ufs-qcom.c) + [`drivers/phy/qualcomm/phy-qcom-qmp-ufs.c`](../drivers/phy/qualcomm/phy-qcom-qmp-ufs.c) |
+| **I2C / SPI (`geniqup`)** | QUPv3_0/1/2 `ok`; DTBO aktiviert `i2c@990000` (Touch `synaptics_tcm@20`), `i2c@994000`, `i2c@a84000` (Hall/NFC `nq@28`), `i2c@a94000`, `i2c@a98000` (`fsa4480@42`) | Nur `qupv3_id_0` + `uart7` aktiv; `qupv3_id_1/2` und alle `i2c@*`/`spi@*` `disabled` | P2 für Touch/NFC/Audio-Switch via [`drivers/i2c/busses/i2c-qcom-geni.c`](../drivers/i2c/busses/i2c-qcom-geni.c) und [`drivers/spi/spi-geni-qcom.c`](../drivers/spi/spi-geni-qcom.c) |
+
+#### 6. `reserved-memory` (inkl. `splash_region`, `ramoops`, `mem_dump`)
+
+| Region / Adresse | Stock (`dtb0` / `stock_merged`) | Unser DTB | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **`0x80000000..0xa7000000`** | Identische Firmware-Bereiche (`hyp`, `xbl`, `aop`, `smem`, `adsp`, `slpi`, `cdsp`, `mpss`, `cvp`, `camera`), bis auf `0x9fd00000` (`absent`) und `video@85700000` (`0x9fd00000` nach DTBO) | Identisch + `memory@9fd00000` (`0x280000`, `qcom,rmtfs-mem`) aus `sm8450.dtsi` | `no-map` schützt TZ/Subsystem-RAM (`drivers/of/of_reserved_mem.c`); `qcom,rmtfs-mem` erst für Modem-RMTFS nötig (P2) |
+| **`0xbb000000` (`0x5000000`)** | **fehlt** in Stock | `memory@bb000000` (`0x5000000`, `no-map`) aus `sm8450.dtsi` | P3 (80 MiB unnötig reserviert auf RMX3300, kollisionsfrei mit `splash_region`) |
+| **`0xe0000000` (`0x600000`) & `0xe0b00000` (`0x4af3000`)** | Im Stock beide **`size = 0x00`** (`qheebsp_reserved_region`, `trust_ui_vm_region`) | Fix reserviert mit `0x600000` und `0x4af3000` (`no-map`) | P2/P3 (`no-map` schadet nicht, reserviert aber ~81 MiB mehr als Stock) |
+| **`splash_region` (`0xb8000000`, `0x2b00000`)** | Im Base-`dtb0` nicht vorhanden; DTBO `fragment@99` injiziert `splash_region` (`label = "cont_splash_region"`, **ohne `no-map`**) | Aus Base-DTS entfernt, wird durch DTBO `fragment@99` wieder injiziert (**ohne `no-map`**) | **P1-Prüfpunkt** für [`drivers/gpu/drm/sysfb/simpledrm.c`](../drivers/gpu/drm/sysfb/simpledrm.c): Wenn `dtbo_ferrari` ohne `no-map` injiziert, liegt `0xb8000000` im Linear-Map; falls ABL kein DTBO anwendet, fehlt `splash_region` komplett |
+| **`ramoops` (`0xe8000000`, `0x280000`)** | `ramoops_region` (`alloc-ranges`, `size=0x240000`, `console-size=0x40000`, `pmsg-size=0x200000`, `mem-type=2`, kein `record-size`) | `ramoops@e8000000` (`reg=<0 0xe8000000 0 0x280000>`, `record/console=0x40000`, `pmsg=0x200000`, `no-map`) | P1 für Crash-Diagnose via [`fs/pstore/ram.c`](../fs/pstore/ram.c); feste Lücke `0xe5700000..0xe8800000` verifiziert |
+| **`mem_dump_region` + 13 CMA-Pools** | `mem_dump_region` (`0x3400000`), `non_secure_display_region` (`0xa400000`), `cnss_wlan_region`, `linux,cma` (`0x2000000`), etc. | Nicht vorhanden | Downstream-ION/DMA-Pools, von Mainline nicht benötigt (P3) |
+
+#### 7. `cpus` / `cpu_capacity` / `idle-states` / `psci`
+
+| Bereich | Stock (`dtb0`) | Unser DTB | Mainline-Bedarf & Kernel-Treiber |
+|---|---|---|---|
+| **CPUs (`cpu@0..700`)** | `compatible = "qcom,kryo"`, `capacity-dmips-mhz = <0x400>` (0–3), `<0x8cd>` (4–6), `<0x952>` (7); `qcom,freq-domain = <cpufreq_hw idx 0x04>` | `compatible = "qcom,kryo780"`, **kein `capacity-dmips-mhz`**, `qcom,freq-domain = <&cpufreq_hw idx>`, `clocks = <&cpufreq_hw idx>` | [`drivers/cpufreq/qcom-cpufreq-hw.c`](../drivers/cpufreq/qcom-cpufreq-hw.c) funktioniert ohne `capacity-dmips-mhz`; fehlende Kapazitäten kosten nur EAS/Scheduler-Asymmetrie (P2) |
+| **PSCI & Idle-States** | `/soc/psci` (`arm,psci-1.0`, `cpu-pd0..7`, `cluster-pd`), `/idle-states/{silver-c4,gold-c4,cluster-d4,cluster-e3}` (`0x40000004`, `0x41000044`, `0x4100c344`) | Root `/psci` (`arm,psci-1.0`, `power-domain-cpu0..7`, `power-domain-cpu-cluster0`), `/cpus/idle-states/{cpu-sleep-0-0,cpu-sleep-1-0}` + `/cpus/domain-idle-states/{cluster-sleep-0,cluster-sleep-1}` (gleiche PSCI-Params) | P1-kompatibel mit [`drivers/firmware/psci/psci.c`](../drivers/firmware/psci/psci.c) und [`drivers/cpuidle/cpuidle-psci.c`](../drivers/cpuidle/cpuidle-psci.c) |
+| **Thermal (`tsens` / `thermal-zones`)** | `/soc/thermal-sensor@{c263000,c265000}` (`qcom,tsens-v2`), `/soc/thermal-zones` | `/soc@0/thermal-sensor@{c263000,c265000}` (`qcom,sm8450-tsens`), `/thermal-zones` (33 Zonen) | Vorhanden (`drivers/thermal/qcom/tsens.c`, `tsens-v2.c`, `lmh.c`) |
+
+---
+
+### 15.3 Priorisierte Fehlerstellenliste (P1 / P2 / P3) & DTS-Snippets
+
+#### P1 — Boot-Blocker (ohne das startet ABL/Kernel nicht bis Konsole/Gadget)
+
+1. **P1.1 — Root-`compatible` / `model` für ABL-DTB-Akzeptanz (H6)**:
+   - Stock `dtb0` trägt `compatible = "qcom,waipio"` und `model = "Qualcomm Technologies, Inc. Waipio v2 SoC"`; unser DTB trug `"realme,gt2pro", "qcom,sm8450"`. Wenn ABL nur `"qcom,waipio"` akzeptiert, fällt er sofort auf Fastboot zurück.
+   - **Konkretes DTS-Snippet (`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`):**
+     ```dts
+     / {
+     	model = "Qualcomm Technologies, Inc. Waipio v2 SoC"; /* bzw. zuerst mit GT2Pro-Model testen */
+     	compatible = "qcom,waipio";
+     	qcom,msm-id = <0x1c9 0x20000>;
+     	qcom,board-id = <0 0>;
+     };
+     ```
+2. **P1.2 — `&usb_1` `usb-role-switch` ohne Type-C-Switch (`drivers/usb/dwc3/core.c`, `dwc3-qcom.c`)**:
+   - `sm8450.dtsi` setzt `usb-role-switch;` und `ports` auf `usb_1`, während `sm8450-realme-gt2pro.dts` auf `dr_mode = "peripheral"` ohne `pmic_glink`/`ucsi_glink` läuft. Solange kein Role-Switch-Provider aktiv ist, sollte `usb-role-switch` im Minimal-Bring-up explizit gelöscht werden:
+     ```dts
+     &usb_1 {
+     	/delete-property/ usb-role-switch;
+     	qcom,select-utmi-as-pipe-clk;
+     	dr_mode = "peripheral";
+     	maximum-speed = "high-speed";
+     	phys = <&usb_1_hsphy>;
+     	phy-names = "usb2-phy";
+     	status = "okay";
+     };
+     ```
+3. **P1.3 — `splash_region` `no-map` bei aktivem `simpledrm` (`drivers/gpu/drm/sysfb/simpledrm.c`)**:
+   - DTBO `fragment@99` injiziert `splash_region` ohne `no-map;`. Falls `simpledrm` auf `0xb8000000` zugreift, während der Kernel diesen Bereich im Linear-Map hält (oder falls ABL kein DTBO anwendet und `splash_region` fehlt), sollte `splash_region` im Basis-DTB mit `no-map;` abgesichert sein (bzw. bei DTBO-Merge mit `/__overlay__/splash_region` konsistent bleiben):
+     ```dts
+     	reserved-memory {
+     		splash_memory: splash_region {
+     			reg = <0x0 0xb8000000 0x0 0x2b00000>;
+     			label = "cont_splash_region";
+     			no-map;
+     		};
+     	};
+     ```
+
+#### P2 — Feature-Blocker (für UFS, Display, Touch, Laden, SMP/EAS, Audio, Kamera)
+
+1. **UFS (`drivers/ufs/host/ufs-qcom.c`, `phy-qcom-qmp-ufs.c`)**: `&ufs_mem_hc` + `&ufs_mem_phy` aktivieren (`reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>`, `vcc = <&pm8350_l7>`, `vccq = <&pm8350_l9>`, `vdda-phy = <&pm8350_l5>`, `vdda-pll = <&pm8350_l6>`).
+2. **USB3 / Type-C / Charger (`drivers/soc/qcom/pmic_glink.c`, `drivers/usb/typec/ucsi/ucsi_glink.c`, `phy-qcom-qmp-combo.c`)**: `&usb_1_qmpphy` + `pmic_glink` + `usb-c-connector` nach `sm8450-qrd.dts`-Vorbild verdrahten.
+3. **PMICs & Regulatoren (`drivers/regulator/qcom-rpmh-regulator.c`)**: `pm8350b_l1` ergänzen; `pmr735b.dtsi` und `pm8010.dtsi` für Kamera/Audio/Modem einbinden.
+4. **Natives Display (`drivers/gpu/drm/msm/msm_drv.c`)**: `mdss`, `mdss_dsi0`, `mdss_dsi0_phy`, `gpio3` (Reset), `gpio86` (TE), `pm8350b` AMOLED (`ibb`/`ab`/`oledb`) bzw. `display_panel_avdd` und Panel-Treiber ergänzen.
+5. **CPU-Kapazitäten (`capacity-dmips-mhz`)**: `capacity-dmips-mhz` (`430`/`960`/`1024` bzw. normalisiert aus Stock `0x400`/`0x8cd`/`0x952`) für heterogenes Scheduling/EAS ergänzen.
+6. **I2C/Touch/NFC/Audio/Kamera (`i2c-qcom-geni.c`)**: `qupv3_id_1/2`, Touch (`synaptics` @ `0x20` auf I2C4), `fsa4480` @ `0x42`, NFC (`nq@28`) und `remoteproc_{adsp,cdsp,slpi,mpss}` aktivieren.
+
+#### P3 — Kosmetik / Aufräumen
+
+1. Ungenutztes `/reserved-memory/memory@bb000000` (`80` MiB) und auf Stock-`0x00` stehende `memory@e0000000` (`6` MiB) / `memory@e0b00000` (~`75` MiB) aus `sm8450.dtsi` per `/delete-node/` freigeben, falls voller RAM gewünscht ist.
+2. Ungenutzte Default-`okay`-Clock-Controller (`gpucc`, `videocc`, `camcc`) und LPASS-Makros (`codec@31e0000..3240000`) bis zur Nutzung auf `disabled` setzen.
+3. `sleep-clk` (`32764` Hz in `sm8450.dtsi` vs. `32000` Hz in Stock) belassen (`clk-rpmh`/QTimer arbeiten mit Mainline-Wert).
+
+---
+
+## 16. Hardware-Messung H6 & Aufgabe C (`vendor_boot-ourdtb.img`, 2026-12-07)
+
+Beide Varianten wurden auf Basis einer byte-exakten Kopie von `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8...`) gebaut, bei der ausschließlich das `dtb0`-Fenster `[12619776..13113294)` (`493,518` B) ersetzt wurde (`0` abweichende Bytes in `vendor_ramdisk`, `dtb1..3`, `vendor_ramdisk_table`, `vendor_bootconfig`, `AVB0` @ `14,602,240`, `AVBf` @ `201,326,528`). Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, mit `initcall_debug`, `console=tty0`, `console=ttyMSM0,115200n8`).
+
+| Variante / Test-Label | Root `model` & `compatible` | `dtb` Raw / `vendor_boot-ourdtb.img` SHA-256 | Byte-Diff vs. Stock | `fdtoverlay` (raw & padded) | Hardware-Ergebnis (`b45e5986`, Slot `_a`) |
+|---|---|---|---|---|---|
+| **Variante 1 (H6)** `h6-compat-waipio-v1` | `model = "realme GT 2 Pro (RE547F, RMX3300/RMX3301)"`, `compatible = "qcom,waipio"`, `msm-id = <0x1c9 0x20000>`, `board-id = <0 0>` | `159,934` B (`3527c70f...`) / `af8fe5c3...` | `311,863` B nur in `[12619776..13113294)` | `rc=0` / `rc=0` (`643` Symbole) | **`BOOTED_FASTBOOT_FALLBACK`** in `5` s (`19:27:02 -> 19:27:07`), `slot-retry-count:a: 7` |
+| **Variante 2 (Aufgabe C)** `h6-model-compat-waipio-v2` | `model = "Qualcomm Technologies, Inc. Waipio v2 SoC"`, `compatible = "qcom,waipio"`, `msm-id = <0x1c9 0x20000>`, `board-id = <0 0>` (Stock-identisch, ohne `qcom,pmic-id`) | `159,934` B (`95d28c27...`) / `7079117d...` | `311,863` B nur in `[12619776..13113294)` | `rc=0` / `rc=0` (`643` Symbole) | **`BOOTED_FASTBOOT_FALLBACK`** in `5` s (`19:28:07 -> 19:28:12`), `slot-retry-count:a: 7` |
+
+### Bewertung & Folgerung
+
+1. **Hypothese H6 falsifiziert**: Auch mit exakt angeglichenen Root-Properties (`model`, `compatible = "qcom,waipio"`, `qcom,msm-id`, `qcom,board-id`, fehlendes `qcom,pmic-id`), `643` `/__symbols__` (`fdtoverlay rc=0`) und byte-exaktem Stock-`vendor_boot`-Framing verwirft der ABL unser DTB in ~`5` s und kehrt in den Bootloader-Fastboot (`18d1:d00d`) zurück (`slot-retry-count:a` bleibt `7`).
+2. **Abgrenzung vs. Stock-`dtb0`-Kontrolle**: Mit unverändertem `dtb0-stock.bin` (Abschnitt 11.2, `dtb0-stock-control`) startete derselbe ABL ohne Fastboot-Fallback in den Kernel-Boot-Pfad. Die ABL-Ablehnung liegt daher nicht an `model`/`compatible`/`msm-id`/`board-id`/`pmic-id`, sondern an der internen DTB-Struktur (z. B. `/soc@0` mit 64-bit-Zellen vs. `/soc` mit 32-bit-Zellen beim `libufdt`-DTBO-Merge, fehlendes `/ddr-regions`, `totalsize`-Padding oder `AVB0`-Hash-Prüfung auf `vendor_boot` bei veränderten Bytes).
+3. **Nächster Pfad (Aufgabe C)**: Unser Kernel muss zunächst mit dem vom ABL akzeptierten **Stock-`dtb0`** bootfähig gemacht werden (oder über einen minimalen DTB-/`chosen`-Patch am Stock-`dtb0` bzw. binäre Bisection zwischen Stock-`dtb0` und unserem DTB eingegrenzt werden).
+4. **Aktueller Gerätezustand**: `b45e5986` steht sauber im Bootloader-Fastboot (`18d1:d00d`, `current-slot: a`, `slot-retry-count:a: 7`, `unlocked: yes`), mit `boot_a = out/dist/boot.img` (`80354e7c...`) und `vendor_boot_a = out/dist/vendor_boot-ourdtb.img` (`7079117d...`). Rohlogs in lokalem `out/dist/flash-test.log`.
+
+
+
 
