@@ -196,3 +196,20 @@ On `2026-12-06T17:50:46Z` (`18:50:46` CET), unit `b45e5986` (`RMX3300`, `RE547F`
 Per the device rollback history (`phone-second-life/devices/mb009/rollback-android12.md`), the test unit ran CN Android 15 (`RMX3300_15.0.0.110(CN01)`) on **slot `_b`** prior to the `2026-12-02` rollback, which installed CN Android 12 (`RMX3300_11_A.25`) onto **slot `_a`**. Consequently, the remaining `_b` partitions (`abl_b`, `xbl_b`, `tz_b`, `dtbo_b`, `vbmeta_b`, `vbmeta_system_b`, `vbmeta_vendor_b`, `super`/dynamic `_b` partitions, etc.) are still Android 15 and `slot-retry-count:b` was `0`.
 
 Flashing only `boot_b` + `vendor_boot_b` with A12 stock images therefore cannot boot slot `_b`: **even the unmodified full-4-FDT stock control (`ctl-real-stock`) is `DEAD` on slot `_b`**. Because the unit did not re-enumerate on USB after `ctl-real-stock`, `dtbtest-inplace-ourdtb` (`out/dist/vendor_boot-dtbtest.img`, `sha256: 55fa6cec`) could not be executed in the same session, and a manual power-cycle/button recovery back to fastboot (and `fastboot set_active a`) is required before further hardware tests.
+
+---
+
+## 8. Schritt C: Hardware Flash & Measurement on Slot `_a` (Commit `b1e3421a8`, 2026-12-07)
+
+On `2026-12-07T13:43:13Z` (`14:43:13` CET), unit `b45e5986` (`RMX3300`, `RE547F`) was reachable in real bootloader fastboot (`18d1:d00d`, `is-userspace: no`, `current-slot: a`, `slot-retry-count:a: 7`) and flashed with the commit `b1e3421a8` artifacts:
+
+- `boot_a`: `out/dist/boot.img` (`9,318,400` B, `sha256: ed57519f29362a60a48aea9ae36cd7006840c7843930327b845de7f90f219e76`) — `Sending 'boot_a' (9100 KB) OKAY [0.336s]`, `Writing 'boot_a' OKAY [0.010s]`.
+- `vendor_boot_a`: `out/dist/vendor_boot.img` (`14,602,240` B, `sha256: 332f25845e2fa88b424ba25fdb57cbce410837f7b81e38cac0748952b71417ac`) — `Sending 'vendor_boot' (14260 KB) OKAY [0.541s]`, `Writing 'vendor_boot' OKAY [0.069s]`.
+- `fastboot -s b45e5986 set_active a` -> `OKAY [0.002s]`; immediate `getvar slot-retry-count:a` remained `7`.
+- `fastboot -s b45e5986 reboot` at `2026-12-07T13:43:15Z` -> `OKAY [0.001s]`.
+
+**Measured result (`2026-12-07T13:43:24Z` .. `13:44:56Z`, 92 s, 19 samples at ~5 s intervals):**
+- **Result**: **`BOOTED_FASTBOOT_FALLBACK`** (kernel/Android did not boot; no `1d6b:0104` USB gadget, no `22d9`/`4ee9`, no `adb devices`, no `/dev/ttyACM*`).
+- USB re-enumerated from `Bus 001 Device 025` to `Bus 001 Device 026: ID 18d1:d00d Google Inc. Xiaomi Mi/Redmi 2 (fastboot)` within 9 s (`13:43:24Z`) and remained in `b45e5986 fastboot` for the entire 92 s observation window.
+- Post-measurement bootloader state: `current-slot: a`, `slot-retry-count:a: 7`, `slot-unbootable:a: no`, `slot-successful:a: no`, `is-userspace: no`.
+- Raw log recorded in local `out/dist/flash-test.log` (`label=schritt-c-b1e3421a8`).
