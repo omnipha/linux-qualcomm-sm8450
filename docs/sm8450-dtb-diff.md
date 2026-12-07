@@ -742,6 +742,42 @@ Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha
    - **Display-Foto vom Owner anfordern** vor einem Reboot, um zu prüfen, ob `simpledrm`/`fbcon` mit den nun gebundenen MDSS-Clocks/`MDSS_GDSC`/`splash_region no-map;` erste Kernel-Zeilen ausgibt.
    - **Hardware-Blocker**: Nach `RESULT=DEAD` ist `b45e5986` offline vor USB-Init (kein `fastboot`, kein `adb`). Für weitere Tests (bzw. Pstore-Readback mit `T2.2`) ist manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) nötig (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol−` halten; `slot-retry-count:a` vor nächstem Flash prüfen).
 
+---
+
+## 20. Stock-Wiederherstellung & Live-DTB-Readback-Probe (cont14, 2026-12-07)
+
+### 20.1 Ausgangslage & Stock-Wiederherstellung auf Slot `_a` (`label=cont14-restore-stock`)
+
+1. **Pre-Flash-Befund (`2026-12-07T21:12:12Z`, Unit `b45e5986`, Slot `_a`)**:
+   - `pgrep -a -x fastboot` leer, `current-slot: a`, `slot-retry-count:a: 7`, `slot-unbootable:a: no`, `unlocked: yes`, `is-userspace: no`, `product: taro`.
+   - Abweichung zum Auftragstext (`vendor_boot bleibt Stock 9b5b31b8...`): Laut `out/dist/flash-test.log` (`test3-stockdtb-mainline` um `19:56:01Z`) war `vendor_boot_a` zuletzt mit `out/dist/test3/vendor_boot-t3_mainline.img` (`sha256: 530e6c00c9372894d1d07e2840800dfb54f5ac97418b72a665e88011e82adcba`, in dem u. a. `qcom,waipio-gcc` geändert, `ufshc@1d84000` entkoppelt und `ssusb@a600000` `disabled` gesetzt sind) beschrieben worden. Ein alleiniger `boot`-Flash hätte den Stock-A12-Kernel gegen das Mainline-DTB gestartet.
+2. **Flash & Android-Boot (`21:12:14Z .. 21:13:19Z`)**:
+   - `boot_a`: `/home/gregor/mb009-build/rescue/stock-partitions/boot_a_A12.img` (`sha256: a41f8e0749a3beccd725b27966321aa389473261d1d12cb559e726c7e1c9d6c1`, `7.249s` OKAY).
+   - `vendor_boot_a`: `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.331s` OKAY).
+   - `set_active a` (`0.032s` OKAY), `reboot` (`0.051s` OKAY).
+   - USB-Verlauf: `t=15s` `22d9:2769`, `t=25..45s` `18d1:4ee8` (MIDI), **`t=50s`** `22d9:2765` mit `adb devices` -> `b45e5986 device` und `sys.boot_completed = 1` (`uname -a`: `Linux localhost 5.10.66-android12-9-gc634142fd3d8-ab8094802 #1 SMP PREEMPT Wed Jan 19 19:31:18 UTC 2022 aarch64`). Rohlog in `out/dist/flash-test.log`.
+
+### 20.2 Live-DTB-Readback-Messung (nur lesen, kein Reboot, kein Flash)
+
+- **Boot-Properties (`out/dist/live-dtb-props.txt`)**: `ro.boot.dtb_idx = 0`, `ro.boot.dtbo_idx = 2`, `ro.boot.bootreason = bootloader`, `ro.boot.slot_suffix = _a`.
+- **Blob- & Property-Readback (`out/dist/live-dtb-readback.log`)**:
+  - `cat /proc/device-tree/base` -> `No such file or directory` (`rc=1`, `out/dist/live-base.dtb` `0` B).
+  - `tar cf - -C /sys/firmware/devicetree/base .` -> `rc=1` (`out/dist/live-base.tar` `43,520` B, nur 83 leere Verzeichnis-Einträge; alle Property-Dateien `Permission denied`).
+  - `cat /sys/firmware/fdt`, `/proc/device-tree/{model,compatible,chosen/bootargs,chosen/stdout-path}`, `/sys/firmware/devicetree/base/{model,chosen/bootargs}` -> **`Permission denied`** (`uid=2000(shell)`, `context=u:r:shell:s0`, `getenforce = Enforcing`).
+  - `ls -la /sys/firmware/devicetree/base/{soc,cpus}/` -> **`Permission denied`**; `su` -> `inaccessible or not found` (`rc=127`); `adb root` -> `adbd cannot run as root in production builds`.
+- **Auslesbare Strukturdaten (Verzeichnis-/Symbol-Ebene ohne Property-Werte)**:
+  - Root (`out/dist/live-dtb-subdirs.txt`): Eigenschaften `#address-cells`, `#size-cells`, `compatible`, `interrupt-parent`, `model`, `name`, `qcom,board-id`, `qcom,msm-id` (kein `qcom,pmic-id` am Root).
+  - `/chosen`: `bootargs`, `kaslr-seed`, `linux,initrd-end`, `linux,initrd-start`, `name`, `phandle`, `stdout-path` (**kein `framebuffer0`**).
+  - `/reserved-memory`: `58` Subnodes (inkl. `ramoops_region` und `splash_region`).
+  - `/__symbols__` (`out/dist/live-dtb-symbols.txt`): `1,470` Einträge (inkl. `clock_dispcc`, `disp_cc_mdss_core_gdsc`, `mdss_mdp`, `mdss_dsi0/1`, `usb0`, `usb2_phy0`, `usb_qmp_dp_phy`, `ufshc_mem`, `ufsphy_mem`, `qupv3_se0..12_*`).
+  - `/idle-states`: `cluster-d4`, `cluster-e3`, `gold-c4`, `silver-c4`; `/ddr-regions`: `region0..2`.
+
+### 20.3 Blocker & aktueller Gerätestand
+
+- **Abbruch nach Schritt 2 (`PACKAGE_BLOCKED #11 live_dtb_readback_denied`)**: Da beide Device-Tree-Pfade (`/proc/device-tree/` und `/sys/firmware/devicetree/base/`) sowie `/sys/firmware/fdt` für `shell` (`SELinux Enforcing`) `Permission denied` liefern und weder `su` noch `adb root` verfügbar sind, ist kein Live-DTB-Blob-Readback möglich. Gemäß Auftragsabbruchbedingung wurden Schritt 3 (`adb reboot bootloader`) und Schritt 4 (`test4-v1`..`v4`) **nicht** ausgeführt.
+- **Aktueller Gerätestand**: `b45e5986` läuft im Stock-Android 12 auf Slot `_a` mit aktivem ADB (`b45e5986 device`, `sys.boot_completed=1`).
+
+
 
 
 
