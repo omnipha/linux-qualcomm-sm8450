@@ -665,6 +665,44 @@ Um zu isolieren, ob der ABL veränderte `vendor_boot`-Images wegen des `AVB0`-Ha
 2. **Offline-Befund für Test 2 Schritt 1 (`dtc`-Roundtrip)**: `dtc -I dtb -O dts` + `dtc -@ -I dts -O dtb` (DTC `1.7.2`, auch ohne `-@`) auf `out/dist/dtb0-stock.bin` erzeugt `493,540` B (`size_dt_struct = 449580` unverändert, `size_dt_strings = 43904` statt `43882`, also `+22` B) und wendet `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb` mit `rc=0` an. Da `493,540 > 493,518` B, passt ein `dtc`-Rekompilat von Stock-`dtb0` nicht ohne Verschiebung von `dtb1..dtb3` in den `493,518`-B-Slot von [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) (`1,436` B Page-Padding hinter `dtb3` reichen jedoch für `+22` B und aktualisiertes `dtb_size = 1972858`).
 3. **Hardware-Blocker vor Test 2**: Da der Kernel in Test 1 im `DEAD`-Zustand vor der USB-Initialisierung starb, ist `b45e5986` offline (weder `fastboot` noch `adb` am USB). Für Test 2 (DTB-Bisection) ist zunächst manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) nötig (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol-` halten; danach `slot-retry-count:a` prüfen, Stopp falls `>= 8`).
 
+---
+
+## 18. Test 2 — DTB-Bisection (`out/dist/test2/vendor_boot-t2_*.img`, cont12, 2026-12-07)
+
+### 18.1 Aufbau & Offline-Verifikation aller 7 Bisection-Varianten
+
+Alle sieben Bisection-Varianten (`T2.0`–`T2.6`) wurden offline auf Basis von `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`201,326,592` B, Stock-Tail `[14602240..201326592)` unverändert) und [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) gebaut und vorab verifiziert:
+- `dtb`-Header-Invariante auf allen Roh-DTBs: `off_dt_struct + size_dt_struct == off_dt_strings` und `off_dt_strings + size_dt_strings == totalsize` (sowie `dtc -I dtb -O dts` + `dtc -@ -I dts -O dtb` Roundtrip ohne Fehler).
+- `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb`: jeweils `rc=0` sowohl auf dem Roh-DTB als auch auf dem aus `[12619776..13113294)` extrahierten eingebetteten `dtb0`.
+- Vollbild-Byte-Diff gegen Stock `vendor_boot_a_A12.img`: `0` abweichende Bytes außerhalb des `dtb0`-Fensters `[12619776..13113294)`.
+- Ausgangsbasis für `T2.3`–`T2.6`: `out/dist/sm8450-realme-gt2pro.dtb` (`159,934` B, `sha256: 95d28c27...`, mit Stock-`model`/`compatible = "qcom,waipio"` aus Abschnitt 16). Ausgangsbasis für `T2.0`–`T2.2`: `out/dist/dtb0-stock.bin` (`493,518` B, `sha256: 82489ec3...`). Für `T2.2` wurden die Property-Strings suffix-dedupliziert (`493,543 -> 492,716` B) und wie bei `T2.1`/`T2.3` bis `493,518` B über `size_dt_strings` mit Nul-Bytes aufgefüllt.
+
+### 18.2 Messreihenfolge & Hardware-Ergebnisse (`b45e5986`, Slot `_a`)
+
+Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, mit `initcall_debug`, `console=tty0`, `console=ttyMSM0,115200n8`, `simpledrm`). Um vor dem erwarteten `DEAD`-Stopp einer Stock-`dtb0`-Variante möglichst viele Hypothesen in einer einzigen Fastboot-Sitzung zu trennen, wurden zunächst die `ourdtb`-Varianten (`T2.3`–`T2.6`) und anschließend `T2.1` gemessen; bei `T2.1` trat `DEAD` ein (Abbruchkriterium erreicht, kein weiterer Flash ohne Fastboot).
+
+| Variante | Test-Label (`out/dist/flash-test.log`) | Änderung / Konstruktion | `dtb` Raw / `vendor_boot` SHA-256 | Byte-Diff vs. Stock (nur `[12619776..13113294)`) | `fdtoverlay` (raw / emb) | Ergebnis (`b45e5986`, Slot `_a`) | `slot-retry-count:a` |
+|---|---|---|---|---|---|---|---|
+| **T2.3** | `test2-t3-ourdtb-totalsize` | Unser DTB (`159,934` B), `size_dt_strings` (`12,190 -> 345,774` B) & `totalsize` auf `493,518` B mit Nul-Bytes gedehnt | `493,518` B (`0c3b77ff...`) / `ac2aacf0f2e5...` | `311,864` B | `rc=0` / `rc=0` | **`BOOTED_FASTBOOT_FALLBACK`** (`5` s: `20:25:52 -> 20:25:57`, `ELAPSED_S=9`) | `7 -> 7` |
+| **T2.4** | `test2-t4-ourdtb-toplevel` | Unser DTB + `/ddr-regions`, `/idle-states`, `/sram@17D09400` aus Stock ergänzt | `160,754` B (`8ea0731b...`) / `f510a50d08dd...` | `311,923` B | `rc=0` / `rc=0` | **`BOOTED_FASTBOOT_FALLBACK`** (`5` s: `20:26:14 -> 20:26:19`, `ELAPSED_S=9`) | `7 -> 7` |
+| **T2.5** | `test2-t5-ourdtb-soc32` | Unser DTB mit `/soc@0` → `/soc`, `#address-cells=<1>`, `#size-cells=<1>`, 32-bit `reg`/`ranges` | `158,114` B (`41d6dfe3...`) / `521839c81946...` | `311,063` B | `rc=0` / `rc=0` | **`BOOTED_FASTBOOT_FALLBACK`** (`5` s: `20:26:35 -> 20:26:40`, `ELAPSED_S=9`) | `7 -> 7` |
+| **T2.6** | `test2-t6-ourdtb-stockchosen` | Unser DTB + Stock-`/chosen` (`bootargs` & `stdout-path`), Rest unverändert | `160,214` B (`3e93383b...`) / `46efbc08604a...` | `311,875` B | `rc=0` / `rc=0` | **`BOOTED_FASTBOOT_FALLBACK`** (`5` s: `20:26:56 -> 20:27:01`, `ELAPSED_S=9`) | `7 -> 7` |
+| **T2.1** | `test2-t1-stock-chosen-fb` | Stock-`dtb0` + unsere `/chosen/bootargs` + `stdout-path = "framebuffer0"` + `framebuffer@b8000000` (`simple-framebuffer`, ohne `clocks`/`power-domains`), `dtc`-rekompiliert | `493,518` B (`bad24cd1...`) / `c67c6a170836...` | `345,048` B | `rc=0` / `rc=0` | **`DEAD`** (`120`-s-Timeout, `usb 1-1: USB disconnect` `20:27:22`, kein Fastboot-Fallback) | Pre-Flash `7` (offline) |
+| **T2.2** | *(vorbereitet, nicht geflasht)* | Stock-`dtb0` + `ramoops@e8000000` statt `ramoops_region` (`dedup` + `size_dt_strings` auf `493,518` B) | `493,518` B (`0f057483...`) / `d757bf5c425f...` | `271,905` B | `rc=0` / `rc=0` | *übersprungen wegen `DEAD`-Stopp nach `T2.1`* | — |
+| **T2.0** | *(bereits in Abschnitt 11/17 belegt; vorbereitet)* | Unverändertes `out/dist/dtb0-stock.bin` (`493,518` B) | `493,518` B (`82489ec3...`) / `9b5b31b8b5f3...` | `0` B | `rc=0` / `rc=0` | *übersprungen wegen `DEAD`-Stopp nach `T2.1`* | — |
+
+### 18.3 Bewertung, Aufgabe B & aktueller Blocker
+
+1. **Vier Einzelhypothesen für die ABL-Ablehnung unseres DTB falsifiziert (`T2.3`–`T2.6`)**: Weder `size_dt_strings`/`totalsize`-Dehnung (`T2.3`), noch fehlende Top-Level-Nodes `/ddr-regions`/`/idle-states`/`/sram@17D09400` (`T2.4`), noch `/soc@0 -> /soc` mit 32-bit-Zellen (`T2.5`), noch unser `/chosen`-Inhalt (`T2.6`) beheben allein die Ablehnung unseres DTB durch den ABL.
+2. **Durchbruch bei `T2.1` (Stock-`dtb0` + `/chosen/bootargs` + `framebuffer@b8000000` akzeptiert)**:
+   - Ein mit `DTC 1.7.2` dekompiliertes und neu kompiliertes Stock-`dtb0` (mit `size_dt_strings`-Padding auf `493,518` B) wird vom ABL **akzeptiert** und startet unseren Mainline-Kernel.
+   - Unsere `/chosen/bootargs` (`earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr`), `stdout-path = "framebuffer0"` und `framebuffer@b8000000` (`simple-framebuffer` @ `0xb8000000`, ohne `dispcc`/`gcc`-Clocks, damit `simpledrm` nicht in `-EPROBE_DEFER` läuft) werden vom ABL **nicht** verworfen.
+3. **Aufgabe B (Pstore-/Display-Readback-Status bei `T2.1`)**:
+   - `console=tty0` und `initcall_debug` sind in `/chosen/bootargs` von `T2.1` aktiv, und `framebuffer@b8000000` (`simple-framebuffer`) liegt im laufenden Kernel an. **Nächster Schritt für den Owner**: Bitte **Foto vom Display** aufnehmen (ob `simpledrm`/`fbcon` erste Kernel-Zeilen ausgibt), bevor per Tasten-Recovery neu gestartet wird.
+   - `ramoops` in `T2.1` entspricht noch dem Stock-`ramoops_region` (`alloc-ranges`, `size = 0x240000`, `console-size = 0x40000`, `pmsg-size = 0x200000`, **ohne** `record-size` und **ohne** `no-map`); `T2.2` (`vendor_boot-t2_2.img` mit `ramoops@e8000000`, `record-size = 0x40000`, `no-map`) liegt verifiziert bereit, falls nach Recovery weiterhin Pstore benötigt wird.
+4. **Aktueller Hardware-Blocker**: Nach `T2.1` (`RESULT=DEAD`) befindet sich `b45e5986` offline vor USB-Init (kein `fastboot`, kein `adb`, letzter Kernel-Log `usb 1-1: USB disconnect, device number 44` um `20:27:22`). Für weitere Bisection-Schritte (binäre Suche auf Stock-`dtb0` vs. unser DTB bzw. `T2.2`) ist zunächst ein Display-Foto (Aufgabe B) und danach manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) erforderlich.
+
+
 
 
 
