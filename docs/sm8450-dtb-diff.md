@@ -1214,6 +1214,29 @@ Alle Läufe starteten von Bootloader-Fastboot (`18d1:d00d`, `slot_a`, `slot-retr
    - Vollbau `./build-gt2pro.sh`: `OVERALL_VERIFICATION: PASS` (`out/dist/Image` `20,695,048` B `145ab381e9402dd9eff8d326bb2f6c9873c3548eac72351998be3dd73ef94adb`, `out/dist/boot.img` `21,884,928` B `6f348dbcba28c009deda9fd7bd24252374eed2ab237c60c9e55f02238e62ce3e`).
 4. **Offen bis zur Owner-Recovery:** Gerät `b45e5986` läuft aktuell in `test11i` (`/init`-Leerlauf ohne UDC und ohne APSS-Watchdog) und benötigt einmalige Tasten-Recovery in Fastboot (`18d1:d00d`), um `out/dist/boot.img` (`PSCI_CPUIDLE_DOMAIN=y` + `lz4 -l`) für USB-Gadget (`1d6b:0104`) und Pstore-Readback zu flashen.
 
+---
+
+## 30. `test12a–b` — PID 1 `/init` & `sysrq`-Recovery (`22.0` s) belegt, `t11_mainline` Hänger & UDC-Lücke (cont25, 2026-12-08)
+
+### 30.1 Messungen auf `b45e5986` (`slot_a`, `slot-retry-count:a: 7`)
+
+Vor dem Test (`Dev 072`, `18d1:d00d`, `pgrep -a -x fastboot` leer) zeigte `out/dist/boot.img` (`6f348dbc...`), dass dessen Cmdline kein `panic_on_no_udc=1` enthält; da Stock `vendor_boot_a_A12.img` (`9b5b31b8...`) weder `usb-ml@a600000` (`qcom,sm8450-dwc3`) noch einen Watchdog trägt, hätte ein Flash von `boot.img` + Stock-`vendor_boot` ohne Recovery-Hook im `/init`-Leerlauf gehangen und den Task-4-Flash verhindert. Daher wurde zunächst mit `out/dist/test12/boot-test12-udc.img` (`out/dist/boot.img` + `panic_on_no_udc=1`, `sha256: 523623aa63bf681bd9e155222fa317d7d62a21c106e644162aebbf5a45d2258d`) gegen USB-fähige `vendor_boot`-DTBs gemessen:
+
+1. **`test12a` (`boot-test12-udc.img` + `out/dist/test11/vendor_boot-stock-usb-ramoops.img` `62a4617d...`, `11:30:44Z` / `12:30:44+01:00`):**
+   - Ergebnis: **`FASTBOOT_RECOVERED` bei `22.0` s** (`Dev 073`, `12:31:05` / `18d1:d00d`, `slot-retry-count:a: 7`).
+   - Zeitleiste belegt `/init`-Ausführung exakt: `14.1` s (Boot+Panic+Reboot) `+ 5` s (`UDC_TIMEOUT_S=5` in `gadget-setup.sh`) `+ 3` s (`sleep 3` vor `echo c > /proc/sysrq-trigger`) `= 22.1 s` (~`22.0` s gemessen). `/sys/class/udc` blieb auch mit `PSCI_CPUIDLE_DOMAIN=y` + `stock_usb_ramoops.dts` leer; `ramoops@e8000000` enthält den `test12a`-Kernel-/`sysrq`-Dump in DRAM, war aber ohne aktiven USB-/UART-Kanal noch nicht auslesbar.
+2. **`test12b` (`boot-test12-udc.img` + `out/dist/test11/vendor_boot-t11_mainline.img` `23b6157b...`, `11:32:22Z` / `12:32:22+01:00`):**
+   - Ergebnis: **`TIMEOUT 40s` (`>60` s, kein USB, kein Fastboot)**; `journalctl -k` meldet nur `usb 1-1: USB disconnect, device number 73`.
+
+### 30.2 Exakter Abbruch-/Hängervergleich (`stock_usb_ramoops.dts` vs. `t11_mainline.dts`)
+
+- Während `stock_usb_ramoops.dts` (`test12a`) sauber bis in PID 1 `/init` lief, blieb `t11_mainline.dts` (`test12b`) bereits vor `nvmem_reboot_mode_panic()`/`/init` stehen. Ein Abgleich aller aktiven `compatible`-Einträge beider DTs zeigt exakt **6** nur in `t11_mainline.dts` aktive Knoten:
+  1. **`pinctrl@f100000` (`qcom,sm8450-tlmm`)**: übernahm aus `stock_base.dts` nur `qcom,gpios-reserved`, nicht aber das von [`drivers/pinctrl/qcom/pinctrl-msm.c`](../drivers/pinctrl/qcom/pinctrl-msm.c) ausgewertete **`gpio-reserved-ranges = <28 4>, <36 4>`** (`<0x1c 0x04 0x24 0x04>`, TZ-geschützte QUP-GPIOs wie in [`sm8450-realme-gt2pro.dts`](../arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts#L629)).
+  2. **`clock-controller@af00000` (`qcom,sm8450-dispcc`)**: trug nur 4 Clock-Einträge statt der 16 Einträge aus [`sm8450.dtsi`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L3693-L3708) und keine `clock-names`; [`disp_cc_sm8450_probe()`](../drivers/clk/qcom/dispcc-sm8450.c#L1798-L1838) schreibt PLL/MISC-Register (`0xaf00000`), was ohne aktives `GCC_DISP_AHB_CLK`/MMCX zum Bus-Hänger führt.
+  3. **`watchdog@17410000` (`qcom,apss-wdt-sm8450`, `qcom,kpss-wdt`)**: `qcom_watchdog_driver_init` liegt in `out/System.map` auf `idx 567` **vor** `sdam_driver_init` (`idx 587`), sodass jeder Fehler in [`qcom_wdt_probe()`](../drivers/watchdog/qcom-wdt.c#L223-L310) vor `nvmem_reboot_mode` greift (fehlt im Stock-DTB komplett).
+  4. **`power-controller` (`qcom,sm8450-rpmhpd`)** (in `core_initcall` unter `rsc@17a00000`), `geniqup-ml@9c0000` (`qcom,geni-se-qup`) und `chosen/simple-framebuffer`.
+- **Offline-Fix gebaut (`out/dist/test12/vendor_boot-t12_mainline.img`, `sha256: 77abb178e3c8957b24457d91c5e7f6a27945d0a3b5f1ac6e8ebb2fe43eb258ec`):** `t12_mainline.dts` (`fdtoverlay rc=0`, 4 FDTs intakt) ergänzt `gpio-reserved-ranges = <0x1c 0x04 0x24 0x04>` in `pinctrl@f100000` und schaltet `dispcc@af00000` (passiv `"qcom,waipio-dispcc", "syscon"`), `watchdog@17410000` (`disabled`) sowie `rpmhpd` (`disabled`) bis zum erfolgreichen UDC-Bringup ab. **Offener Blocker:** `b45e5986` hängt nach `test12b` offline; Tasten-Recovery in Fastboot erforderlich, bevor `t12_mainline` und das fehlende UDC-Binding (`usb-ml@a600000`/`phy-ml`/`rpmh-regulator`) über `pstore` ausgelesen werden können.
+
 
 
 
