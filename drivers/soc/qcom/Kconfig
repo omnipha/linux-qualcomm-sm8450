@@ -327,3 +327,11 @@ config QCOM_UBWC_CONFIG
 	  (UBWC) engines across various IP blocks, which need to be initialized
 	  with coherent configuration data. This module functions as a single
 	  source of truth for that information.
+
+config QCOM_SM8450_FBPATTERN
+	bool "SM8450 early framebuffer test pattern diagnostic"
+	depends on ARM64
+	help
+	  Diagnostic early-initcall hook that writes an a8r8g8b8 test pattern
+	  directly to the bootloader splash memory at 0xb8000000. Leave disabled
+	  for normal builds.
