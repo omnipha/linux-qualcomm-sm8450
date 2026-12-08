@@ -1046,10 +1046,19 @@ static int clk_rpmh_probe(struct platform_device *pdev)
 		rpmh_clk = to_clk_rpmh(hw_clks[i]);
 		res_addr = cmd_db_read_addr(rpmh_clk->res_name);
 		if (!res_addr) {
+			bool is_bcm = rpmh_clk->hw.init->ops == &clk_rpmh_bcm_ops;
+
 			hw_clks[i] = NULL;
 
 			if (rpmh_clk->res_addr == CLK_RPMH_VRM_EN_OFFSET)
 				continue;
+
+			if (is_bcm) {
+				dev_warn(&pdev->dev,
+					 "optional RPMh BCM clock %s (%s) missing from cmd-db\n",
+					 name, rpmh_clk->res_name);
+				continue;
+			}
 
 			dev_err(&pdev->dev, "missing RPMh resource address for %s\n",
 				rpmh_clk->res_name);
