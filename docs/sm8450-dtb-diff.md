@@ -926,7 +926,13 @@ Abgleich von `out/dist/test2/stock_base.dts`, `arch/arm64/boot/dts/qcom/sm8450.d
   - **Bisheriges `out/dist/boot.img` (`Image.gz`, erhalten)**: `9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea` (`kernel_size = 8,788,289`, Gzip `1f8b0800`).
   - **Neues `out/dist/boot-image.img` (unkomprimiertes `out/dist/Image`)**: `21,737,472` B, `sha256: b537db8dac48c3d7d591e33a3142dc9229d14e6a36a32701c0e1cbd7ad7376cd`, gebaut via `DIST_DIR=/tmp/dist-uncomp ./build-gt2pro.sh --skip-kernel` mit identischer Cmdline und identischer `initramfs.cpio.gz` (`1,034,649` B, `sha256: 11d9d06c...`).
   - **Binäre Header-v4-Prüfung (`out/dist/boot-image.img`)**: `magic = b'ANDROID!'`, `header_version@40 = 4`, `header_size@20 = 1584`, `os_version = 0`, `sig_size = 0`, `kernel_size@8 = 20,695,048` (`== out/dist/Image`, `sha256: 7e801965...`, ARM64-Magic `1f2003d5...ARMd`), `ramdisk_size@12 = 1,034,649` (`1f8b0800`), Datei-Spans `[0..1584)` Header, `[4096..20699144)` Kernel, `[20701184..21735833)` Ramdisk — **kein Overlap**, `unpack_bootimg` + `cmp` gegen `Image` OK.
-- **Hardware-Flash (`test7-uncompimg`)**: Aktuell **blockiert** (Gerät nach `test6-v2` offline ohne Fastboot/USB; Owner-Tasten-Recovery steht aus).
+- **Hardware-Flash (`test7-uncompimg`, `2026-12-08T07:36:52Z .. 07:39:03Z`, `b45e5986`, Slot `_a`)**:
+  - **Pre-Flash**: `pgrep -a -x fastboot` leer, `unlocked: yes`, `current-slot: a`, `slot-retry-count:a: 7` (`< 8`), `slot-unbootable:a: no`, `product: taro`, `is-userspace: no`.
+  - **Flash**: `boot_a` = `out/dist/boot-image.img` (`21,737,472` B, `sha256: b537db8dac48c3d7d591e33a3142dc9229d14e6a36a32701c0e1cbd7ad7376cd`, `0.942s` OKAY), `vendor_boot` = byte-exakter Stock `vendor_boot_a_A12.img` (`201,326,592` B, `sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.593s` OKAY), `set_active a` (`0.032s` OKAY), `reboot` (`0.051s` OKAY, `REBOOT_TS=2026-12-08T07:37:02Z`).
+  - **120-s-Ergebnis (`out/dist/flash-test.log`)**:
+    `=== MEASURE_END 2026-12-08T07:39:03Z RESULT=DEAD DETAIL=timeout_120s ELAPSED_S=121 FIRST_FB_S=None FASTBOOT_SEEN=0 ADB_SEEN=0 GADGET_SEEN=0 TTY_SEEN=0 QCOM_SEEN=0 ===`
+    (`journalctl -k`: `Dez 08 08:37:02 vmware007 kernel: usb 1-1: USB disconnect, device number 59`, keine erneute USB-Enumeration).
+  - **Bewertung — P1.1 falsifiziert**: Auch das unkomprimierte `Image` (`out/dist/boot-image.img`, Header v4) gegen byte-exakten Stock `vendor_boot_a_A12.img` läuft ohne Fastboot-Fallback in **`DEAD`** vor USB-Init. Die Kompression (`Image.gz` vs. `Image`) war damit **nicht** die alleinige Todesursache; weitere Isolation erfordert einen aktiven Ausgabekanal (`simpledrm`-Panel oder UART) bzw. P1.2-DTB-Bindings. Blocker: `PACKAGE_BLOCKED #10 uncompimg_dead_needs_button_recovery`.
 
 ### 23.2 P1.2-Adaptionspfad — Minimale Stock-`dtb0`-Ergänzungen für Clocks/Pinctrl/UART/USB (offline geplant)
 
