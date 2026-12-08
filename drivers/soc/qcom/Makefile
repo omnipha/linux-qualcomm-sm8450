@@ -42,3 +42,4 @@ obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
 obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 obj-$(CONFIG_QCOM_SM8450_FBPATTERN) += gt2pro_fbpattern.o
+obj-$(CONFIG_QCOM_SM8450_FBCONSOLE) += gt2pro_fbconsole.o

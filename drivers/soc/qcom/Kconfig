@@ -335,3 +335,12 @@ config QCOM_SM8450_FBPATTERN
 	  Diagnostic early-initcall hook that writes an a8r8g8b8 test pattern
 	  directly to the bootloader splash memory at 0xb8000000. Leave disabled
 	  for normal builds.
+
+config QCOM_SM8450_FBCONSOLE
+	bool "SM8450 early bitmap framebuffer kernel console"
+	depends on ARM64
+	help
+	  Self-contained early-initcall console registering on 0xb8000000
+	  (a8r8g8b8, 1080x2412) with CON_PRINTBUFFER in the upper 2/3 and
+	  the verification pattern in the lower third. Leave disabled for
+	  normal builds.
