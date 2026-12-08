@@ -459,6 +459,7 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /sys/fs/pstore
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
 
 log_msg() {
 	echo "$*" > /dev/kmsg 2>/dev/null || true
@@ -499,13 +500,14 @@ fi
 
 dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
 if command -v httpd >/dev/null 2>&1; then
-	httpd -p 172.16.42.1:8080 -h /run/pstore 2>/dev/null || true
+	( cd /run/pstore && exec httpd -p 172.16.42.1:8080 -h . ) 2>/dev/null || true
 fi
 (
+	cd /run/pstore 2>/dev/null || exit 0
 	while :; do
 		sleep 5
-		if dmesg > /run/pstore/.live-dmesg.tmp 2>/dev/null; then
-			mv /run/pstore/.live-dmesg.tmp /run/pstore/live-dmesg.txt 2>/dev/null || true
+		if dmesg > .live-dmesg.tmp 2>/dev/null; then
+			mv .live-dmesg.tmp live-dmesg.txt 2>/dev/null || true
 		fi
 	done
 ) &
@@ -542,6 +544,86 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	waited=$((waited + 1))
 done
 
+# Optional Debian rootfs network RAM boot via gadget Ethernet (debian_url=http://172.16.42.2:8081/...).
+debian_url=""
+for arg in $(cat /proc/cmdline 2>/dev/null || true); do
+	case "${arg}" in
+		debian_url=*) debian_url="${arg#debian_url=}" ;;
+	esac
+done
+
+if [ -n "${debian_url}" ]; then
+	log_msg "initramfs: fetching Debian rootfs from ${debian_url}"
+	dl_ok=0
+	dl_try=0
+	while [ "${dl_try}" -lt 30 ]; do
+		if wget -q -T 15 -O /debian.img "${debian_url}" 2>/run/pstore/debian-wget.log; then
+			if [ -s /debian.img ]; then
+				dl_ok=1
+				break
+			fi
+		fi
+		dl_try=$((dl_try + 1))
+		log_msg "initramfs: wget attempt ${dl_try}/30 waiting for ${debian_url}"
+		sleep 2
+	done
+
+	if [ "${dl_ok}" -eq 1 ]; then
+		img_sz=$(wc -c < /debian.img 2>/dev/null || echo 0)
+		log_msg "initramfs: downloaded /debian.img (${img_sz} B); mounting ext4"
+		mkdir -p /mnt
+		mnt_ok=0
+		if mount -t ext4 -o rw /debian.img /mnt 2>/run/pstore/debian-mount.log; then
+			mnt_ok=1
+		elif losetup /dev/loop0 /debian.img 2>>/run/pstore/debian-mount.log && mount -t ext4 -o rw /dev/loop0 /mnt 2>>/run/pstore/debian-mount.log; then
+			mnt_ok=1
+		fi
+
+		if [ "${mnt_ok}" -eq 1 ]; then
+			target_init=""
+			if [ -x /mnt/init ]; then
+				target_init="/init"
+			elif [ -x /mnt/sbin/init ]; then
+				target_init="/sbin/init"
+			fi
+
+			if [ -n "${target_init}" ]; then
+				log_msg "initramfs: switching root to Debian /mnt ${target_init}"
+				dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+				mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run
+				mount --move /run /mnt/run 2>/dev/null || true
+				mount --move /proc /mnt/proc 2>/dev/null || true
+				mount --move /sys /mnt/sys 2>/dev/null || true
+				mount --move /dev /mnt/dev 2>/dev/null || true
+				if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
+					exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
+				elif [ -c /mnt/dev/tty0 ]; then
+					exec switch_root /mnt "${target_init}" </mnt/dev/tty0 >/mnt/dev/tty0 2>&1 || true
+				else
+					exec switch_root /mnt "${target_init}" || true
+				fi
+				log_msg "initramfs: switch_root failed; trying chroot /mnt /sbin/init"
+				if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
+					exec chroot /mnt /bin/sh -c 'exec /sbin/init' </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
+				else
+					exec chroot /mnt /bin/sh -c 'exec /sbin/init' || true
+				fi
+				mount --move /mnt/run /run 2>/dev/null || true
+				mount --move /mnt/proc /proc 2>/dev/null || true
+				mount --move /mnt/sys /sys 2>/dev/null || true
+				mount --move /mnt/dev /dev 2>/dev/null || true
+				log_msg "initramfs: chroot /sbin/init failed"
+			else
+				log_msg "initramfs: /mnt mounted but neither /mnt/init nor /mnt/sbin/init is executable"
+			fi
+		else
+			log_msg "initramfs: failed to mount /debian.img: $(cat /run/pstore/debian-mount.log 2>/dev/null || true)"
+		fi
+	else
+		log_msg "initramfs: wget failed after 30 attempts: $(cat /run/pstore/debian-wget.log 2>/dev/null || true)"
+	fi
+fi
+
 # Drop to an interactive shell on /dev/ttyGS0 if available, else keep display/console alive.
 if [ -c /dev/ttyGS0 ]; then
 	log_msg "initramfs: starting shell on /dev/ttyGS0"
@@ -567,14 +649,14 @@ EOF
 	install -m 0755 "${busybox_bin}" "${stage}/bin/busybox"
 	for applet in \
 		sh ash \
-		mount umount mkdir rmdir mdev switch_root \
+		mount umount mountpoint mkdir rmdir mdev switch_root chroot losetup \
 		setsid cttyhack stty tty \
 		cat ls cp mv rm ln chmod chown touch stat readlink realpath \
-		grep sed awk cut tr sort uniq head tail wc find xargs \
+		grep sed awk cut tr sort uniq head tail tee wc find xargs \
 		echo printf true false test '[' \
 		sleep usleep date uname id env pwd basename dirname seq \
 		dmesg ps top kill df du free sync hexdump strings vi less more \
-		ip ifconfig ping route netstat httpd \
+		ip ifconfig ping route netstat httpd wget \
 		tar gzip gunzip zcat reboot poweroff halt
 	do
 		ln -s busybox "${stage}/bin/${applet}"

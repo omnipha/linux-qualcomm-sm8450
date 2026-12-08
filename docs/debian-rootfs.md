@@ -139,3 +139,30 @@ Inspected local clones and `omnipha` GitHub repositories:
   2. Add optional `--format ext4` (via `mke2fs -t ext4 -d` + `sha256sum`) and a clean headless bring-up overlay hook (`openssh-server`, authorized key input, `systemd-networkd` `usb0 = 172.16.42.1/24`, optional `gadget-setup.sh` systemd unit for rootfs-level restarts) in `omnipha/builder`.
   3. Enable `&ufs_mem_hc`/`&ufs_mem_phy` in `arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts` and verify live `/proc/partitions` over `1d6b:0104` HTTP/`ttyACM0` before deciding on UFS Path A vs USB-to-RAM Path B `switch_root` test in initramfs.
   4. Defer `deck`/`keel`/`rudder` `.deb` repository publishing (`ports`/`images` integration) until Debian headless SSH boot over `usb0` succeeds first.
+
+---
+
+## 5. Measured Hardware Result (`cont35`, 2026-12-08 — Debian `trixie` `arm64` PID 1 Live via Path B)
+
+- **Owner-built rootfs artifact on host (`2026-12-08 18:02`):**
+  - File: `out/dist/debian-rootfs-arm64.img` (`1,677,721,600` bytes / `1.6 GB` ext4)
+  - SHA-256: `db1a6a7eb07a0429db877ab0f4cbdb636f9a28f4396f20431346e9685195572c`
+  - Embedded `/init`: mounts `proc`/`sysfs`/`devtmpfs`/`devpts`, logs `DEBIAN-ROOTFS-PID1-START` to `/dev/kmsg`, prints `/etc/hostname`, `/`, `/etc/os-release`, `ip addr`, `/proc/partitions`, and runs `exec /bin/sh`.
+- **Initramfs + Flash Setup (`RE547F` / `b45e5986`, `slot_a`, `2026-12-08T17:06:56Z` / `18:06:56 CET`):**
+  - Added `debian_url=` RAM-loop `switch_root` support (`wget`, `mount`/`losetup`, `switch_root`, `chroot` fallback, `mount --move /run /proc /sys /dev`) to `build-gt2pro.sh`, repacked `--skip-kernel` with the identical `test20` `Image` (`2f7221546d3ce0b9eebbf891b22619d1a70ea34c62f7dbcd4d3a41624c6dcfe2`) into `out/dist/debian-boot/boot.img` (`sha256: 6e4bf3becaadd43dd31e8a042f6ccab72435dfb8949183889cbe47e80a95d6ef`), paired with `out/dist/test20/vendor_boot-t20_mainline.img` (`ed756794...`).
+  - Configured persistent host NetworkManager profile `gt2pro-usb` (`172.16.42.2/24` on `enx020000845002`) and served `out/dist` on `172.16.42.2:8081`.
+- **Measured Boot Timeline ([`out/dist/flash-test-cont35.log`](../out/dist/flash-test-cont35.log), `out/dist/debian-boot/live-dmesg-cont35-final.txt`):**
+  - `T+7 s`: `enx020000845002` ready (`172.16.42.2/24`), phone starts `GET /debian-rootfs-arm64.img` (`200`).
+  - `T+79.6 s` (`[   79.635934]`): downloaded `1677721600` B to `/debian.img`.
+  - `[   79.638324]` / `[   79.645435]`: `loop0` (`3276800` sectors) mounted `EXT4-fs (loop0)` (`be998527-1505-405e-8305-9c57ea6bff1e`).
+  - `[   79.646286]`: `initramfs: switching root to Debian /mnt /init` (`</mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1`).
+  - `[   79.709834]`: **`DEBIAN-ROOTFS-PID1-START`** logged to `/dev/kmsg`.
+- **Live Verification Inside Debian (`/dev/ttyACM0` + HTTP `http://172.16.42.1:8080/live-dmesg.txt` `132,923` B):**
+  - `/proc/1/exe -> /usr/bin/dash`; `/etc/os-release`: **`Debian GNU/Linux 13 (trixie)`** (`DEBIAN_VERSION_FULL=13.8`).
+  - `df -h /`: `/dev/loop0  1.6G  406M  1.1G  29% /`; `free -m`: `Mem: 11154 total, 1835 used, 9383 free, 9318 available`.
+  - Owner panel photo confirmation pending visual inspection (`stdout` of Debian `/init` directed to `/dev/tty0`).
+- **Task 2 — WLAN Inventory (Read-Only Inside Debian, `cont35`):**
+  - `ip link`: `lo` (`DOWN`) and `usb0` (`UP`, `02:00:00:84:50:01`) only; no `wlan0`.
+  - `dmesg | grep -iE "ath11k|qcom,pcie|..."`: zero `ath11k` lines; only `1c00000.qcom,pcie` / `1c08000.qcom,pcie` `sync_state() pending`.
+  - `ls -la /sys/firmware`: `devicetree` and `fdt` (`1264281` B) only.
+  - Rootfs & kernel gaps: `/lib/modules` does not exist; `/lib/firmware` contains only `regulatory.db*` (no `ath11k/` / WCN6855 blobs); `out/.config` has `# CONFIG_PCI is not set` and `# CONFIG_CFG80211 is not set` (no `CONFIG_ATH11K*`); `sm8450-realme-gt2pro.dts` only stubs `wlan: stub-wlan { };` without PCIe/WCN6855 DT wiring.
