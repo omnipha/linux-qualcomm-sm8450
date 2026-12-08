@@ -142,3 +142,40 @@ ssh root@172.16.42.1
 ```
 
 If `rndis_host` is blocked or missing on the host (`modprobe rndis_host` fails or no network interface appears), boot with `gadget_net=ecm` in the `mkbootimg --cmdline` so the gadget uses standard CDC-ECM (`cdc_ether`).
+
+### 3.4 Persistent Host Access Without `sudo` (`udev` / `dialout` & NetworkManager)
+
+By default on Debian/Ubuntu hosts, `/dev/ttyACM0` is owned by `root:dialout` (`0660`) and `NetworkManager` leaves `enx020000845002` disconnected (`fe80::` only) across device reboots. To allow non-root access to the serial console and keep HTTP readback (`http://172.16.42.1:8080/live-dmesg.txt`) working automatically after reboots:
+
+```sh
+# 1) Allow dialout/plugdev access to 1d6b:0104 (/dev/ttyACM* and symlink /dev/ttyGT2PRO):
+sudo install -m 0644 Documentation/realme-gt2pro/99-gt2pro-gadget.rules /etc/udev/rules.d/
+sudo usermod -aG dialout "$USER"
+# If a prior root redirection left a regular file at /dev/ttyACM0 masking 166:0, clear it:
+[ ! -c /dev/ttyACM0 ] && sudo rm -f /dev/ttyACM0
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
+
+# 2) Persist static host IP 172.16.42.2/24 on enx020000845002 (host_addr=02:00:00:84:50:02):
+sudo nmcli connection add type ethernet ifname enx020000845002 con-name gt2pro-usb \
+  ipv4.method manual ipv4.addresses 172.16.42.2/24 ipv6.method link-local autoconnect yes
+sudo nmcli connection up gt2pro-usb
+```
+
+Note that `usermod -aG dialout` applies to new login sessions (`newgrp dialout` for the current shell), whereas `GROUP="plugdev"` and `TAG+="uaccess"` in [`99-gt2pro-gadget.rules`](99-gt2pro-gadget.rules) apply immediately on the next `udev` event for local users already in `plugdev`.
+
+### 3.5 Autonomous Return to Bootloader Fastboot
+
+On SM8450 (`nvmem-reboot-mode` on `pmk8350` SDAM `sdam@7100`), plain SysRq `b` (`echo b > /proc/sysrq-trigger`) calls `emergency_restart()` directly without invoking `reboot_notifier_list` or `panic_notifier_list`, so it reboots back into the OS instead of fastboot. Writing SysRq `c` invokes `panic()`, which runs `nvmem_reboot_mode_panic()` (`drivers/power/reset/nvmem-reboot-mode.c`) and programs `QCOM_REBOOT_REASON_BOOTLOADER` (`0x02`) before rebooting into bootloader fastboot (`18d1:d00d`) after `/proc/sys/kernel/panic` seconds.
+
+The packaged initramfs provides two ways to trigger this cleanly:
+
+1. **Interactive / host-scripted trigger via `/dev/ttyACM0` (or `/dev/ttyGT2PRO`):**
+   ```sh
+   printf 'reboot-bootloader\n' > /dev/ttyACM0
+   # Equivalent manual sequence inside the initramfs shell:
+   #   echo 2 > /proc/sys/kernel/panic && echo c > /proc/sysrq-trigger
+   ```
+   Optional argument: `reboot-bootloader 10` waits 10 s on panic before reset (default `2` s).
+2. **Unattended cmdline timer (`reboot_bootloader_after=<seconds>`):**
+   Pass `reboot_bootloader_after=180` on the boot cmdline so `/init` sleeps `<seconds>` after gadget setup and then runs `/sbin/reboot-bootloader 2` autonomously without host input.
+

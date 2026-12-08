@@ -1,0 +1,17 @@
+# Omnipha realme GT 2 Pro (SM8450) USB-C Composite Gadget (1d6b:0104)
+#
+# Allows local console users in `plugdev` (and `dialout` / active desktop
+# session via uaccess) to open the CDC-ACM serial console (/dev/ttyACM*)
+# without sudo.
+#
+# Install on Linux host:
+#   sudo install -m 0644 Documentation/realme-gt2pro/99-gt2pro-gadget.rules /etc/udev/rules.d/
+#   sudo usermod -aG dialout "$USER"
+#   sudo udevadm control --reload-rules
+#   sudo udevadm trigger --subsystem-match=tty
+#
+# If /dev/ttyACM0 was previously overwritten by a root-owned regular file,
+# remove the stale file first (`sudo rm -f /dev/ttyACM0`) and re-trigger udev.
+
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", GROUP="plugdev", MODE="0660", TAG+="uaccess", SYMLINK+="ttyGT2PRO"
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="0104", GROUP="plugdev", MODE="0660", TAG+="uaccess"

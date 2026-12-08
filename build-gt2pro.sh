@@ -411,6 +411,37 @@ prepare_initramfs() {
 
 	install -m 0755 "${gadget_src}" "${stage}/sbin/gadget-setup.sh"
 
+	cat <<'EOF' > "${stage}/sbin/reboot-bootloader"
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Autonomous reboot into bootloader fastboot (18d1:d00d) via nvmem-reboot-mode.
+# Note: plain SysRq 'b' calls emergency_restart() without invoking reboot/panic
+# notifiers; SysRq 'c' enters panic(), invoking nvmem_reboot_mode_panic() to
+# program SDAM reboot_reason = 0x02 (bootloader) before resetting after delay.
+set -eu
+
+delay="${1:-2}"
+case "${delay}" in
+	''|*[!0-9]*)
+		echo "usage: reboot-bootloader [panic_delay_seconds]" >&2
+		exit 2
+		;;
+esac
+
+echo "initramfs: reboot-bootloader (${delay}s panic timeout -> nvmem-reboot-mode 0x02)" > /dev/kmsg 2>/dev/null || true
+dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+sync
+if [ -w /proc/sys/kernel/panic ]; then
+	echo "${delay}" > /proc/sys/kernel/panic 2>/dev/null || true
+fi
+if [ -w /proc/sys/kernel/sysrq ]; then
+	echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+fi
+echo c > /proc/sysrq-trigger
+EOF
+	chmod 0755 "${stage}/sbin/reboot-bootloader"
+
 	cat <<'EOF' > "${stage}/init"
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
@@ -478,6 +509,25 @@ fi
 		fi
 	done
 ) &
+
+# Optional magic cmdline timer for unattended return to fastboot (reboot_bootloader_after=<seconds>).
+for arg in $(cat /proc/cmdline 2>/dev/null || true); do
+	case "${arg}" in
+		reboot_bootloader_after=*)
+			rb_delay="${arg#reboot_bootloader_after=}"
+			case "${rb_delay}" in
+				''|*[!0-9]*) ;;
+				*)
+					log_msg "initramfs: scheduling autonomous bootloader reboot in ${rb_delay}s"
+					(
+						sleep "${rb_delay}"
+						exec /sbin/reboot-bootloader 2
+					) &
+					;;
+			esac
+			;;
+	esac
+done
 
 # Optional: start an SSH daemon if dropbear is installed in a custom initramfs.
 if command -v dropbear >/dev/null 2>&1; then
