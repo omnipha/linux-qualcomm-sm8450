@@ -166,3 +166,20 @@ Inspected local clones and `omnipha` GitHub repositories:
   - `dmesg | grep -iE "ath11k|qcom,pcie|..."`: zero `ath11k` lines; only `1c00000.qcom,pcie` / `1c08000.qcom,pcie` `sync_state() pending`.
   - `ls -la /sys/firmware`: `devicetree` and `fdt` (`1264281` B) only.
   - Rootfs & kernel gaps: `/lib/modules` does not exist; `/lib/firmware` contains only `regulatory.db*` (no `ath11k/` / WCN6855 blobs); `out/.config` has `# CONFIG_PCI is not set` and `# CONFIG_CFG80211 is not set` (no `CONFIG_ATH11K*`); `sm8450-realme-gt2pro.dts` only stubs `wlan: stub-wlan { };` without PCIe/WCN6855 DT wiring.
+
+---
+
+## 6. Autonomous Fastboot Return from Running Debian (`cont39`, 2026-12-08 — Issue #11)
+
+- **Root Cause Verified on Hardware (`RE547F` / `b45e5986`, `Dev 093` → `Dev 094`):**
+  - On stock `vendor_boot` DT (`/soc/reboot_reason`, `compatible = "qcom,reboot-reason"`, `nvmem-cell-names = "restart_reason"` → PMK8350 `sdam@7100` `restart@48`, `bits = <1 7>`), no `mode-*` DT properties exist (`mode-bootloader` absent), so `/sys/class/reboot-mode/nvmem-reboot-mode/reboot_modes` returns `-ENODATA` (`[]`).
+  - Consequently, not only does BusyBox/forced `reboot -f` lack `"bootloader"`, even a direct `syscall(__NR_reboot=142, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, "bootloader")` sees `get_reboot_mode_magic() == 0` and performs a normal reboot back into Linux (`Dev 093` → `Dev 094` `1d6b:0104` confirmed live).
+  - By contrast, `drivers/power/reset/nvmem-reboot-mode.c` wires `nvmem_reboot_mode_panic()` to `QCOM_REBOOT_REASON_BOOTLOADER` (`0x02`) for `qcom,reboot-reason` even when `mode-bootloader` is absent in DT.
+- **Implementation (`cont39`):**
+  - **Debian userspace helper:** [`Documentation/realme-gt2pro/gt2pro-reboot-fastboot`](../Documentation/realme-gt2pro/gt2pro-reboot-fastboot) installed as `/usr/local/sbin/gt2pro-reboot-fastboot` inside `out/dist/debian-rootfs-ui-arm64.img` (`2,726,297,600` B / `2.6 GB`, `sha256: cef4fc2c58d3d7f196e3598a8550af77c2aaf08ed7e5a78250dd48983ba46caf`). Checks `/sys/class/reboot-mode/nvmem-reboot-mode/reboot_modes` for `bootloader` first: invokes `LINUX_REBOOT_CMD_RESTART2("bootloader")` only when `bootloader` is registered (e.g. mainline DT `pmk8350.dtsi`), and otherwise uses `panic=2` + guarded SysRq `'c'` (`(mask == 1) || (mask & 0x08)`), plus guarded SysRq `'b'` (`(mask == 1) || (mask & 0x80)`) and `reboot -f` fallbacks.
+  - **Pre-`switch_root` cmdline flag (`build-gt2pro.sh`):** opt-in `gt2pro_autoreboot=<seconds>` (default `0` = disabled so booted Debian stays up; triggers `/sbin/reboot-bootloader 2` only if `/run/.pre_switch_root` has not been cleared before `switch_root`).
+- **Measured End-to-End Fastboot Return (`RE547F` / `b45e5986`, unchanged `boot_a` `2a99f912...` + `vendor_boot_a`, `out/dist/flash-test-cont39-e2e.log`):**
+  - `T0 = 2026-12-08T21:02:01Z` (`22:02:01 CET`, `Dev 097` → `Dev 098`): `HTTP TRANSFER_DONE` at `t=126.3 s` (`2,726,297,600` B), `EXT4-fs (loop0)` → `DEBIAN-ROOTFS-PID1-START` (`[130.011899]`) → `Debian GNU/Linux 13 (trixie)` verified over `/dev/ttyACM0`.
+  - Triggered `/usr/local/sbin/gt2pro-reboot-fastboot` at `2026-12-08T21:04:17.121926Z`: logged `reboot_modes=[]` → `panic=2 + sysrq-c (mask=1 has_bootloader=0)` → `Kernel panic - not syncing: sysrq triggered crash`.
+  - USB gadget dropped in **`2.11 s`**; bootloader fastboot (`Bus 001 Device 099: ID 18d1:d00d`) re-enumerated at `2026-12-08T21:04:23.377238Z` (**`6.26 s`** total helper-to-fastboot, zero physical device interaction).
+  - Post-return `fastboot -s b45e5986 getvar all`: `current-slot:a`, `slot-retry-count:a:7`, `slot-unbootable:a:no`, `product:taro`, `unlocked:yes`, `is-userspace:no`, `battery-voltage:8702` (`battery-soc-ok:yes`).

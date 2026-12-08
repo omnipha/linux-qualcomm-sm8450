@@ -513,13 +513,32 @@ fi
 	done
 ) &
 
-# Optional magic cmdline timer for unattended return to fastboot (reboot_bootloader_after=<seconds>).
+# Optional magic cmdline timers for unattended return to fastboot:
+#   - gt2pro_autoreboot=<seconds>: bounded pre-switch_root timer (0 = disabled, default)
+#   - reboot_bootloader_after=<seconds>: unconditional timer
+: > /run/.pre_switch_root
 for arg in $(cat /proc/cmdline 2>/dev/null || true); do
 	case "${arg}" in
+		gt2pro_autoreboot=*)
+			ar_delay="${arg#gt2pro_autoreboot=}"
+			case "${ar_delay}" in
+				''|*[!0-9]*|0) ;;
+				*)
+					log_msg "initramfs: scheduling pre-switch_root gt2pro_autoreboot in ${ar_delay}s"
+					(
+						sleep "${ar_delay}"
+						if [ -e /run/.pre_switch_root ]; then
+							log_msg "initramfs: gt2pro_autoreboot=${ar_delay}s expired before switch_root"
+							exec /sbin/reboot-bootloader 2
+						fi
+					) &
+					;;
+			esac
+			;;
 		reboot_bootloader_after=*)
 			rb_delay="${arg#reboot_bootloader_after=}"
 			case "${rb_delay}" in
-				''|*[!0-9]*) ;;
+				''|*[!0-9]*|0) ;;
 				*)
 					log_msg "initramfs: scheduling autonomous bootloader reboot in ${rb_delay}s"
 					(
@@ -589,6 +608,7 @@ if [ -n "${debian_url}" ]; then
 			fi
 
 			if [ -n "${target_init}" ]; then
+				rm -f /run/.pre_switch_root
 				log_msg "initramfs: switching root to Debian /mnt ${target_init}"
 				dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
 				mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run

@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Reboot SM8450 / realme GT 2 Pro from a running Debian userspace directly into
+# bootloader fastboot (18d1:d00d) via nvmem-reboot-mode (soc:reboot_reason ->
+# PMK8350 SDAM sdam@7100 restart_reason, mode-bootloader = 0x02).
+#
+# Installed into Debian rootfs at /usr/local/sbin/gt2pro-reboot-fastboot.
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+	echo "gt2pro-reboot-fastboot: must run as root" >&2
+	exit 1
+fi
+
+if [ -d /run/pstore ]; then
+	dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+fi
+echo "gt2pro-reboot-fastboot: programming bootloader mode (nvmem-reboot-mode 0x02) and rebooting" > /dev/kmsg 2>/dev/null || true
+sync
+
+# Verify nvmem-reboot-mode actually exposes 'bootloader' in sysfs.
+has_bootloader=0
+if [ -r /sys/class/reboot-mode/nvmem-reboot-mode/reboot_modes ]; then
+	modes="$(cat /sys/class/reboot-mode/nvmem-reboot-mode/reboot_modes 2>/dev/null || true)"
+	echo "gt2pro-reboot-fastboot: reboot_modes=[${modes}]" > /dev/kmsg 2>/dev/null || true
+	for m in ${modes}; do
+		if [ "${m}" = "bootloader" ]; then
+			has_bootloader=1
+			break
+		fi
+	done
+fi
+
+# Primary path: LINUX_REBOOT_CMD_RESTART2 ("bootloader") invokes reboot_notifier_list
+# (nvmem-reboot-mode writes 0x02 into pmk8350 sdam@7100) ONLY when DT registered
+# mode-bootloader (mainline DT). On stock DT (/soc/reboot_reason without mode-*),
+# reboot_modes is empty so RESTART2("bootloader") would silently normal-reboot.
+if [ "${has_bootloader}" -eq 1 ] && command -v python3 >/dev/null 2>&1; then
+	python3 - <<'PY' || true
+import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+# __NR_reboot = 142 (arm64), LINUX_REBOOT_MAGIC1 = 0xfee1dead,
+# LINUX_REBOOT_MAGIC2 = 672274793, LINUX_REBOOT_CMD_RESTART2 = 0xa1b2c3d4
+rc = libc.syscall(142, 0xfee1dead, 672274793, 0xa1b2c3d4, b"bootloader")
+if rc != 0:
+    sys.stderr.write(f"syscall(__NR_reboot, RESTART2, bootloader) errno={ctypes.get_errno()}\n")
+    sys.exit(1)
+PY
+fi
+
+# Fallback 1: nvmem_reboot_mode_panic() via SysRq 'c' (only if DUMP bit 0x08 or 1 enabled).
+# Used directly when reboot_modes lacks 'bootloader' (stock DT qcom,reboot-reason),
+# because nvmem-reboot-mode programs QCOM_REBOOT_REASON_BOOTLOADER (0x02) on panic.
+sysrq_mask="$(cat /proc/sys/kernel/sysrq 2>/dev/null || echo 0)"
+case "${sysrq_mask}" in
+	''|*[!0-9]*) sysrq_mask=0 ;;
+esac
+
+if [ -w /proc/sysrq-trigger ] && { [ "${sysrq_mask}" -eq 1 ] || [ "$((sysrq_mask & 8))" -ne 0 ]; }; then
+	echo "gt2pro-reboot-fastboot: panic=2 + sysrq-c (mask=${sysrq_mask} has_bootloader=${has_bootloader})" > /dev/kmsg 2>/dev/null || true
+	echo 2 > /proc/sys/kernel/panic 2>/dev/null || true
+	echo c > /proc/sysrq-trigger 2>/dev/null || true
+	sleep 5
+fi
+
+# Fallback 2 (guarded): SysRq 'b' emergency_restart ONLY when SYSRQ_ENABLE_BOOT (0x80) or 1 is active.
+if [ -w /proc/sysrq-trigger ] && { [ "${sysrq_mask}" -eq 1 ] || [ "$((sysrq_mask & 128))" -ne 0 ]; }; then
+	echo "gt2pro-reboot-fastboot: guarded sysrq-b fallback (mask=${sysrq_mask})" > /dev/kmsg 2>/dev/null || true
+	echo b > /proc/sysrq-trigger 2>/dev/null || true
+	sleep 2
+fi
+
+# Fallback 3: plain forced reboot.
+if command -v reboot >/dev/null 2>&1; then
+	exec reboot -f
+fi
+exit 1

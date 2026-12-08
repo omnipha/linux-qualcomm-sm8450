@@ -165,17 +165,23 @@ Note that `usermod -aG dialout` applies to new login sessions (`newgrp dialout` 
 
 ### 3.5 Autonomous Return to Bootloader Fastboot
 
-On SM8450 (`nvmem-reboot-mode` on `pmk8350` SDAM `sdam@7100`), plain SysRq `b` (`echo b > /proc/sysrq-trigger`) calls `emergency_restart()` directly without invoking `reboot_notifier_list` or `panic_notifier_list`, so it reboots back into the OS instead of fastboot. Writing SysRq `c` invokes `panic()`, which runs `nvmem_reboot_mode_panic()` (`drivers/power/reset/nvmem-reboot-mode.c`) and programs `QCOM_REBOOT_REASON_BOOTLOADER` (`0x02`) before rebooting into bootloader fastboot (`18d1:d00d`) after `/proc/sys/kernel/panic` seconds.
+On SM8450 (`nvmem-reboot-mode` on `soc:reboot_reason` → `c42d000.qcom,spmi:qcom,pmk8350@0:sdam@7100` `reboot-reason@48`, `mode-bootloader = <0x02>`, read-only mode table at `/sys/class/reboot-mode/nvmem-reboot-mode/reboot_modes`), plain SysRq `b` (`echo b > /proc/sysrq-trigger`) calls `emergency_restart()` directly without invoking `reboot_notifier_list` or `panic_notifier_list`, and BusyBox/forced `reboot -f` only issues `RB_AUTOBOOT` without `"bootloader"`. Returning to bootloader fastboot (`18d1:d00d`) requires either `LINUX_REBOOT_CMD_RESTART2` (`"bootloader"`, triggering `reboot_notifier_list` -> `nvmem_reboot_mode_write(0x02)`) or `panic()` (`sysrq c` -> `nvmem_reboot_mode_panic()`).
 
-The packaged initramfs provides two ways to trigger this cleanly:
+The boot chain provides three triggers without physical device interaction:
 
-1. **Interactive / host-scripted trigger via `/dev/ttyACM0` (or `/dev/ttyGT2PRO`):**
+1. **Debian userspace helper (`/usr/local/sbin/gt2pro-reboot-fastboot`, via `/dev/ttyACM0` or SSH):**
    ```sh
-   printf 'reboot-bootloader\n' > /dev/ttyACM0
-   # Equivalent manual sequence inside the initramfs shell:
-   #   echo 2 > /proc/sys/kernel/panic && echo c > /proc/sysrq-trigger
+   printf 'gt2pro-reboot-fastboot\n' > /dev/ttyACM0
    ```
-   Optional argument: `reboot-bootloader 10` waits 10 s on panic before reset (default `2` s).
-2. **Unattended cmdline timer (`reboot_bootloader_after=<seconds>`):**
-   Pass `reboot_bootloader_after=180` on the boot cmdline so `/init` sleeps `<seconds>` after gadget setup and then runs `/sbin/reboot-bootloader 2` autonomously without host input.
+   Installed from [`Documentation/realme-gt2pro/gt2pro-reboot-fastboot`](gt2pro-reboot-fastboot). Runs as `root` and executes:
+   1. Snapshot `dmesg` into `/run/pstore/live-dmesg.txt` + `sync`.
+   2. **Primary (`reboot_modes` includes `bootloader`):** `python3` syscall `__NR_reboot` (`142`, `LINUX_REBOOT_MAGIC1`, `LINUX_REBOOT_MAGIC2`, `LINUX_REBOOT_CMD_RESTART2` `0xa1b2c3d4`, `"bootloader"`) → writes `0x02` (`bootloader`) to `pmk8350` `sdam@7100` via `nvmem-reboot-mode` and resets cleanly. Skipped when `/sys/class/reboot-mode/nvmem-reboot-mode/reboot_modes` is empty (`-ENODATA`, e.g., Realme stock DT `/soc/reboot_reason` lacking `mode-bootloader`, where `RESTART2("bootloader")` would otherwise normal-reboot back into Linux).
+   3. **Fallback 1 (guarded):** if `/proc/sys/kernel/sysrq` allows `SYSRQ_ENABLE_DUMP` (`mask == 1` or `(mask & 0x08) != 0`), set `/proc/sys/kernel/panic = 2` and trigger `c > /proc/sysrq-trigger` (`nvmem_reboot_mode_panic()`, which writes `0x02` for `qcom,reboot-reason` even without `mode-bootloader` in DT).
+   4. **Fallback 2 (guarded):** if `/proc/sys/kernel/sysrq` allows `SYSRQ_ENABLE_BOOT` (`mask == 1` or `(mask & 0x80) != 0`), trigger `b > /proc/sysrq-trigger` (never unconditional).
+   5. **Fallback 3:** `exec reboot -f`.
+2. **Pre-`switch_root` cmdline watchdog (`gt2pro_autoreboot=<seconds>`, default `0` = disabled):**
+   Pass `gt2pro_autoreboot=120` on the boot cmdline for test images that must auto-recover if `switch_root` never completes. `/init` writes `/run/.pre_switch_root`, clears it right before `switch_root`, and otherwise invokes `/sbin/reboot-bootloader 2` after `<seconds>`. Leave omitted/`0` for normal Debian boots so Debian stays running until triggered.
+3. **Initramfs direct trigger (`/sbin/reboot-bootloader` or `reboot_bootloader_after=<seconds>`):**
+   Inside the pre-`switch_root` BusyBox shell, run `reboot-bootloader` (sets `/proc/sys/kernel/panic` to `2` s and writes `c > /proc/sysrq-trigger`), or pass `reboot_bootloader_after=<seconds>` on the boot cmdline.
+
 
