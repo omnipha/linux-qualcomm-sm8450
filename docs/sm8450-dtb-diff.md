@@ -955,6 +955,52 @@ Analyse aller Kandidaten auf Basis von `out/dist/test2/stock_base.dts`, `/tmp/dt
 | `pinctrl@f000000` (`tlmm`, L1476) | **`"qcom,sm8450-tlmm"`** ([`pinctrl-sm8450.c`](../drivers/pinctrl/qcom/pinctrl-sm8450.c#L1667)) | **Achtung Registerbasis-Falle**: Stock hat `reg = <0xf000000 0x1000000>`, Mainline [`sm8450.dtsi`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L3797) & [`pinctrl-msm.c`](../drivers/pinctrl/qcom/pinctrl-msm.c#L1622-L1626) erwarten `reg = <0x0f100000 0x300000>` + `gpio-ranges = <&tlmm 0 0 211>`. Ein bloßes Anhängen von `"qcom,sm8450-tlmm"` ohne `reg`-Anpassung verschiebt alle Pin-Register um `-0x100000`. Da ABL UART7/USB-HS bereits vorinitialisiert und 10 DTBO-Fragmente `&tlmm` nutzen, erst in P2 mit korrigierter `reg` umstellen. |
 | `/reserved-memory/splash_region` + `ramoops@e8000000` | `ramoops` / `cont_splash_region` | `splash_region` (`no-map;`) im Base-DTB verhindert Linear-Map-Alias mit `simpledrm`; `ramoops@e8000000` (`record-size = <0x40000>`, `no-map`) ergänzt `dmesg-ramoops-*` (in `t3_mainline` beides ABL-akzeptiert). |
 
+---
+
+## 24. `test8-uncomp-mainlinedtb` (Unkomprimiertes `Image` + `t3_mainline.dtb`), Testmatrix & Binding-Lücken (cont18, 2026-12-08)
+
+### 24.1 `test8-uncomp-mainlinedtb` — Bau, Offline-Verifikation & Hardware-Messung
+
+- **Images**:
+  - `boot`: unverändertes `out/dist/boot-image.img` (`21,737,472` B, unkomprimiertes `Image`, Header v4, `sha256: b537db8dac48c3d7d591e33a3142dc9229d14e6a36a32701c0e1cbd7ad7376cd`).
+  - `vendor_boot`: `out/dist/test8/vendor_boot-test8.img` (`201,326,592` B, `sha256: 530e6c00c9372894d1d07e2840800dfb54f5ac97418b72a665e88011e82adcba`), gebaut per [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) aus `out/dist/test3/t3_mainline.dtb` (`493,518` B, `sha256: e925e408...`, byte-identisch zu `out/dist/test3/vendor_boot-t3_mainline.img`).
+  - **Byte-Diff & Overlay-Prüfung**: `355,066` abweichende Bytes gegen Stock `vendor_boot_a_A12.img` (`outside_dtb0 = False`); `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb` `rc=0` auf eingebettetem `t3_emb.dtb`. `fdtget` auf `t3_emb_merged.dtb` bestätigt `qcom,gcc-sm8450`, `qcom,sm8450-dispcc`, `qcom,sm8450-dwc3 qcom,snps-dwc3`, `qcom,sm8450-usb-hs-phy qcom,usb-snps-hs-7nm-phy`, `qcom,geni-debug-uart`, `stdout-path = "framebuffer0"`, `simple-framebuffer`.
+- **Pre-Flash (`2026-12-08T07:47:59Z`, `b45e5986`, Fastboot `18d1:d00d`)**: `pgrep -a -x fastboot` leer, `unlocked: yes`, `current-slot: a`, `slot-retry-count:a: 7`, `slot-unbootable:a: no`, `product: taro`, `is-userspace: no`.
+- **Flash & 120-s-Messung (`label=test8-uncomp-mainlinedtb`)**:
+  - `boot_a` = `out/dist/boot-image.img` (`0.919s` OKAY), `vendor_boot` = `out/dist/test8/vendor_boot-test8.img` (`6.093s` OKAY), `set_active a` (`0.031s` OKAY), `reboot` (`07:48:08Z`, `0.051s` OKAY).
+  - **Ergebnis (`out/dist/flash-test.log`)**:
+    `=== MEASURE_END 2026-12-08T07:50:08Z RESULT=DEAD DETAIL=timeout_120s ELAPSED_S=120 FIRST_FB_S=None FASTBOOT_SEEN=0 ADB_SEEN=0 GADGET_SEEN=0 TTY_SEEN=0 QCOM_SEEN=0 ===`
+    (`journalctl -k`: `Dez 08 08:48:08 vmware007 kernel: usb 1-1: USB disconnect, device number 60`, keine erneute USB-Enumeration).
+
+### 24.2 Vollständige Testmatrix (`boot` × `vendor_boot`, Slot `_a`)
+
+| `boot` | `vendor_boot` (DTB) | Test-Label | Ergebnis (`b45e5986`) | Aussage |
+|---|---|---|---|---|
+| Stock A12 (`a41f8e07`, unkomp. `5.10`) | Stock A12 (`9b5b31b8`, `dtb0`) | `cont14-restore-stock` | **`BOOTED_ADB`** (`50` s) | Einzige funktionierende Baseline |
+| Mainline `Image.gz` (`80354e7c`, v4) | Unser eigenständiges DTB (alle Varianten) | `schritt-c`, `framed`, `h6-*`, `T2.3..6` | **`BOOTED_FASTBOOT_FALLBACK`** (`5–9` s) | ABL verwirft eigenständiges DTB |
+| Mainline `Image.gz` (v2 `--dtb`) | Stock A12 (`9b5b31b8`) | `test3-mb005-bootdtb` | **`BOOTED_FASTBOOT_FALLBACK`** (`9` s) | ABL verwirft Header v2 |
+| Mainline `Image.gz` (`80354e7c`, v4) | Stock `dtb0` / `V1` / `test5-v2` / `T2.1` / `test6-v2` | `test-a`, `test5-*`, `T2.1`, `test6-v2` | **`RESULT=DEAD`** (`120` s) | ABL springt in Kernel; Stock-`dtb0` ohne Mainline-USB |
+| Mainline `Image.gz` (`80354e7c`, v4) | `t3_mainline.dtb` (`530e6c00`) | `test3-stockdtb-mainline` | **`RESULT=DEAD`** (`120` s) | ABL akzeptiert `t3_mainline`, aber `Image.gz` + DTB tot |
+| Mainline `Image` unkomp. (`b537db8d`, v4) | Stock A12 (`9b5b31b8`) | `test7-uncompimg` | **`RESULT=DEAD`** (`120` s) | P1.1 falsifiziert (nicht allein Kompression) |
+| Mainline `Image` unkomp. (`b537db8d`, v4) | `t3_mainline.dtb` (`530e6c00`) | **`test8-uncomp-mainlinedtb`** | **`RESULT=DEAD`** (`120` s) | **Auch unkomp. `Image` + `t3_mainline` stirbt vor USB-Init** |
+| Stock A12 (`a41f8e07`, `5.10`) | `t3_mainline.dtb` / `test6-v2` | *(nicht getestet)* | — | Würde zeigen, ob `t3_mainline` Boot-Handoff selbst bricht (mit `test6-v2` nur Panel) |
+
+### 24.3 Verbleibende Binding-Lücken in `out/dist/test3/t3_mainline.dts`
+
+1. **`pinctrl@f000000` (`tlmm`, `t3_mainline.dts` L1506–1516)**:
+   - Trägt weiterhin `compatible = "qcom,waipio-pinctrl";` und `reg = <0xf000000 0x1000000>;` statt `"qcom,sm8450-tlmm"` ([`pinctrl-sm8450.c`](../drivers/pinctrl/qcom/pinctrl-sm8450.c#L1667)).
+   - Wie in Abschnitt 23.2 belegt, erwartet [`msm_pinctrl_probe()`](../drivers/pinctrl/qcom/pinctrl-msm.c#L1622-L1626) / [`sm8450.dtsi`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L3797) `reg = <0x0f100000 0x300000>` (Start bei `0x0f100000`, nicht `0x0f000000`) sowie `gpio-ranges = <&tlmm 0 0 211>;`. Ohne Bound-`tlmm` bleiben GPIO-Konsumenten ungebunden.
+2. **UFS (`ufshc@1d84000` & `ufsphy_mem@1d87000`, `t3_mainline.dts` L8266–8317 vs. `t3_mainline_emb_merged.dts` L10470–10495)**:
+   - `ufshc@1d84000` wurde in `t3_mainline.dts` L8279 absichtlich auf `compatible = "qcom,ufshc-disabled"; status = "disabled";` entkoppelt, sodass [`ufs-qcom.c`](../drivers/ufs/host/ufs-qcom.c#L3014) (`"qcom,ufshc"`) nicht probt.
+   - Nach DTBO-Merge (`dtbo_ferrari`) wird `status = "ok"` gesetzt, `ufsphy_mem@1d87000` erhält jedoch `compatible = "qcom,ufs-phy-qmp-v4-waipio"` (L10475) und `clock-names = "ref_clk_src", "ref_aux_clk", "qref_clk", ...` (L10480), was [`phy-qcom-qmp-ufs.c`](../drivers/phy/qualcomm/phy-qcom-qmp-ufs.c#L2396-L2466) (`"qcom,sm8450-qmp-ufs-phy"`, `"ref"`, `"ref_aux"`, `"qref"`, `#clock-cells = <1>`) nicht bindet. Für reinen Initramfs-USB-Gadget-Boot ist UFS nicht nötig, blockiert aber jeden Rootfs-/Storage-Zugriff.
+
+### 24.4 Ehrliches Gesamturteil (`test8` `DEAD`)
+
+- Sowohl die Kompressions-Hypothese (P1.1: `Image.gz` → `Image`) als auch die fehlenden `gcc`/`dispcc`/`rpmh`/`dwc3`/`uart`-Knoten im `vendor_boot`-`dtb0` (`t3_mainline.dtb`) lösen den stummen Early-Death nicht: **auch `uncompressed Image + t3_mainline.dtb` endet nach 120 s in `RESULT=DEAD` ohne USB-Enumeration und ohne Fastboot-Fallback.**
+- Da unter aktuellem Setup **keinerlei Boot-Ausgabe** ablesbar ist (`ttyMSM0`-UART nicht angeschlossen, `pstore` auf Stock-A12 für `shell` gesperrt, bisher keine Kernel-Textausgabe auf dem Display gemeldet), lässt sich vom Host aus nicht weiter eingrenzen, ob der Mainline-7.3-Kernel bereits vor/während `head.S`/`setup_arch` hängenbleibt (z. B. `boot_img_hdr_v4`-Ladeadresse/`Image`-Layout vs. ABL-Erwartung, `arm64`-MMU/EL2-Handoff) oder ob er in `initcall`s panikt bzw. ohne USB-Enumeration hängenbleibt.
+- **Nötig für den nächsten Fortschritt:** (1) Tasten-Recovery in Fastboot (`18d1:d00d`) + Display-Foto (ob `test8` mit gebundenem `dispcc` Text auf dem Panel gezeigt hat), (2) serielles UART-Log über `ttyMSM0` (`gpio26`/`gpio27` @ 115200n8) oder ein gezielter ABL-Handoff-Check (Stock-`boot_a_A12` gegen `t3_mainline.dtb` bzw. minimaler ASM/Early-Boot-Framebuffer-Marker vor `start_kernel`).
+
+
 
 
 
