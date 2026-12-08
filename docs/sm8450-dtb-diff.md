@@ -915,6 +915,41 @@ Abgleich von `out/dist/test2/stock_base.dts`, `arch/arm64/boot/dts/qcom/sm8450.d
 - **Kernel-Config (`out/.config`)**: `CONFIG_DRM_SIMPLEDRM=y` (L3478), `CONFIG_FB=y` (L3502), `CONFIG_DRM_FBDEV_EMULATION=y` (L3213), `CONFIG_USB_DWC3=y` (L3802), `CONFIG_USB_GADGET=y` (L3918), `CONFIG_USB_CONFIGFS_ACM=y` (L3955), `CONFIG_ARM64_4K_PAGES=y` (L437; `# CONFIG_ARM64_16K_PAGES is not set` L438), `# CONFIG_RANDOMIZE_BASE is not set` (L557), `# CONFIG_PCI is not set` (L1453). Core-Matching-Treiber (`CONFIG_QCOM_PDC=y` L5469, `CONFIG_QCOM_RPMH=y` L4702 mit 3 IRQs & `drv-id = 2` passend zu [`rpmh-rsc.c`](../drivers/soc/qcom/rpmh-rsc.c#L1107), `CONFIG_QCOM_SMEM=y` L4703, `CONFIG_SPMI_MSM_PMIC_ARB=y` L2355) sind aktiv.
 - **`out/dist/boot.img`-Header**: `ANDROID!`, `header_version@40 = 4`, `header_size = 1584`, `kernel_size = 8,788,289` (`[4096..8792385)`), `ramdisk_size = 1,034,649` (`[8794112..9828761)`), `os_version = 0`, `sig_size = 0` — kein Datei-Overlap.
 
+---
+
+## 23. P1.1-Fix (`boot-image.img` unkomprimiert) & P1.2-Adaptionspfad auf Stock-`dtb0` (cont17, 2026-12-08)
+
+### 23.1 P1.1 — Unkomprimiertes `Image` in `boot-image.img` & Fix in `build-gt2pro.sh` (offline)
+
+- **Script-Fix ([`build-gt2pro.sh`](../build-gt2pro.sh#L119))**: Default `KERNEL_IMAGE` von `"Image.gz"` auf `"Image"` umgestellt (passend zum Header-Kommentar *„header v4 expects uncompressed Image, not Image.gz“*, L59–61), Flag `--kernel-uncompressed` ergänzt (`--kernel Image.gz` bleibt für expliziten Override erhalten), Kbuild-Targets auf `(Image Image.gz "${DTB_REL}")` gesetzt.
+- **Erzeugte & verifizierte Images (altes `boot.img` unverändert erhalten)**:
+  - **Bisheriges `out/dist/boot.img` (`Image.gz`, erhalten)**: `9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea` (`kernel_size = 8,788,289`, Gzip `1f8b0800`).
+  - **Neues `out/dist/boot-image.img` (unkomprimiertes `out/dist/Image`)**: `21,737,472` B, `sha256: b537db8dac48c3d7d591e33a3142dc9229d14e6a36a32701c0e1cbd7ad7376cd`, gebaut via `DIST_DIR=/tmp/dist-uncomp ./build-gt2pro.sh --skip-kernel` mit identischer Cmdline und identischer `initramfs.cpio.gz` (`1,034,649` B, `sha256: 11d9d06c...`).
+  - **Binäre Header-v4-Prüfung (`out/dist/boot-image.img`)**: `magic = b'ANDROID!'`, `header_version@40 = 4`, `header_size@20 = 1584`, `os_version = 0`, `sig_size = 0`, `kernel_size@8 = 20,695,048` (`== out/dist/Image`, `sha256: 7e801965...`, ARM64-Magic `1f2003d5...ARMd`), `ramdisk_size@12 = 1,034,649` (`1f8b0800`), Datei-Spans `[0..1584)` Header, `[4096..20699144)` Kernel, `[20701184..21735833)` Ramdisk — **kein Overlap**, `unpack_bootimg` + `cmp` gegen `Image` OK.
+- **Hardware-Flash (`test7-uncompimg`)**: Aktuell **blockiert** (Gerät nach `test6-v2` offline ohne Fastboot/USB; Owner-Tasten-Recovery steht aus).
+
+### 23.2 P1.2-Adaptionspfad — Minimale Stock-`dtb0`-Ergänzungen für Clocks/Pinctrl/UART/USB (offline geplant)
+
+Analyse aller Kandidaten auf Basis von `out/dist/test2/stock_base.dts`, `/tmp/dtbo_ferrari.dtb`, `out/dist/test3/t3_mainline.dts` und den Linux-7.3-Treibern:
+
+#### P1 — Zwingend für UART-/USB-Gadget-Bring-up unter Linux 7.3
+
+| Stock-Node (`stock_base.dts`) | Mainline-`compatible` (exakt) | In-Place machbar vs. Nebenbedingungen | ABL- & DTBO-Befund |
+|---|---|---|---|
+| `clock-controller@100000` (`clock_gcc`, L760–771) | **`"qcom,gcc-sm8450"`** ([`gcc-sm8450.c`](../drivers/clk/qcom/gcc-sm8450.c#L3406); **nicht** `"qcom,sm8450-gcc"`) | **Ja** (mit `#power-domain-cells = <1>` für `GCC_USB30_PRIM_GDSC`); `reg = <0x100000 0x1f4200>` und `xo_board`/`sleep_clk` passen 1:1. | `0` DTBO-Fixups; bereits in `t3_mainline` (`test3-stockdtb-mainline`) vom ABL akzeptiert. Extra-Compatible `"qcom,gcc-sm8450", "qcom,waipio-gcc", "syscon"` bewahrt Stock-Match. |
+| `rsc@17a00000/qcom,rpmhclk` & `rpmhpd` + PM8350/C-Regulatoren | `"qcom,sm8450-rpmh-clk"`, `"qcom,sm8450-rpmhpd"`, `"qcom,pm8350{,c}-rpmh-regulators"` + `/vph-pwr-regulator` | **Erforderlich für `usb2_phy0` (`vdda-pll`/`vdda18`/`vdda33`)** und `dispcc` (`mmcx`), da Stock-SPMI (`qcom,spmi-pmic`) in Linux 7.3 nicht bindet. | Bereits in `t3_mainline.dts` (L8430–8460) vom ABL ohne Fallback akzeptiert. |
+| `ssusb@a600000` (`usb0`, L11708) & `hsphy@88e3000` (`usb2_phy0`, L11788) | **`"qcom,snps-dwc3"`** ([`dwc3-qcom.c`](../drivers/usb/dwc3/dwc3-qcom.c#L842)) & **`"qcom,sm8150-usb-hs-phy"`** ([`phy-qcom-snps-femto-v2.c`](../drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c#L499)) | **In-Place nicht direkt ausreichend**: (1) `dtbo_ferrari` `fragment@23` überschreibt `usb0` + `dwc3@a600000` mit `usb-role-switch;` und `dr_mode = "otg";` (ohne Type-C-Switch); (2) `hsphy@88e3000` hat `clock-names = "ref_clk_src"` + `vdd-supply` statt `"ref"` + `"vdda-pll"`, `"vdda33"`, `"vdda18"` (`phy-qcom-snps-femto-v2.c` L81–83, L161, L597); (3) `ssusb` nutzt `USB3_GDSC-supply` statt `power-domains = <&gcc 3>` und `usb-phy` statt `phys`/`phy-names`. | **Empfohlener P1-Weg**: Stock `usb0` (`status = "disabled"`) und `usb2_phy0` für DTBO `fragment@23`/`@47` belassen und parallele Mainline-Nodes `phy-ml@88e3000` + `usb-ml@a600000` (`peripheral`, `high-speed`, `qcom,select-utmi-as-pipe-clk`, ohne `usb-role-switch`) anlegen (wie `t3_mainline.dts` L11819–11855, bereits ABL-akzeptiert). |
+| `qupv3_0_geni_se@9c0000` (`L10381`) + `qcom,qup_uart@99c000` (`L10415`) | Parent `"qcom,geni-se-qup"` (bereits identisch); Child **`"qcom,geni-debug-uart"`** ([`qcom_geni_serial.c`](../drivers/tty/serial/qcom_geni_serial.c#L2194)) | **Ja** in-place (oder als `geniqup-ml@9c0000/serial@99c000` wie `t3_mainline.dts` L11857): Parent braucht `clocks = <0x23 0x86 0x23 0x87>` (`clock-names = "m-ahb", "s-ahb"`), Child braucht `clock-names = "se"` und `clocks = <0x23 0x64>` (abhängig von `clock_gcc`). | `0` DTBO-Fixups auf `qupv3_se7_2uart`; in `t3_mainline` ABL-akzeptiert. |
+
+#### P2 — Display-Clocks, Pinctrl & `splash_region` `no-map`
+
+| Stock-Node (`stock_base.dts`) | Mainline-`compatible` (exakt) | Besonderheit / Risiko |
+|---|---|---|
+| `clock-controller@af00000` (`clock_dispcc`, L800) | **`"qcom,sm8450-dispcc"`** ([`dispcc-sm8450.c`](../drivers/clk/qcom/dispcc-sm8450.c#L1792)) | Braucht `#power-domain-cells = <1>`, `power-domains` (`rpmhpd` MMCX), und `clocks` inkl. `bi_tcxo`, `bi_tcxo_ao`, `<0x23 0x1b>` (`gcc_disp_ahb_clk`), `sleep_clk` (`t3_mainline.dts` L830–841, ABL-akzeptiert). Erst nach P2-Bindung dürfen `clocks`/`power-domains` an `/framebuffer@b8000000` gesetzt werden. |
+| `pinctrl@f000000` (`tlmm`, L1476) | **`"qcom,sm8450-tlmm"`** ([`pinctrl-sm8450.c`](../drivers/pinctrl/qcom/pinctrl-sm8450.c#L1667)) | **Achtung Registerbasis-Falle**: Stock hat `reg = <0xf000000 0x1000000>`, Mainline [`sm8450.dtsi`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L3797) & [`pinctrl-msm.c`](../drivers/pinctrl/qcom/pinctrl-msm.c#L1622-L1626) erwarten `reg = <0x0f100000 0x300000>` + `gpio-ranges = <&tlmm 0 0 211>`. Ein bloßes Anhängen von `"qcom,sm8450-tlmm"` ohne `reg`-Anpassung verschiebt alle Pin-Register um `-0x100000`. Da ABL UART7/USB-HS bereits vorinitialisiert und 10 DTBO-Fragmente `&tlmm` nutzen, erst in P2 mit korrigierter `reg` umstellen. |
+| `/reserved-memory/splash_region` + `ramoops@e8000000` | `ramoops` / `cont_splash_region` | `splash_region` (`no-map;`) im Base-DTB verhindert Linear-Map-Alias mit `simpledrm`; `ramoops@e8000000` (`record-size = <0x40000>`, `no-map`) ergänzt `dmesg-ramoops-*` (in `t3_mainline` beides ABL-akzeptiert). |
+
+
 
 
 

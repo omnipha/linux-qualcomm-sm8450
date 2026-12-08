@@ -5,8 +5,8 @@
 # realme GT 2 Pro (RMX3300 CN / RMX3301 global, device RE547F, SM8450 / taro).
 #
 # Produces in OUT_DIR (default: ./out) and packages into DIST_DIR (default: ./out/dist):
-#   - Image                          (uncompressed arm64 Linux kernel)
-#   - Image.gz                       (gzip-compressed arm64 kernel packed into boot.img)
+#   - Image                          (uncompressed arm64 Linux kernel packed into boot.img)
+#   - Image.gz                       (gzip-compressed arm64 kernel, kept for reference)
 #   - sm8450-realme-gt2pro.dtb       (device tree blob packed into vendor_boot.img)
 #   - initramfs.cpio.gz              (generic ramdisk packed into boot.img)
 #   - initramfs-minimal.cpio.gz      (Test-D minimal sh-only ramdisk, no gadget-setup.sh)
@@ -116,7 +116,7 @@ JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
 STOCK_VENDOR_BOOT="${STOCK_VENDOR_BOOT:-${HOME}/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img}"
-KERNEL_IMAGE="${KERNEL_IMAGE:-Image.gz}"
+KERNEL_IMAGE="${KERNEL_IMAGE:-Image}"
 BUSYBOX="${BUSYBOX:-}"
 DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
@@ -151,7 +151,8 @@ Options:
   --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
   --stock-vendor-boot PATH Stock vendor_boot.img for in-place DTB0 swap (default: ~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img)
-  --kernel NAME            Kernel image name to pack into boot.img: Image.gz (default) or Image
+  --kernel NAME            Kernel image name to pack into boot.img: Image (default for v4) or Image.gz
+  --kernel-uncompressed    Pack uncompressed Image into boot.img (default for header v4)
   --busybox PATH           Use an explicit aarch64 static busybox binary (default: auto-fetch busybox-static:arm64)
   --out-dir PATH           Kbuild O= directory (default: ${REPO_ROOT}/out)
   --dist-dir PATH          Artifact output directory (default: <out-dir>/dist)
@@ -209,6 +210,10 @@ while [ "$#" -gt 0 ]; do
 		--kernel)
 			KERNEL_IMAGE="$2"
 			shift 2
+			;;
+		--kernel-uncompressed)
+			KERNEL_IMAGE="Image"
+			shift
 			;;
 		--busybox)
 			BUSYBOX="$2"
@@ -690,7 +695,7 @@ if [ "${SKIP_KERNEL}" -eq 0 ]; then
 		printf '%s\n' "${defconfig_sha}" > "${stamp_file}"
 	fi
 
-	targets=(Image.gz "${DTB_REL}")
+	targets=(Image Image.gz "${DTB_REL}")
 	if [ "${WITH_MODULES}" -eq 1 ]; then
 		targets+=(modules)
 	fi
