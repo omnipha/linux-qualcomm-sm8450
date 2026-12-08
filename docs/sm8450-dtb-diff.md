@@ -840,11 +840,81 @@ Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha
 - Flash (`01:58:25Z .. 01:58:33Z`): `boot_a` = `out/dist/boot.img` (`9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, `0.509s` OKAY), `vendor_boot_a` = `out/dist/test5/vendor_boot-v2.img` (`7.361s` OKAY), `set_active a` (`0.032s` OKAY), `reboot` (`0.051s` OKAY, `REBOOT_TS=2026-12-08T01:58:33Z`).
 - **Ergebnis (`01:58:33Z .. 02:00:33Z`, 120 s)**: **`RESULT=DEAD`** (`DETAIL=timeout_120s`, `ELAPSED_S=120`, `FIRST_FB_S=None`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`). `journalctl -k`: `Dez 08 02:58:32 vmware007 kernel: usb 1-1: USB disconnect, device number 57`, danach keine USB-Re-Enumeration. Rohlog in `out/dist/flash-test.log`.
 
-### 22.4 Bewertung & aktueller Blocker
+### 22.4 Bewertung & aktueller Blocker (`test5-v2`)
 
 - **ABL-Akzeptanz bestätigt**: Auch mit `stdout-path = "framebuffer0"` + V1-`bootargs` im in-place Stock-`dtb0` kein Fastboot-Fallback (< 15 s) — ABL akzeptiert V2 und springt in den Kernel-Pfad, der erneut vor USB-Init hängenbleibt (`DEAD`).
 - **Blocker (`PACKAGE_BLOCKED #10 v2_dead_needs_display_photo`)**: Display-Foto vom Owner erforderlich (ist mit V2 Framebuffer-Text sichtbar?) sowie Tasten-Recovery vor dem nächsten Flash (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol-` halten).
 - **Nächste Hypothese (abhängig vom Display-Foto)**: Falls das Display weiter nur das realme-Logo zeigt, fehlt in Stock-`dtb0` der `/chosen/framebuffer` (`simple-framebuffer`)-Knoten (und im Base-`dtb0` `splash_region`, das erst `dtbo_ferrari` `fragment@99` ohne `no-map` injiziert), sodass `stdout-path = "framebuffer0"` allein kein `simpledrm`/`fbcon` binden kann → nächster Schritt V3 (`/chosen/framebuffer@b8000000` mit Clocks/Power-Domain auf Stock-`dtb0`). Falls Text sichtbar ist, liefert das Foto direkt die Abbruchstelle im Kernel-Boot.
+
+---
+
+### 22.5 V2-Panel-Console (`test6-v2` — Top-Level `/framebuffer@b8000000` + `/chosen/framebuffer0`, 2026-12-08)
+
+#### Symbol-/Phandle-Prüfung gegen Stock-`dtb0` (`out/dist/live-dtb-symbols.txt`, `out/dist/test2/stock_base.dts`)
+
+Vor dem Bau von `test6-v2` wurden alle 7 Bezeichner des mb005-Musters (`devices/mb005/rebuild.md`, `out/dist/test3/t3_mainline.dts` L20–30) gegen Stock-`dtb0` geprüft:
+
+| Ziel-Bezeichner (mb005 / `t3_mainline`) | Befund in Stock-`dtb0` (`live-dtb-symbols.txt` & `stock_base.dts`) | Entscheidung für `test6-v2` & Begründung |
+|---|---|---|
+| `dispcc` | Fehlt unter diesem Namen; Stock-Symbol ist `clock_dispcc = "/soc/clock-controller@af00000"` (`live-dtb-symbols.txt` L251, `stock_base.dts` L21385, `phandle = <0x25>`, `compatible = "qcom,waipio-dispcc", "syscon"`, ohne `#power-domain-cells`) | `compatible = "qcom,waipio-dispcc"` bindet in Linux 7.3 nicht ([`dispcc-sm8450.c`](../drivers/clk/qcom/dispcc-sm8450.c#L1792) prüft nur `"qcom,sm8450-dispcc"`). |
+| `MDSS_GDSC` | Fehlt auf `0x25` (`clock-controller@af00000` hat kein `#power-domain-cells`); Stock hat `disp_cc_mdss_core_gdsc = "/soc/qcom,gdsc@af09000"` (`phandle = <0x2b>`, `compatible = "qcom,gdsc"` Regulator-GDSC ohne `#power-domain-cells`) | **`power-domains` weggelassen**, da im unveränderten Stock-`dtb0` kein Genpd-Provider mit `#power-domain-cells` existiert. |
+| `DISP_CC_MDSS_AHB_CLK` | Stock-Phandle in `qcom,mdss_mdp@ae00000` (`stock_base.dts` L17779): `<0x25 0x01>` (`iface_clk`) | **`clocks` weggelassen** (`clk_ignore_unused pd_ignore_unused` bleiben in V1-`bootargs`): Referenziert `/framebuffer@b8000000` `<0x25 ...>` bzw. `<0x23 ...>`, liefern `of_clk_get()` / `of_clk_get_hw_from_clkspec()` ([`drivers/clk/clk.c`](../drivers/clk/clk.c#L5345-L5364)) permanent `-EPROBE_DEFER`, sodass [`simpledrm_device_init_clocks()`](../drivers/gpu/drm/sysfb/simpledrm.c#L315-L319) die Probe sofort abbricht. |
+| `GCC_DISP_HF_AXI_CLK` | Stock-Phandle (`clock_gcc` L21382, `0x23`): `<0x23 0x1c>` (`gcc_bus`, L17779) | Weggelassen (wie oben, `compatible = "qcom,waipio-gcc"` bindet in Linux 7.3 [`gcc-sm8450.c`](../drivers/clk/qcom/gcc-sm8450.c#L3406) nicht). |
+| `GCC_DISP_SF_AXI_CLK` | Stock-Phandle: `<0x23 0x1d>` (`gcc_nrt_bus`, L17779) | Weggelassen (wie oben). |
+| `DISP_CC_MDSS_VSYNC_CLK` | Stock-Phandle: `<0x25 0x4b>` (`vsync_clk`, L17779) | Weggelassen (wie oben). |
+| `DISP_CC_MDSS_MDP_CLK` | Stock-Phandle: `<0x25 0x3c>` (`branch_clk`, L17779) | Weggelassen (wie oben). |
+
+#### Aufbau, Verifikation & Hardware-Messung (`label=test6-v2`)
+
+- **Aufbau (`out/dist/test6/`)**:
+  - Basis `out/dist/test5/v1.dts` (strukturell exaktes Stock-`dtb0` mit V1-`bootargs`); **ausschließlich** ergänzt:
+    - `/chosen/stdout-path = "framebuffer0";`
+    - `/chosen/framebuffer0 = <0x56e>;`
+    - Top-Level `/framebuffer@b8000000` (`compatible = "simple-framebuffer"`, `reg = <0x00 0xb8000000 0x00 0x2b00000>`, `width = <0x438>`, `height = <0x96c>`, `stride = <0x10e0>`, `format = "a8r8g8b8"`, `phandle = <0x56e>`)
+    - `/__symbols__/framebuffer0 = "/framebuffer@b8000000";`
+  - `dtc -@ -I dts -O dtb` → `out/dist/test6/v2_raw.dtb` (`493,552` B); verlustfreie Suffix-Deduplizierung der DT-Strings → `out/dist/test6/v2_dedup.dtb` (`492,703` B, `sha256: 58ee1218fa401ffbdce7fd08b86d714691e74deceaeb18c3432144062aebc1bb`, `815` B Reserve im `493,518`-B-Slot; `dtc -I dtb -O dts` Roundtrip-Diff `0` B gegen `v2_raw.dtb`).
+  - Per [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) in Stock `vendor_boot_a_A12.img` eingesetzt + Stock-Tail `[14602240..201326592)` → `out/dist/test6/vendor_boot-v2.img` (`201,326,592` B, `sha256: cbcd9a2b9b661b57a098d57647054428c7f767deaac0311cb8cd6513ffd04c07`), eingebettetes `v2_emb.dtb` (`493,518` B, `sha256: e2880e599add1663b0fc3edc335800e1ff383e82f90b983b907a4d8dc348ac01`).
+  - **Byte-Diff gegen Stock**: exakt **`337,811`** Bytes, ausschließlich in `[12619791..13113292]` (`outside_dtb0 = 0`).
+  - **`fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb`**: `rc=0` auf `v2_dedup.dtb` und eingebettetem `v2_emb.dtb`; `fdtget` auf `v2_emb_merged.dtb` bestätigt `stdout-path = "framebuffer0"`, `framebuffer0 = 1390 (0x56e)`, V1-`bootargs`, `/framebuffer@b8000000` (`simple-framebuffer`, `0xb8000000`, `0x2b00000`, `1080x2412`, stride `4320`, `a8r8g8b8`) und `/reserved-memory/splash_region`.
+- **Pre-Flash (`2026-12-08T07:11:49Z`, Unit `b45e5986`, Fastboot `18d1:d00d`)**:
+  - `pgrep -a -x fastboot` leer, `unlocked: yes`, `current-slot: a`, `slot-retry-count:a: 7` (`< 8`), `slot-unbootable:a: no`, `product: taro`, `is-userspace: no`.
+- **Flash & 120-s-Messung (`07:11:51Z .. 07:13:59Z`, `label=test6-v2`)**:
+  - `boot_a` = `out/dist/boot.img` (`sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, `0.547s` OKAY), `vendor_boot` = `out/dist/test6/vendor_boot-v2.img` (`7.083s` OKAY), `set_active a` (`0.031s` OKAY), `reboot` (`0.051s` OKAY, `REBOOT_TS=2026-12-08T07:11:58Z`).
+  - **Ergebnis**: **`RESULT=DEAD`** (`DETAIL=timeout_120s`, `ELAPSED_S=121`, `FIRST_FB_S=None`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`). `journalctl -k`: `Dez 08 08:11:58 vmware007 kernel: usb 1-1: USB disconnect, device number 58`, keine erneute USB-Enumeration.
+  - **Bewertung**: ABL akzeptiert auch Top-Level `/framebuffer@b8000000` + `/chosen/framebuffer0` ohne Fastboot-Fallback und springt in den Boot-Pfad; das Gerät stirbt erneut vor USB-Init (`PACKAGE_BLOCKED #10` für Tasten-Recovery + Display-Foto).
+
+---
+
+### 22.6 Offline Early-Death Analysis — P1-priorisierte Ursachenliste (2026-12-08)
+
+Abgleich von `out/dist/test2/stock_base.dts`, `arch/arm64/boot/dts/qcom/sm8450.dtsi`, `out/.config`, `out/dist/boot.img`, `out/dist/initramfs.cpio.gz` und den Linux-7.3-Kernel-Sourcen:
+
+#### P1.1 — `out/dist/boot.img` (Header v4) packt komprimiertes `Image.gz` statt unkomprimiertem `Image`
+- **Beleg**:
+  - Stock `/home/gregor/mb009-build/rescue/stock-partitions/boot_a_A12.img` (`header_version@40 = 4`) trägt ein **unkomprimiertes** ARM64-`Image` (`ksize = 49,040,756` B, Header-Magic `4d5a0091...ARMd` bei Offset `0x1000`, `img_size = 0x2cb0000`).
+  - [`build-gt2pro.sh`](../build-gt2pro.sh#L59-L61) dokumentiert explizit: *„header v4 expects uncompressed Image, not Image.gz“*, nutzt in L119 aber weiterhin `KERNEL_IMAGE="Image.gz"` (`8,788,289` B, Gzip-Magic `1f8b0800`).
+  - Seit Fix des defekten `boot.img`-Headers (Abschnitt 3 in `boot-bugs-2026-12-07.md`) wurde **ausschließlich** `Image.gz` geflasht — ein valides Header-v4-`boot.img` mit unkomprimiertem `out/dist/Image` (`20,695,048` B, `img_size = 0x1440000`, `ARMd`) wurde auf SM8450 noch nie getestet.
+  - Overlap-Einwand widerlegt: `vendor_boot_a_A12.img` setzt `kernel_addr = 0x8000` und `ramdisk_addr = 0x1000000` (`16` MiB), dennoch bootet der `49,04`-MiB-Stock-Kernel problemlos (ABL v4 platziert Ramdisk kollisionsfrei hinter dem Kernel).
+- **Wirkung**: Falls der SM8450-ABL v4 `Image.gz` ohne Gzip-Dekompression nach `0x8000` lädt und anspringt, führt die CPU `0x00088b1f` als Instruktion aus → sofortiger EL1/EL2-Exception-Hang noch vor `head.S`, was identisches `DEAD` ohne Ausgabe über alle DTB-Varianten (`dtb0-stock`, `V1`, `test5-v2`, `T2.1`, `t3_mainline`, `test6-v2`) erklärt.
+
+#### P1.2 — Stock-`dtb0`-Compatibles binden in Linux 7.3 keine Clocks, Pinctrl, UART oder USB (`gadget-setup.sh` ohne UDC)
+- **Beleg**:
+  - Stock-`dtb0` (`out/dist/test2/stock_base.dts`): `clock-controller@100000` (`"qcom,waipio-gcc"`, L761), `clock-controller@af00000` (`"qcom,waipio-dispcc"`, L801), `pinctrl@f000000` (`"qcom,waipio-pinctrl"`, L1477), `qcom,qup_uart@99c000` (`"qcom,msm-geni-console"`, L10416), `ssusb@a600000` (`"qcom,dwc-usb3-msm"`, L11709), `hsphy@88e3000` (`"qcom,usb-hsphy-snps-femto"`, L11789).
+  - Mainline-Treiber matchen diese Strings nicht: [`gcc-sm8450.c`](../drivers/clk/qcom/gcc-sm8450.c#L3406) (`"qcom,gcc-sm8450"`), [`dispcc-sm8450.c`](../drivers/clk/qcom/dispcc-sm8450.c#L1792) (`"qcom,sm8450-dispcc"`), [`qcom_geni_serial.c`](../drivers/tty/serial/qcom_geni_serial.c#L2194) (`"qcom,geni-debug-uart"`), [`dwc3-qcom.c`](../drivers/usb/dwc3/dwc3-qcom.c#L842) (`"qcom,snps-dwc3"`), [`phy-qcom-snps-femto-v2.c`](../drivers/phy/qualcomm/phy-qcom-snps-femto-v2.c#L499-L500) (`"qcom,sm8150-usb-hs-phy"`).
+  - `out/dist/initramfs.cpio.gz` (`/init` → `/sbin/gadget-setup.sh`) wartet `UDC_TIMEOUT_S=5` auf `/sys/class/udc/a600000.usb` und bricht ohne UDC ab. Selbst bei komplettem Kernel-Boot bis `/init` bleibt USB unter reinem Stock-`dtb0` tot (nur Panel-Konsole via `simpledrm` kann ohne `dwc3` sichtbar werden).
+
+#### P1.3 — `splash_region` ohne `no-map` in `dtbo_ferrari` & `stdout-path = "framebuffer0"` ohne Alias
+- **Beleg**:
+  - `dtbo_ferrari` `fragment@99` injiziert `/reserved-memory/splash_region` (`0xb8000000`, `0x2b00000`) ohne `no-map;`, sodass [`simpledrm.c`](../drivers/gpu/drm/sysfb/simpledrm.c#L775) per `devm_ioremap_wc` auf einen Bereich zugreift, der zugleich im gecachten Kernel-Linear-Map liegt (Cache-Attribut-Alias; auf Systemen mit TZ/Display-Firewall potenzieller Bus-Fault, falls kein `no-map` gesetzt ist).
+  - [`drivers/of/base.c`](../drivers/of/base.c#L1958) / [`L1006-L1025`](../drivers/of/base.c#L1006-L1025): `stdout-path = "framebuffer0"` ohne `/aliases/framebuffer0` lässt `of_stdout = NULL` (unkritisch für `fbcon`/`tty0`, da `console=tty0` per Cmdline gesetzt ist; `earlycon=tty0,115200n8` liefert in [`drivers/tty/serial/earlycon.c`](../drivers/tty/serial/earlycon.c#L213) harmlos `-ENOENT`).
+
+#### Geprüfte Nicht-Blocker (keine Abort-Ursache, mit Datei-/Zeilen-Beleg)
+- **`/memory`**: `stock_base.dts` L8–9, L18–21 (`#address-cells = <2>`, `#size-cells = <2>`, `device_type = "memory"`, `reg = <0 0 0 0>`) entspricht `sm8450.dtsi` L32–33, L499–503 (`reg = <0 0xa0000000 0 0>`). [`early_init_dt_scan_memory()`](../drivers/of/fdt.c#L1037-L1089) überspringt `size == 0` (L1072) und erwartet die dynamische Befüllung durch den ABL, was für Stock-`dtb0` durch den laufenden Stock-Boot belegt ist.
+- **CPUs / PSCI / Idle-States**: `stock_base.dts` L463–731 (`/cpus`, `/idle-states`) + L1172–1227 (`/soc/psci`, `arm,psci-1.0`) sind für Linux 7.3 bindungsfähig: [`psci_dt_init()`](../drivers/firmware/psci/psci.c#L815) sucht baumweit, [`cpu_ops.c`](../arch/arm64/kernel/cpu_ops.c#L68) liest `enable-method = "psci"`, [`cpuidle-psci.c`](../drivers/cpuidle/cpuidle-psci.c#L350) + [`dt_idle_states.c`](../drivers/cpuidle/dt_idle_states.c) folgen `cpu-idle-states`-Phandles (`0x04`/`0x0d`), und [`cpuidle-psci-domain.c`](../drivers/cpuidle/cpuidle-psci-domain.c#L180-L192) bindet `/soc/psci` (via `/soc` `simple-bus`). Abweichungen (`"qcom,kryo"` vs `"qcom,kryo780"`, `qcom,cpufreq-hw-epss` `#freq-domain-cells = <2>` vs `<1>` in `sm8450.dtsi` L5259–5270) deaktivieren nur `cpufreq`, brechen den Boot aber nicht ab.
+- **`reserved-memory` (`ramoops_region`)**: `stock_base.dts` L364–372 (`alloc-ranges = <0 0 0xffffffff 0xffffffff>`, `size = 0x240000`, `console-size = 0x40000`, `pmsg-size = 0x200000`, `mem-type = 2`) ist für [`of_reserved_mem.c`](../drivers/of/of_reserved_mem.c#L486-L523) (`start = 0`, `end = U64_MAX`) und [`fs/pstore/ram.c`](../fs/pstore/ram.c#L646-L760) (`mem-type` wird geparst, `record-size` default `0`, `L757` prüft `console/pmsg != 0`) gültig — fehlt nur `dmesg-ramoops-*` bei Oops/Panic.
+- **Kernel-Config (`out/.config`)**: `CONFIG_DRM_SIMPLEDRM=y` (L3478), `CONFIG_FB=y` (L3502), `CONFIG_DRM_FBDEV_EMULATION=y` (L3213), `CONFIG_USB_DWC3=y` (L3802), `CONFIG_USB_GADGET=y` (L3918), `CONFIG_USB_CONFIGFS_ACM=y` (L3955), `CONFIG_ARM64_4K_PAGES=y` (L437; `# CONFIG_ARM64_16K_PAGES is not set` L438), `# CONFIG_RANDOMIZE_BASE is not set` (L557), `# CONFIG_PCI is not set` (L1453). Core-Matching-Treiber (`CONFIG_QCOM_PDC=y` L5469, `CONFIG_QCOM_RPMH=y` L4702 mit 3 IRQs & `drv-id = 2` passend zu [`rpmh-rsc.c`](../drivers/soc/qcom/rpmh-rsc.c#L1107), `CONFIG_QCOM_SMEM=y` L4703, `CONFIG_SPMI_MSM_PMIC_ARB=y` L2355) sind aktiv.
+- **`out/dist/boot.img`-Header**: `ANDROID!`, `header_version@40 = 4`, `header_size = 1584`, `kernel_size = 8,788,289` (`[4096..8792385)`), `ramdisk_size = 1,034,649` (`[8794112..9828761)`), `os_version = 0`, `sig_size = 0` — kein Datei-Overlap.
+
 
 
 
