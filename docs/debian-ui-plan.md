@@ -78,3 +78,40 @@ When launching `phoc` + `phosh` from systemd / seatd on Debian `trixie` (modeled
      `phosh-session` (runs `dbus-run-session -- /usr/bin/phoc -v -S -C /etc/phosh/phoc.ini -E "gnome-session --session=phosh"`), or via `systemctl enable phosh` (on `/dev/tty7` + `ConditionPathExists=/dev/tty0`).
    - **Headless smoke test (today's kernel, no KMS required):**
      `WLR_BACKENDS=headless LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- phoc -C /usr/share/phosh/phoc.ini -E "phosh"` (verifies compositor + Wayland socket + Phosh startup cleanly over `/dev/ttyACM0` / SSH without panel KMS).
+
+---
+
+## 6. Measured UI Rootfs Build & `phoc` Headless Smoke Result (`cont38`, 2026-12-08)
+
+- **Artifact Built (`vmware007`, rootless `mmdebstrap --mode=unshare` + `mke2fs -t ext4 -d -`, zero loop mounts):**
+  - File: `out/dist/debian-rootfs-ui-arm64.img` (`2,726,297,600` B / `2.6 GB` ext4, UUID `31f70bc2-b4ad-4e4b-9b42-f3a2cede812c`, `756M` used / `1.6G` free inside `2.5G` mounted `/`!).
+  - SHA-256: `75de8266d3622d65508dae142130e2c2d446699d4ae3a31c1cd3ac5a7de077d8` (`out/dist/debian-rootfs-ui-arm64.img.sha256`).
+  - Untouched baseline preserved: `out/dist/debian-rootfs-arm64.img` (`db1a6a7eb07a0429db877ab0f4cbdb636f9a28f4396f20431346e9685195572c`).
+  - Reproducible `mmdebstrap` command (`close_fds=True` in launcher to avoid Ubuntu `dash` multi-digit `>&10` fd error):
+    ```sh
+    mmdebstrap --mode=unshare --arch=arm64 --variant=minbase --format=tar \
+      --aptopt='APT::Install-Recommends "false"' \
+      --include=systemd-sysv,udev,kmod,openssh-server,python3,iproute2,ifupdown,ca-certificates,sudo,busybox-static,procps,dbus-user-session,phosh,phoc,squeekboard,seatd,pipewire,wireplumber,polkitd,fonts-dejavu,gsettings-desktop-schemas,dconf-gsettings-backend,adwaita-icon-theme,gnome-settings-daemon-common,libgl1-mesa-dri,libegl-mesa0,libgles2 \
+      trixie /tmp/debian-rootfs-ui-arm64.tar http://deb.debian.org/debian
+    truncate -s 2600M out/dist/debian-rootfs-ui-arm64.img
+    /sbin/mke2fs -t ext4 -b 4096 -L debian-ui -F -d - out/dist/debian-rootfs-ui-arm64.img < /tmp/debian-rootfs-ui-arm64.tar
+    ```
+- **Boot Verification on `RE547F` / `b45e5986` (`2026-12-08T19:39:56Z`, `Dev 090` -> `Dev 091`, [`out/dist/flash-test-cont38.log`](../out/dist/flash-test-cont38.log)):**
+  - Reused `out/dist/debian-boot/boot.img` (`2a99f912398ad1d3e4e41536ea267709cee465014f204592bdc4d78e2cbe20a2`) and `vendor_boot_a` unchanged (`slot-retry-count:a=7`, `slot-unbootable:a=no`, no re-flash needed); served `debian-rootfs-ui-arm64.img` on host `172.16.42.2:8081`.
+  - `T+7 s`: `enx020000845002` up; `[  129.852609]` downloaded `2726297600 B` -> `loop0` mounted -> `[  129.866520] switch_root /mnt /init` -> **`[  129.932027] DEBIAN-ROOTFS-PID1-START`** (`hostname: debian`, `Debian GNU/Linux 13 (trixie)`, `Mem: 11153 total, 8401 available`, `usb0 = 172.16.42.1/24`, `/run/pstore/live-dmesg.txt` `132,732 B`).
+- **Measured Packages Inside Debian (`dpkg -l | grep -c '^ii'` = `377`):**
+  - `phosh` `0.46.0-3+deb13u1`, `phosh-common` `0.46.0-3+deb13u1`, `phoc` `0.46.0-1`, `squeekboard` `1.43.1-1`, `seatd` `0.9.1-1`
+  - `pipewire` `1.4.2-1`, `wireplumber` `0.5.8-2`, `polkitd` `126-2`
+  - `fonts-dejavu` `2.37-8` (+ `-core`, `-mono`, `-extra`), `gsettings-desktop-schemas` `48.0-1`, `dconf-gsettings-backend` `0.40.0-5`, `adwaita-icon-theme` `48.1-1`, `gnome-settings-daemon-common` `48.1-1`, `libgl1-mesa-dri` `25.0.7-2+deb13u1`
+  - Core retained: `systemd-sysv` `257.13-1~deb13u1`, `openssh-server` `1:10.0p1-7+deb13u4`, `python3` `3.13.5-1`.
+- **Measured `phoc` Headless Smoke Test (No `phosh` Full Session Attempted):**
+  - Without `XDG_RUNTIME_DIR` (`WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 timeout 20 phoc -S`): fails cleanly at socket creation with `Unable to open wayland socket: No such file or directory` followed by `Segmentation fault`.
+  - With `XDG_RUNTIME_DIR=/tmp/xdg` and software renderer (`WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman timeout 3 phoc -S`, `exit=124` = timed out cleanly while running):
+    ```text
+    Running compositor on wayland display 'wayland-0'
+    phoc-output-Message: 02:16:29.474: Output 'HEADLESS-1' has invalid physical size, using default scale
+    phoc-output-Message: 02:16:29.485: Output 'HEADLESS-1' added ('(null)'/'(null)'/'(null)'), 0mm x 0mm
+    phoc-server-Message: 02:16:29.485: Enabling shell mode
+    (phoc:4069): phoc-idle-inhibit-WARNING **: 02:16:29.485: Failed to get screensaver session proxy: Cannot spawn a message bus without a machine-id: Invalid machine ID in /var/lib/dbus/machine-id or /etc/machine-id
+    ```
+    Note: ensure `/etc/machine-id` and `$XDG_RUNTIME_DIR` exist when running `phoc` / `phosh` later.
