@@ -1319,3 +1319,45 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   - **Vorschlag für Folgelauf (Task 4 — Autonomie + Panic-Readback, sobald Konsole auf dem Panel bestätigt ist):**
     1. **Autonomie wiederherstellen (`boot-test16-fbconsole-autorecover`):** gleiches `Image` (`9a37ae13...` mit `"gt2fb"`) + `initramfs.cpio.lz4` (`f1f0fd8f...`), gepackt mit `panic=30 oops=panic panic_on_no_udc=1` gegen `vendor_boot-t13_mainline.img`. Bei leerem `/sys/class/udc` löst `gadget-setup.sh` nach `5 + 3` s `echo c > /proc/sysrq-trigger` aus (`oops_in_progress`-sicher via `gt2pro_fbcon_write()`), `nvmem-reboot-mode` schreibt `0x02` (`mode-bootloader`), und `panic=30` hält den vollständigen Panic-/Call-Trace **30 s** lang lesbar auf dem Panel vor autonomer Rückkehr in den Fastboot (`~44 s` Gesamtzyklus statt `22 s` bei `panic=5`).
     2. **Gezielte Panic-Auslösung für Trace-Readback:** Alternativ/ergänzend `sysrq_always_enabled=1` oder reguläres `panic_on_no_udc=1` nach `CONFIG_DRIVER_DEFERRED_PROBE_TIMEOUT=10` (ggf. `UDC_TIMEOUT_S=12`), sodass sowohl die `deferred probe pending:`-Liste als auch der anschließende `sysrq c`-Panic-Backtrace vollständig auf `"gt2fb"` sichtbar werden und danach autonom nach Fastboot zurückkehren.
+- **Update cont30 — Konsole durch Owner-Foto (`14:52`) bestätigt + erstes lesbares Kernel-Log + `test17-fbconsole-hold` (`2026-12-08T14:14:26Z`):**
+  - **Bestätigtes Owner-Foto (`14:52`, `input-fcba4e71-bc27-47dd-95d6-84d1e91cdf2c.jpg`):** Oberer Teil (`y = 0..1599`) zeigt gestochen scharfen weißen Bitmap-Text auf Schwarz, unterer Teil (`y = 1600..2411`) zeigt Rot / 64×64-Schachbrett / Grün. Der Owner hat nach Sichtung manuell über Tastenkombination in Fastboot (`Dev 080`, `14:52:25`) gewechselt.
+  - **Transkription der ersten lesbaren Kernel-Logzeilen aus dem Foto (`test16-fbconsole`, wörtlich):**
+    ```text
+    [    0.333027] calling  security_initcall_late_sync+0x0/0xfc @ 1
+    [    0.333228] clk: Not disabling unused clocks
+    [    0.333295] pd: genpd: Not disabling unused power domains
+    [    0.334027] Freeing unused kernel memory: 896K
+    [    0.334076] Run /init as init process
+    [    0.340270] initramfs: mounted /proc /sys /dev /dev/pts
+    [    0.340687] initramfs: /sys/fs/pstore empty
+    [    5.362705] initramfs: gadget-setup failed (no UDC or configfs error)
+    [    5.363532] initramfs: /dev/ttyGS0 unavailable; falling back to /dev/tty0 shell
+    [   10.473621] probe of c42d000.qcom,spmi:qcom,pm8350@1:qcom,temp-alarm@a00 with driver spmi-temp-alarm returned -517 after 8 usecs
+    [   10.473859] probe of c42d000.qcom,spmi:qcom,pm8350b@3:qcom,temp-alarm@a00 with driver spmi-temp-alarm returned -517 after 2 usecs
+    [   10.474125] probe of c42d000.qcom,spmi:qcom,pmr735a@4:qcom,temp-alarm@a00 with driver spmi-temp-alarm returned -517 after 2 usecs
+    [   10.474306] rpmh af20000.rsc: probe with driver rpmh failed with error -22
+    [   10.474369] probe of af20000.rsc with driver rpmh returned 22 after 144 usecs
+    [   10.474724] probe of 100000.clock-controller with driver gcc-sm8450 returned -517 after 11 usecs
+    [   10.475370] probe of ac15000.qcom,cci0 with driver simple-pm-bus returned 19 after 474 usecs
+    [   10.476231] probe of ac16000.qcom,cci1 with driver simple-pm-bus returned 19 after 301 usecs
+    [   10.476677] probe of 88e3000.phy-ml with driver qcom-snps-hs-7nm-phy returned -517 after 10 usecs
+    [   10.476862] probe of 9c0000.geniqup-ml with driver geni_se_qup returned -517 after 3 usecs
+    [   10.479187] probe of b8000000.framebuffer with driver simple-framebuffer returned -517 after 2 usecs
+    [   10.479463] probe of a600000.usb-ml with driver dwc3-qcom returned -517 after 2 usecs
+    [   10.479961] platform c42d000.qcom,spmi:qcom,pm8350@1:qcom,temp-alarm@a00: deferred probe pending: platform: supplier c42d000.qcom,spmi:qcom,pmk8350@0:vadc@3100 not ready
+    [   10.480026] platform c42d000.qcom,spmi:qcom,pm8350b@3:qcom,temp-alarm@a00: deferred probe pending: platform: supplier c42d000.qcom,spmi:qcom,pmk8350@0:vadc@3100 not ready
+    [   10.480081] platform c42d000.qcom,spmi:qcom,pmr735a@4:qcom,temp-alarm@a00: deferred probe pending: platform: supplier c42d000.qcom,spmi:qcom,pmk8350@0:vadc@3100 not ready
+    [   10.480137] platform 100000.clock-controller: deferred probe pending: platform: wait for supplier /soc/rsc@17a00000/qcom,rpmhclk
+    [   10.480181] platform 88e3000.phy-ml: deferred probe pending: platform: wait for supplier /soc/rsc@17a00000/regulators-0/ldo2
+    [   10.480222] platform 9c0000.geniqup-ml: deferred probe pending: platform: supplier 100000.clock-controller not ready
+    [   10.480261] platform b8000000.framebuffer: deferred probe pending: platform: supplier 100000.clock-controller not ready
+    [   10.480742] platform a600000.usb-ml: deferred probe pending: platform: supplier 88e3000.phy-ml not ready
+    ```
+  - **Kernbefund aus diesem Log:** `100000.clock-controller` (`gcc-sm8450`) und `88e3000.phy-ml` hängen beide auf Kindern von `/soc/rsc@17a00000` (`apps_rsc`: `qcom,rpmhclk` und `regulators-0/ldo2`), während `17a00000.rsc` selbst **nicht** in `deferred probe pending` steht (d. h. `cmd-db`, `17a00000.rsc` oder seine Kinder brachen bereits vor `0.33 s` mit hartem Fehler ab und scrollten heraus). `af20000.rsc` (`disp_rsc` in `t13_mainline_merged.dts`) scheiterte mit `-22` (`-EINVAL`).
+  - **Build & Flash `test17-fbconsole-hold` (`2026-12-08T14:14:26Z` / `15:14:26 CET`, Log [`out/dist/flash-test-cont30.log`](../out/dist/flash-test-cont30.log)):**
+    - `CONFIG_DYNAMIC_DEBUG=y` + `CONFIG_QCOM_SM8450_FBCONSOLE=y`: `out/dist/Image` (`21,213,192` B, nur `+452` KB gegenüber `20,760,584` B, `sha256: 2f7221546d3ce0b9eebbf891b22619d1a70ea34c62f7dbcd4d3a41624c6dcfe2`).
+    - `out/dist/test17/initramfs-test17.cpio.lz4` (`sha256: 0626cd6fe09947f41b5f8ae4372ed57b1c233455bba126a46068338829e50f27`, Legacy-LZ4 `02214c18`): wartet nach `gadget-setup.sh` (`5 s`) weitere `12 s` (hinter `deferred_probe_timeout=10`) und schreibt `dmesg | grep -iE "cmd[-_ ]db|rpmh|17a00000|af20000|100000|88e3000|a600000|regulat|xo_board|dwc3|usb-ml|phy-ml|error|failed|defer" | grep -v "calling " | grep -v "returned 0"` erneut auf `/dev/kmsg`, sodass frühe `0..17 s`-Fehler nicht durch `initcall_debug`-Zeilen verdrängt werden.
+    - `out/dist/test17/boot-test17-fbconsole-hold.img` (`sha256: 7b894b0cc2d059c4f428275f51ba19c26e523513c9b3b657916932ac88156f10`): Cmdline mit `initcall_debug panic=600 dyndbg="..."` (gezielt auf `rpmh*`, `cmd-db.c`, `clk-rpmh.c`, `gcc-sm8450.c`, `qcom-rpmh-regulator.c`, `phy-qcom-snps-femto-v2.c`, `drivers/usb/dwc3/*`), ohne `panic_on_no_udc=1` und ohne `oops=panic`.
+    - Flash auf `Dev 080` (`slot-retry-count:a=7`): `boot_a` (`0.950 s`), `vendor_boot_a` (`cff32ee1...`, `0.710 s`), `set_active a`, `reboot` (`15:14:26 CET`). Polls 1–4 (`16.1 s .. 64.3 s`) ohne USB-Bounce (`usb=[] fb=[] adb=[]`): das Gerät hält das gefilterte Probe-Log dauerhaft für ein Foto bereit.
+  - **Vorschlag für anschließende autonome Rückkehr & Panic-Readback (noch nicht geflasht):**
+    - Folgebuild auf Basis derselben `gt2pro_fbconsole`-Konfiguration mit `panic=600 oops=panic panic_on_no_udc=1`: nach `UDC_TIMEOUT_S=5` (bzw. `sleep 12` nach `deferred_probe_timeout` + `echo c > /proc/sysrq-trigger`) druckt `"gt2fb"` den Panic-Backtrace (`oops_in_progress`-sicher), `nvmem-reboot-mode` setzt `0x02` (`mode-bootloader`), und `panic=600` (oder kürzer z. B. `panic=60`) hält den Panic-Text lesbar auf dem Panel, bevor der Kernel autonom in Fastboot zurückkehrt. (Hinweis: Ohne `panic_on_no_udc=1` bleibt `/init` in `test17` mangels ausgelöstem Panic im Schlaf-Loop; `panic=600` greift erst bei einem tatsächlichen `panic()`.)
