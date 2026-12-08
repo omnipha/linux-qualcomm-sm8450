@@ -470,6 +470,14 @@ dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
 if command -v httpd >/dev/null 2>&1; then
 	httpd -p 172.16.42.1:8080 -h /run/pstore 2>/dev/null || true
 fi
+(
+	while :; do
+		sleep 5
+		if dmesg > /run/pstore/.live-dmesg.tmp 2>/dev/null; then
+			mv /run/pstore/.live-dmesg.tmp /run/pstore/live-dmesg.txt 2>/dev/null || true
+		fi
+	done
+) &
 
 # Optional: start an SSH daemon if dropbear is installed in a custom initramfs.
 if command -v dropbear >/dev/null 2>&1; then
