@@ -1000,6 +1000,51 @@ Analyse aller Kandidaten auf Basis von `out/dist/test2/stock_base.dts`, `/tmp/dt
 - Da unter aktuellem Setup **keinerlei Boot-Ausgabe** ablesbar ist (`ttyMSM0`-UART nicht angeschlossen, `pstore` auf Stock-A12 für `shell` gesperrt, bisher keine Kernel-Textausgabe auf dem Display gemeldet), lässt sich vom Host aus nicht weiter eingrenzen, ob der Mainline-7.3-Kernel bereits vor/während `head.S`/`setup_arch` hängenbleibt (z. B. `boot_img_hdr_v4`-Ladeadresse/`Image`-Layout vs. ABL-Erwartung, `arm64`-MMU/EL2-Handoff) oder ob er in `initcall`s panikt bzw. ohne USB-Enumeration hängenbleibt.
 - **Nötig für den nächsten Fortschritt:** (1) Tasten-Recovery in Fastboot (`18d1:d00d`) + Display-Foto (ob `test8` mit gebundenem `dispcc` Text auf dem Panel gezeigt hat), (2) serielles UART-Log über `ttyMSM0` (`gpio26`/`gpio27` @ 115200n8) oder ein gezielter ABL-Handoff-Check (Stock-`boot_a_A12` gegen `t3_mainline.dtb` bzw. minimaler ASM/Early-Boot-Framebuffer-Marker vor `start_kernel`).
 
+---
+
+## 25. `test9` Selbst-Recovery (Cmdline, Panic-/Lockup-Config, DTB-Watchdog, EDL-Status, cont20, 2026-12-08)
+
+### 25.1 Cmdline & Rebuild von `out/dist/boot-image.img`
+
+- **`build-gt2pro.sh` & Defconfig**: `DEFAULT_CMDLINE` in [`build-gt2pro.sh`](../build-gt2pro.sh#L121) sowie `CONFIG_CMDLINE` in [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha_sm8450_defconfig#L45) um `panic=5 oops=panic` erweitert; alle bestehenden V1-Tokens (`earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr`) bleiben vollständig erhalten.
+- **Gebaute Images (unkomprimierter Kernel)**:
+  - `out/dist/Image`: `20,695,048` B, `sha256: 90fd062cfc0a77db8b2d056b5acaae1fbc55f8b9fbe5d224edcf9b65f926027c`.
+  - `out/dist/boot-image.img`: `21,737,472` B, `sha256: f9cccdc2956a3c5246ec59b27a65107a00a08a7898a89779a7a39629cbb6b63c` (gebaut via `DIST_DIR=/tmp/dist-test9 ./build-gt2pro.sh`, altes `out/dist/boot.img` unverändert belassen).
+- **Binäre Header-v4-Prüfung (`out/dist/boot-image.img`)**:
+  - `magic = b'ANDROID!'`, `header_version@40 = 4`, `header_size@20 = 1584`, `os_version = 0`, `kernel_size@8 = 20695048` (byte-identisch zu `out/dist/Image` ab Offset `4096`), `ramdisk_size@12 = 1034649`.
+  - `cmdline@44`: `earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr panic=5 oops=panic`.
+
+### 25.2 Kernel-Config (`omnipha_sm8450_defconfig` / `out/.config`)
+
+In [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha_sm8450_defconfig#L788-L794) ergänzt und nach `olddefconfig` in `out/.config` verifiziert:
+
+- `CONFIG_SOFTLOCKUP_DETECTOR=y`
+- `CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=1` *(in Linux 7.3 [`lib/Kconfig.debug`](../lib/Kconfig.debug#L1107-L1118) als `int` definiert — `1` aktiviert Panic beim 1. Softlockup; `=y` wäre für `int` ungültig)*
+- `CONFIG_DETECT_HUNG_TASK=y` (`CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=120`)
+- `CONFIG_BOOTPARAM_HUNG_TASK_PANIC=1` *(in [`lib/Kconfig.debug`](../lib/Kconfig.debug#L1257-L1272) ebenfalls `int` — `1` aktiviert Panic ab 1 Hung Task)*
+- `CONFIG_PANIC_TIMEOUT=5` *(ergänzend zu `panic=5` auf der Cmdline)*
+- `CONFIG_PANIC_ON_OOPS=y` — **Entscheidung & Begründung**: Obwohl `oops=panic` auf der Cmdline über `early_param("oops", oops_setup)` ([`kernel/panic.c`](../kernel/panic.c#L1239-L1247)) `panic_on_oops = 1` setzt, initialisiert `CONFIG_PANIC_ON_OOPS=y` `int panic_on_oops = IS_ENABLED(CONFIG_PANIC_ON_OOPS)` ([`kernel/panic.c`](../kernel/panic.c#L58)) bereits ab Instruktion 0 vor `parse_early_param()` und unabhängig von etwaiger Cmdline-Trunkierung durch den Bootloader. Auf einem Headless-Bringup-Zielgerät ohne aktive Konsole wird damit auch ein früher Oops in `init`/Kernel-Threads/Probes sofort in einen Panic mit `panic=5` → `emergency_restart()` überführt, statt dass der Task stirbt und das Gerät stumm hängenbleibt.
+- Watchdog- & SCM-Einstellungen in `out/.config`: `CONFIG_QCOM_WDT=y`, `CONFIG_WATCHDOG_CORE=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y`, `CONFIG_WATCHDOG_OPEN_TIMEOUT=0`. In [`drivers/firmware/qcom/qcom_scm.c`](../drivers/firmware/qcom/qcom_scm.c#L41) steht `static u32 download_mode;` auf `0` (`QCOM_DLOAD_NODUMP`), sodass `qcom_scm_probe()` ([L2917](../drivers/firmware/qcom/qcom_scm.c#L2917), [L2922-L2923](../drivers/firmware/qcom/qcom_scm.c#L2922-L2923)) mit `qcom,dload-mode = <0x02 0x13000>` (`syscon@1fc0000` + `0x13000`) Download-Mode und SDI abschaltet — ein Panic-/Watchdog-Reset bootet regulär neu, statt im EDL-/Dload-Modus zu verharren.
+
+### 25.3 DTB-Watchdog-Knoten (`out/dist/test9/vendor_boot-test9.img`)
+
+- **SM8450-APCS-Layout & Treiber-Abgleich**:
+  - Anders als SM8150/SM8250 (`watchdog@17c10000` vor `timer@17c20000`) liegt das APSS-Watchdog-Fenster ab SM8450 (Waipio) bei **`0x17410000`** (`0x1000` B) zwischen `qcom,rimps@17400000` (`0x17400000`) und `timer@17420000` (`0x17420000`), belegt durch [`arch/arm64/boot/dts/qcom/sm8450.dtsi`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L5083-L5109), [`pineapple-debug.dtsi`](../../android_kernel_qcom_sm8450-devicetrees/qcom/pineapple-debug.dtsi#L4123) (`<DCC_READ 0x17410000 6 0>` = 6 Register `0x00..0x14`), [`ravelin.dtsi`](../../android_kernel_qcom_sm8450-devicetrees/qcom/ravelin.dtsi#L487-L492) (`reg = <0x17410000 0x1000>`) und das gleiche APSS-Schema in [`hamoa.dtsi`](../arch/arm64/boot/dts/qcom/hamoa.dtsi#L8560-L8566).
+  - [`drivers/watchdog/qcom-wdt.c`](../drivers/watchdog/qcom-wdt.c#L34-L40) `reg_offset_data_kpss` (`WDT_RST=0x4`, `WDT_EN=0x8`, `WDT_STS=0xC`, `WDT_BARK_TIME=0x10`, `WDT_BITE_TIME=0x14`) und [`match_data_kpss`](../drivers/watchdog/qcom-wdt.c#L205-L209) (`pretimeout = true`, `max_tick_count = 0xFFFFFU`) binden über `"qcom,kpss-wdt"` ([L391](../drivers/watchdog/qcom-wdt.c#L391)). Vorhandensein von `"qcom,kpss-wdt"` im DTB verhindert zudem gemäß [`qcom_scm_gunyah_wdt_init()`](../drivers/firmware/qcom/qcom_scm.c#L2506-L2526) eine konkurrierende `gunyah-wdt`-Registrierung; `qcom_wdt_probe()` übernimmt einen vom Bootloader laufenden WDT via `WDOG_HW_RUNNING` ([`qcom-wdt.c`](../drivers/watchdog/qcom-wdt.c#L348-L351)) und registriert `qcom_wdt_restart()` (128 ms Bite) als Kernel-Restart-Handler.
+- **Aufbau & Offline-Verifikation (`out/dist/test9/`)**:
+  - Basis `out/dist/test3/t3_mainline.dts` (vom ABL in `test3`/`test8` akzeptierte Stock-`dtb0`-Adaption); in `/soc` (`#address-cells = <0x01>`, `#size-cells = <0x01>`, `interrupt-parent = <0x01>`) vor `qcom,rimps@17400000` ergänzt (`out/dist/test9/t9_mainline.dts`):
+    `watchdog@17410000 { compatible = "qcom,apss-wdt-sm8450", "qcom,kpss-wdt"; reg = <0x17410000 0x1000>; clocks = <0x20>; interrupts = <0x00 0x00 0x01>; timeout-sec = <0x1e>; };`
+    (`0x20` = `sleep_clk` @ `32000` Hz → `max_timeout = 0xFFFFFU / 32000 = 32` s; GIC SPI 0 `IRQ_TYPE_EDGE_RISING`, GIC-seitig auf Stock-`dtb0` unbelegt).
+  - `dtc -@ -I dts -O dtb` → `out/dist/test9/t9_mainline_raw.dtb` (`463,072` B), via [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) in-place in Stock `vendor_boot_a_A12.img` auf `493,518` B gepaddet (`sha256: 9cf2c40b3120ab8105518fd2c0f59efd4db25e4618fb85e3f04c747f97e60706`) + Stock-Tail `[14602240..201326592)` → `out/dist/test9/vendor_boot-test9.img` (`201,326,592` B, `sha256: a8183d77558ece70a91b6bf5e2578894283516914205f2fdb01307281cc6ae9b`).
+  - **Byte-Diff & Overlay-Check**: `350,426` abweichende Bytes strikt innerhalb `[12619790..13113292]` (`outside_dtb0 = 0`); `unpack_bootimg` bestätigt alle 4 FDTs `[(0, 493518), (493518, 493086), (986604, 493118), (1479722, 493114)]`; `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb` liefert `rc=0` auf `t9_mainline_raw.dtb` (`t9_mainline_merged.dtb`) und eingebettetem `t9_emb.dtb` (`t9_emb_merged.dtb`); `fdtget` bestätigt vor und nach Overlay `qcom,apss-wdt-sm8450 qcom,kpss-wdt`, `17410000 1000`, `20`, `0 0 1`, `30`, `stdout-path = "framebuffer0"` und `simple-framebuffer`.
+
+### 25.4 10-Minuten-Messung & EDL-Status (Blockiert — kein Fastboot-Gerät)
+
+- **Geräte- & Prozessprüfung (`2026-12-08T08:46Z`)**: `pgrep -a -x fastboot` leer; `lsusb`, `timeout 10 fastboot devices` und `timeout 10 adb devices` zeigen **kein Gerät** (`18d1:d00d` / `b45e5986` nicht vorhanden; Gerät nach `test8` `DEAD` weiterhin offline, Owner-Tasten-Recovery ausstehend). **Kein Flash ausgeführt.**
+- **Offen bis Fastboot-Recovery**: (1) 10-Minuten-USB-Messung von `test9` (`boot-image.img` + `vendor_boot-test9.img`), (2) `fastboot -s b45e5986 reboot-edl` (ohne Flash).
+- **EDL-Automatisierungslücke**: EDL `05c6:9008` (`QUSB_BULK_CID:0432_SN:B45E5986`, `ttyUSB0`) wurde auf diesem Gerät bereits früher gemessen, jedoch ist `/home/gregor/github_repos/edl/Loaders/` leer (`0` Programmer) — ohne signierten SM8450/ferrari-Firehose-Loader bleibt ein automatisiertes EDL-Flashing/-Recovery blockiert.
+- **Status**: `PACKAGE_BLOCKED #10 test9_needs_fastboot_recovery no_fastboot_device_owner_key_combo_pending`.
+
 
 
 
