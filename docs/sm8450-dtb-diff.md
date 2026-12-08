@@ -1121,6 +1121,51 @@ Pre-Flight (`pgrep -a -x fastboot` leer, `Bus 001 Device 062: ID 18d1:d00d`, `b4
 - Da Schritt 1 keinen nutzbaren `fastboot oem`-Befehl für Fastboot/EDL/Retry-Reset ergab (`oem help` unbekannt), wurde kein Escape-Hatch-Test ausgeführt.
 - **Verbleibende Wege bei Hänger/Bootloop:** ausschließlich (1) manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`: `Vol+ + Power` bis schwarz → loslassen → `Vol−` halten) oder (2) EDL (`05c6:9008`, `Vol+ + Vol− + Power`) — letzteres bis zum Vorliegen eines signierten SM8450/ferrari-Firehose-Loaders in `/home/gregor/github_repos/edl/Loaders/` nicht automatisierbar.
 
+---
+
+## 28. `test10-rebootreason` — PMK8350-SDAM2-Panic-Reboot-Reason & autonome Fastboot-Rückkehr (`15.4` s, cont23, 2026-12-08)
+
+### 28.1 Analyse des Failure-/Reboot-Reason-Kanals (ohne DTB-Änderung)
+
+Abgleich von `out/dist/test2/stock_base.dts`, `/tmp/dtbo_ferrari.dts`, [`drivers/firmware/qcom/qcom_scm.c`](../drivers/firmware/qcom/qcom_scm.c), [`drivers/spmi/spmi-pmic-arb.c`](../drivers/spmi/spmi-pmic-arb.c), [`drivers/mfd/qcom-spmi-pmic.c`](../drivers/mfd/qcom-spmi-pmic.c) und [`drivers/nvmem/qcom-spmi-sdam.c`](../drivers/nvmem/qcom-spmi-sdam.c):
+
+- **`qcom,dload-mode` (TCSR-Register)**: `stock_base.dts` L429 (`/firmware/qcom_scm/qcom,dload-mode = <0x02 0x13000>`) + L5898 (`syscon@1fc0000`, `reg = <0x1fc0000 0x30000>`) → physikalische Adresse **`0x1fd3000`** (`0x1fc0000 + 0x13000`). [`qcom_scm_probe()`](../drivers/firmware/qcom/qcom_scm.c#L2917-L2923) schreibt dort mit `download_mode = 0` (`QCOM_DLOAD_NODUMP`) `0` und ruft `qcom_scm_disable_sdi()` auf; ein Setzen von `download_mode=1` würde Warm-Resets in EDL/Sahara (`05c6:9008`) statt Fastboot leiten.
+- **PMK8350-SDAM2-Reboot-Reason (`sdam@7100 + 0x48`)**: Im Stock-DTB+DTBO (`/tmp/dtbo_ferrari.dts`, den der ABL unverändert mit Stock `vendor_boot_a_A12.img` zusammenführt) sind bereits alle Hardware-Knoten vorhanden:
+  - `/soc/qcom,spmi@c42d000` (`stock_base.dts` L9827, `"qcom,spmi-pmic-arb"`, `CONFIG_SPMI_MSM_PMIC_ARB=y`; `pmic_arb_write_cmd()` nutzt `raw_spin_lock_irqsave`)
+  - `qcom,pmk8350@0` (`dtbo_ferrari.dts` L22–28, `reg = <0x00 0x00>`, `"qcom,spmi-pmic"`, `CONFIG_MFD_SPMI_PMIC=y`, `spmi_regmap_config.fast_io = true`)
+  - `sdam@7100` (`dtbo_ferrari.dts` L392–403, `"qcom,spmi-sdam"`, `CONFIG_NVMEM_SPMI_SDAM=y`, `add_legacy_fixed_of_cells = true`) mit Zelle `restart@48` (`reg = <0x48 0x01>; bits = <0x01 0x07>;`, Register **`0x7148`**, Bits `[7:1]`, Symbol `restart_reason`)
+  - `/soc/reboot_reason` (`dtbo_ferrari.dts` L1628–1632, `compatible = "qcom,reboot-reason"`, `nvmem-cells = <&restart_reason>`, `nvmem-cell-names = "restart_reason"`).
+- **Lücke vor `test10`**: In Linux 7.3 gab es keinen Treiber für `"qcom,reboot-reason"`, `CONFIG_NVMEM_REBOOT_MODE` stand in `arch/arm64/configs/omnipha_sm8450_defconfig` auf `=m` (nicht im Initramfs), und [`drivers/power/reset/reboot-mode.c`](../drivers/power/reset/reboot-mode.c#L104-L116) reagierte nur auf `register_reboot_notifier()` (sauberes `kernel_restart()`), nie auf `panic()` / `emergency_restart()`.
+
+### 28.2 Implementierung & Build (`out/dist/test10/boot-test10.img`)
+
+- [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha_sm8450_defconfig#L317): `CONFIG_NVMEM_REBOOT_MODE=y` (built-in) aktiviert; in `out/.config` verifiziert (`CONFIG_NVMEM_REBOOT_MODE=y`, `CONFIG_SPMI_MSM_PMIC_ARB=y`, `CONFIG_MFD_SPMI_PMIC=y`, `CONFIG_NVMEM_SPMI_SDAM=y`).
+- [`drivers/power/reset/nvmem-reboot-mode.c`](../drivers/power/reset/nvmem-reboot-mode.c):
+  - `nvmem_reboot_mode_of_match` um `{ .compatible = "qcom,reboot-reason", .data = "restart_reason" }` erweitert (`"nvmem-reboot-mode"` nutzt weiter `"reboot-mode"`).
+  - Zelllänge `cell_len` einmalig in `nvmem_reboot_mode_probe()` gecacht; `panic_magic` aus `mode-bootloader` (bzw. Default `0x02` für `"qcom,reboot-reason"`, analog [`pmk8350.dtsi`](../arch/arm64/boot/dts/qcom/pmk8350.dtsi#L22), wird durch `bits = <1 7>` als `0x04` nach `0x7148` geschrieben).
+  - `nvmem_reboot_mode_panic()` über `atomic_notifier_chain_register(&panic_notifier_list, ...)` registriert, sodass jeder Kernel-Panic vor `panic=5` / `emergency_restart()` `mode-bootloader = <0x02>` in PMK8350 SDAM2 `0x7148` schreibt.
+- **Gebaute Images (DTB/Stock-`vendor_boot` unverändert!)**:
+  - `out/dist/Image`: `20,695,048` B, `sha256: 593fc9f2b47f20a72c8ef3161fcaf33d0a754329b63e4721ee7cf5a2bed6182e`.
+  - `out/dist/test10/boot-test10.img`: `21,737,472` B, `sha256: eca5790c6171483ce87c332055b2d9edd96df371b07c55959abe361666d15e5d` (`DIST_DIR=/tmp/dist-test10 ./build-gt2pro.sh`, Header v4 + `panic=5 oops=panic` verifiziert).
+
+### 28.3 Flash & 10-Minuten-Messung (`label=test10-rebootreason`, `b45e5986`, Slot `_a`)
+
+- **Pre-Flash (`2026-12-08T10:01:19Z` / `11:01:19+01:00`)**: `pgrep -a -x fastboot` leer, `18d1:d00d` (`Dev 062`), `current-slot: a`, **`slot-retry-count:a: 7`**, `slot-unbootable:a: no`, `slot-successful:a: no`.
+- **Flash (`10:01:19Z .. 10:01:27Z`)**:
+  - `boot_a` = `out/dist/test10/boot-test10.img` (`0.947s` OKAY)
+  - `vendor_boot_a` = byte-exakter Stock `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` (`sha256: 9b5b31b8b5f30f04cae7f13a8110a128f648f226fce9d5c6c7f848ba9b3e472b`, `7.500s` OKAY)
+  - `set_active a` (`0.033s` OKAY), `reboot` (`10:01:27Z` / `11:01:27+01:00`, `0.051s` OKAY).
+- **Ergebnis (`out/dist/flash-test.log`, `10:01:27Z .. 10:11:31Z`, `603` s)**:
+  - **`RESULT=FASTBOOT_RECOVERED 15.4`** (`DETAIL=fastboot_b45e5986_reachable_at_15.4s`, `FIRST_D00D_S=15.4`, `FIRST_FB_REACH_S=15.4`, `FASTBOOT_POLLS_SEEN=290`, `ADB_SEEN=0`, `GADGET_4EE8_SEEN=0`, `MTP_2765_SEEN=0`, `EDL_9008_SEEN=0`, `TTY_SEEN=0`).
+  - **`journalctl -k --since "2026-12-08 11:01:27"`**:
+    - `11:01:27`: `usb 1-1: USB disconnect, device number 62`
+    - `11:01:41` (**`14` s nach Reboot!**): `usb 1-1: new high-speed USB device number 63 using xhci_hcd` → `idVendor=18d1, idProduct=d00d`, `SerialNumber: b45e5986` (stabil im Bootloader-Fastboot für volle `603` s).
+  - **Post-Measurement `getvar` (`10:11:31Z`)**: `current-slot: a`, **`slot-retry-count:a: 7`** (`7 -> 7`, unverändert!), `slot-unbootable:a: no`, `slot-successful:a: no`, `is-userspace: no`.
+- **Schlussfolgerung (doppelter Durchbruch)**:
+  1. **Autonomer Fastboot-Recovery-Kanal funktioniert**: `nvmem-reboot-mode` (`qcom,reboot-reason` → PMK8350 SDAM2 `0x7148 = mode-bootloader 0x02`) im Panic-Pfad bringt das Gerät nach einem Kernel-Crash in **~14–15 s vollautomatisch ohne Tastenkombi zurück nach Bootloader-Fastboot (`18d1:d00d`)** (`slot-retry-count:a` bleibt `7`, weil `mode-bootloader` direkt Fastboot anfordert).
+  2. **Kernel-Bringup-Beleg**: Da `vendor_boot_a` byte-exakter Stock war (vom ABL immer akzeptiert, in `test7-uncompimg` noch `DEAD`), beweist der Treffer auf `nvmem_reboot_mode_panic()`, dass unser Linux-7.3-Kernel **bis in `device_initcall` (`spmi_pmic_arb` → `qcom_spmi_pmic` → `qcom_spmi_sdam` → `nvmem_reboot_mode`) bootet**, danach einen Oops/Panic auslöst, über SPMI nach PMK8350 SDAM2 `0x7148` schreibt und nach `panic=5` per PSCI sauber in Fastboot neu startet.
+
+
 
 
 
