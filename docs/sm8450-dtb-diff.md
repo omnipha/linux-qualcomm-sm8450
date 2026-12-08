@@ -1080,6 +1080,48 @@ In [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha
 - **Folgerung für den Early-Death**: Auch mit `CONFIG_PANIC_ON_OOPS=y`, `CONFIG_PANIC_TIMEOUT=5`, `panic=5 oops=panic`, Softlockup-/Hung-Task-Panic (`=1`) und `/soc/watchdog@17410000` (`qcom,apss-wdt-sm8450`, `qcom,kpss-wdt`, `timeout-sec = 30`) erfolgt innerhalb von `604` s weder ein Reboot noch eine Fastboot-Rückkehr. Der Hänger/Absturz liegt damit vor dem `qcom_wdt`-Probe und bevor Linux-Panic-/Lockup-Handler greifen (und ohne aktiv weiterlaufenden ABL-Watchdog).
 - **Status & nächste manuelle Aktion**: `PACKAGE_BLOCKED #10 test9_dead_604s_needs_button_recovery` — erneute Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) durch den Owner nötig (danach optional `fastboot -s b45e5986 reboot-edl` ohne Flash testen sowie serielles `ttyMSM0`-UART-Log oder Display-Foto/Early-Boot-Marker erfassen).
 
+---
+
+## 27. Warum kein automatischer Fastboot-Fallback nach Fehlboot? — ABL-Probe, Retry-Mechanismus & Fix-Design (cont22, 2026-12-08)
+
+### 27.1 Read-Only ABL-Probe (`out/dist/test10/abl-probe.txt`, `b45e5986`)
+
+Pre-Flight (`pgrep -a -x fastboot` leer, `Bus 001 Device 062: ID 18d1:d00d`, `b45e5986 fastboot`), reine Lese-Probes (`2026-12-08T09:47:26Z`):
+
+- **`fastboot -s b45e5986 getvar all` (`rc=0`)**:
+  - `kernel:uefi`, `product:taro`, `serialno:b45e5986`, `unlocked:yes`, `secure:yes`, `is-userspace:no`, `slot-count:2`, `current-slot:a`, `has-slot:boot:yes`
+  - **`slot-retry-count:a:7`**, **`slot-unbootable:a:no`**, **`slot-successful:a:no`**
+  - **`slot-retry-count:b:0`**, **`slot-unbootable:b:yes`**, **`slot-successful:b:no`**
+  - `partition-size:boot(_a): 0xC000000`, `partition-type:boot(_a): raw`
+- **`fastboot -s b45e5986 oem help` (`rc=1`)**: `FAILED (remote: 'unknown command')`.
+- **`fastboot -s b45e5986 oem device-info` (`rc=0`)**: `Verity mode: true`, `Device unlocked: true`, `Device critical unlocked: false`, `Charger screen enabled: false` (`OKAY`).
+- **`fastboot -s b45e5986 getvar unlock` (`rc=0`)**: `FAILED (remote: 'GetVar Variable Not found')` (Variable heißt `unlocked`, Wert `yes`).
+- **Probe-Ergebnis**: Es existiert **kein** `fastboot oem`-Befehl zum Setzen von `slot-retry-count` oder zum Erzwingen von Fastboot/Recovery/EDL; `oem help` ist unbekannt, `oem device-info` ist rein lesend.
+
+### 27.2 Befund zum ABL-Retry-Mechanismus (warum keine automatische Fastboot-Rückkehr erfolgt)
+
+1. **Keine ABL-/XBL-Quellen oder -Dokumentation im Kernel-Tree**:
+   - `find` über den Tree (`*abl*`, `*aboot*`, `*xbl*`, `Documentation/`, `docs/`) bestätigt explizit: Qualcomm UEFI ABL (`abl_a`, `kernel:uefi`) und XBL (`xbl_a`) sind geschlossene Bootloader-Partitionen außerhalb von `linux-7.3`; es gibt im Tree **keine** ABL-Dokumentation zur `slot-retry-count`-Logik.
+2. **Empirischer Beleg aus `test9` (~2-s-Reboot-Zyklus vs. `slot-retry-count:a = 7`)**:
+   - Gegenüber `test8` (hing stumm am realme-Logo) meldete der Owner bei `test9` **wiederholte Reboots im ~2-s-Zyklus** — `test9` durchlief also hunderte Male ABL → Kernel → Reset innerhalb von `604` s, ohne dass zwischenzeitlich `fastboot set_active a` aufgerufen wurde (Rückkehr erst per Owner-Tastenkombi).
+   - Trotzdem zeigt die Probe unmittelbar danach **`slot-retry-count:a: 7`** und **`slot-unbootable:a: no`** (unverändert gegenüber Pre-Flash!).
+   - Da Slot `_b` bereits `slot-retry-count:b: 0` und `slot-unbootable:b: yes` trägt, würde ein Herunterzählen von `_a` auf `0` beide Slots unbootable machen und damit den A/B-Fastboot-Fallback auslösen — **weil diese Oplus-/realme-UEFI-ABL (`unlocked:yes`) den Counter `7` bei diesem Fehlboot-Pfad nicht herunterzählt, versucht sie Slot `_a` endlos neu zu booten statt in Fastboot zu fallen.**
+   - Zudem wird vom Kernel auf dem Crash-/Panic-Pfad kein Bootloader-Reboot-Reason gesetzt (siehe 27.3), sodass jeder Reset wie ein normaler Reboot wieder in Slot `_a` startet.
+
+### 27.3 Offline-Fix-Design & Lückenanalyse je Kandidat
+
+| Kandidat | Verifizierter Code- / DT-Befund | Lücke / Urteil (offline) |
+|---|---|---|
+| **1. PSCI `SYSTEM_RESET2` mit ABL-Reason** | [`drivers/firmware/psci/psci.c`](../drivers/firmware/psci/psci.c#L309-L330): `psci_sys_reset()` ignoriert `void *data` und übergibt bei `REBOOT_WARM`/`REBOOT_SOFT` fest `(0, 0, 0)` (`SYSTEM_WARM_RESET`, `PSCI_1_1_FN_SYSTEM_RESET2`), sonst `PSCI_0_2_FN_SYSTEM_RESET`. [`arch/arm64/kernel/psci.c`](../arch/arm64/kernel/psci.c) enthält nur CPU-Ops. [`include/uapi/linux/psci.h`](../include/uapi/linux/psci.h#L101-L103) definiert keine Vendor-Cookies. `out/.config`: `CONFIG_ARM_PSCI_FW=y` (kein `CONFIG_ARM_PSCI_RESET`, Registrierung in `psci_0_2_set_functions()` L682). | **Dokumentierte Lücke**: Keine ABL-Doku und keine Qualcomm/realme-`SYSTEM_RESET2`-Vendor-Reason-Konstanten im Tree. Zudem nutzt Qualcomm SM8450 dafür nicht PSCI-Cookies, sondern PMIC-SDAM (`nvmem-reboot-mode`). |
+| **2. `qcom_scm` / `qcom,dload-mode`** | [`drivers/firmware/qcom/qcom_scm.c`](../drivers/firmware/qcom/qcom_scm.c#L41), [L552-577](../drivers/firmware/qcom/qcom_scm.c#L552-L577), [L2056-2080](../drivers/firmware/qcom/qcom_scm.c#L2056-L2080), [L2917-2923](../drivers/firmware/qcom/qcom_scm.c#L2917-L2923): `download_mode` steht auf `0` (`QCOM_DLOAD_NODUMP`), `qcom_scm_probe()` schreibt `0` nach `qcom,dload-mode = <0x02 0x13000>` (`syscon@1fc0000 + 0x13000` = `0x1fd3000`) und ruft `qcom_scm_disable_sdi()` auf. Mit Cmdline `qcom_scm.download_mode=1` bleibt das Bit bei Panic (`qcom_scm_shutdown()` L2951 läuft nur bei sauberem Shutdown) gesetzt. | **Kein Fastboot & keine Automatisierung**: `dload-mode` leitet Warm-Resets (sofern `qcom_scm_probe()` vor dem Crash lief) in Qualcomm **EDL/Sahara (`05c6:9008`)**, nicht nach Fastboot (`18d1:d00d`) und dekrementiert keinen Slot-Counter. Da `/home/gregor/github_repos/edl/Loaders/` leer ist (kein signierter SM8450/ferrari-Firehose-Loader), ist EDL nicht automatisierbar. |
+| **3. PMK8350 SDAM2 `nvmem-reboot-mode` (`mode-bootloader = <0x02>`)** | Upstream [`pmk8350.dtsi`](../arch/arm64/boot/dts/qcom/pmk8350.dtsi#L17-L24), [L87-98](../arch/arm64/boot/dts/qcom/pmk8350.dtsi#L87-L98) und geräteeigenes `/tmp/dtbo_ferrari.dts` (L392-403 `sdam@7100/restart@48`, `bits = <0x01 0x07>`; L1628-1632 `qcom,reboot-reason` — nicht im Mainline-Kernel) zeigen das echte Hardware-Ziel für `mode-bootloader = <0x02>`. | **Nicht direkt bau-/nutzbar ohne SPMI-Nachweis**: `t9_mainline.dts` hat weder `nvmem-reboot-mode` noch PMK8350-SDAM-DT; `out/.config` L2583 hat `CONFIG_NVMEM_REBOOT_MODE=m` (nicht in `out/dist/initramfs.cpio.gz` enthalten); [`reboot-mode.c`](../drivers/power/reset/reboot-mode.c#L104-L116) hängt nur an `register_reboot_notifier()` (sauberes `kernel_restart()`), **nicht** an `panic()`/`emergency_restart()`. Erfordert zuerst Nachweis (UART/Display), dass der Kernel SPMI+SDAM vor dem ~2-s-Reset überhaupt erreicht. |
+
+### 27.4 Schritt 4 — Negativergebnis & verbleibende Recovery-Kanäle
+
+- Da Schritt 1 keinen nutzbaren `fastboot oem`-Befehl für Fastboot/EDL/Retry-Reset ergab (`oem help` unbekannt), wurde kein Escape-Hatch-Test ausgeführt.
+- **Verbleibende Wege bei Hänger/Bootloop:** ausschließlich (1) manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`: `Vol+ + Power` bis schwarz → loslassen → `Vol−` halten) oder (2) EDL (`05c6:9008`, `Vol+ + Vol− + Power`) — letzteres bis zum Vorliegen eines signierten SM8450/ferrari-Firehose-Loaders in `/home/gregor/github_repos/edl/Loaders/` nicht automatisierbar.
+
+
 
 
 
