@@ -816,6 +816,36 @@ Auf Slot `_a` lief durchgehend `boot_a = out/dist/boot.img` (`9,830,400` B, `sha
 - **V1 bestätigt Kernel-Pfad**: Auch mit exakt strukturiertem Stock-`dtb0` und nur geänderten `/chosen/bootargs` wird `vendor_boot-v1.img` vom ABL ohne Fastboot-Fallback akzeptiert und startet unseren Mainline-Kernel, der vor USB-Init im Boot-Pfad stehenbleibt (`DEAD`).
 - **Blocker (`PACKAGE_BLOCKED #10 v1_dead_needs_button_recovery`)**: Vor jedem weiteren Flash sind **(1) ein Foto des Displays** (ob Kernel-Text auf dem Panel sichtbar ist) und **(2) manuelle Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`)** nötig (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol-` halten).
 
+---
+
+## 22. V2-Test (`test5-v2` — V1 + `stdout-path = "framebuffer0"`, cont16, 2026-12-08)
+
+### 22.1 Pre-Flash-Zustand (`b45e5986`, Bootloader-Fastboot)
+
+- `pgrep -a -x fastboot` leer (kein Konkurrent).
+- `fastboot -s b45e5986` Read-Only-Check: `current-slot: a`, `slot-retry-count:a: 7` (`< 8`, `>= 5`), `slot-unbootable:a: no`, `unlocked: yes`, `is-userspace: no`, `product: taro`.
+- Vor dem Flash einmalig `fastboot -s b45e5986 set_active a` (`0.032s` OKAY), `slot-retry-count:a` blieb `7`.
+
+### 22.2 Aufbau & Offline-Verifikation (`out/dist/test5/`)
+
+- Basis `out/dist/test5/v1.dts` (strukturell exaktes Stock-`dtb0`, V1-`bootargs` unverändert); ausschließlich `/chosen/stdout-path` von `"/soc/qcom,qup_uart@99c000:115200n8"` auf `"framebuffer0"` geändert (`out/dist/test5/v2.dts`).
+- `dtc -@ -I dts -O dtb` (`rc=0`) → `out/dist/test5/v2_raw.dtb` (`493,280` B, `sha256: 24fbf3b9ef4ac546fe871ceff2c4745302ee50b023dce6bf35d140660f7258ad`).
+- Per [`tools/mkvendorboot_dtb_inplace.py`](../tools/mkvendorboot_dtb_inplace.py) auf `493,518` B in-place in `/home/gregor/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img` eingesetzt (`out/dist/test5/vendor_boot-v2.part`, `14,602,240` B, `sha256: f1581d03fa88f1341e986fc8c8f555367804cf108286aacdc699c779c6dc7fb4`) + Stock-Tail `[14602240..201326592)` → `out/dist/test5/vendor_boot-v2.img` (`201,326,592` B, `sha256: d08e839f225cca4ff9aeefee6ca1a600e86ecee7e98c27449b9d429a93e234e8`).
+- Eingebettetes `out/dist/test5/v2_emb.dtb`: `493,518` B, `sha256: 72b00bdb53f7bc267a28e4f934090c100f3983fc7924a3f8faab66113330b7f1`.
+- Byte-Diff gegen Stock `vendor_boot_a_A12.img` und gegen Stock-`dtb0` (`out/dist/dtb0-stock.bin`): `349,611` Bytes, ausschließlich in `[12619790..13113292]` (strikt innerhalb `dtb0`-Fenster `[12619776..13113294)`).
+- `fdtoverlay` gegen `/tmp/dtbo_ferrari.dtb`: **`rc=0`** auf `v2_raw.dtb` (`v2_raw_merged.dtb`) und eingebettetem `v2_emb.dtb` (`v2_emb_merged.dtb`); `fdtget` bestätigt `/chosen/stdout-path == "framebuffer0"` vor und nach Overlay-Merge.
+
+### 22.3 Hardware-Flash & 120-s-Messung (`b45e5986`, Slot `_a`, `label=test5-v2`)
+
+- Flash (`01:58:25Z .. 01:58:33Z`): `boot_a` = `out/dist/boot.img` (`9,830,400` B, `sha256: 80354e7c45f951cd3dfe2397038624410d36be31019f23d4574d30905c36ebea`, `0.509s` OKAY), `vendor_boot_a` = `out/dist/test5/vendor_boot-v2.img` (`7.361s` OKAY), `set_active a` (`0.032s` OKAY), `reboot` (`0.051s` OKAY, `REBOOT_TS=2026-12-08T01:58:33Z`).
+- **Ergebnis (`01:58:33Z .. 02:00:33Z`, 120 s)**: **`RESULT=DEAD`** (`DETAIL=timeout_120s`, `ELAPSED_S=120`, `FIRST_FB_S=None`, `FASTBOOT_SEEN=0`, `ADB_SEEN=0`, `GADGET_SEEN=0`, `TTY_SEEN=0`, `QCOM_SEEN=0`). `journalctl -k`: `Dez 08 02:58:32 vmware007 kernel: usb 1-1: USB disconnect, device number 57`, danach keine USB-Re-Enumeration. Rohlog in `out/dist/flash-test.log`.
+
+### 22.4 Bewertung & aktueller Blocker
+
+- **ABL-Akzeptanz bestätigt**: Auch mit `stdout-path = "framebuffer0"` + V1-`bootargs` im in-place Stock-`dtb0` kein Fastboot-Fallback (< 15 s) — ABL akzeptiert V2 und springt in den Kernel-Pfad, der erneut vor USB-Init hängenbleibt (`DEAD`).
+- **Blocker (`PACKAGE_BLOCKED #10 v2_dead_needs_display_photo`)**: Display-Foto vom Owner erforderlich (ist mit V2 Framebuffer-Text sichtbar?) sowie Tasten-Recovery vor dem nächsten Flash (`Vol+ + Power` bis schwarz, loslassen, sofort `Vol-` halten).
+- **Nächste Hypothese (abhängig vom Display-Foto)**: Falls das Display weiter nur das realme-Logo zeigt, fehlt in Stock-`dtb0` der `/chosen/framebuffer` (`simple-framebuffer`)-Knoten (und im Base-`dtb0` `splash_region`, das erst `dtbo_ferrari` `fragment@99` ohne `no-map` injiziert), sodass `stdout-path = "framebuffer0"` allein kein `simpledrm`/`fbcon` binden kann → nächster Schritt V3 (`/chosen/framebuffer@b8000000` mit Clocks/Power-Domain auf Stock-`dtb0`). Falls Text sichtbar ist, liefert das Foto direkt die Abbruchstelle im Kernel-Boot.
+
 
 
 
