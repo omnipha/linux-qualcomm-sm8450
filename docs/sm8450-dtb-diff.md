@@ -1376,3 +1376,29 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
 - **Offener Prüfpunkt & Folgevorschlag:**
   - Ob der Owner während `16:28..16:38 CET` sowohl `=== TEST18 PROBE SUMMARY ===` (`17a00000.rsc`/`cmd-db`-Ursache) als auch den `sysrq c`-Panic-Backtrace auf `"gt2fb"` fotografiert hat, steht für die nächste Auswertung noch aus.
   - Sobald das Backtrace-Foto bestätigt ist: Folgelauf (noch nicht geflasht) mit identischem Kernel/`initramfs-test18.cpio.lz4` und verkürztem **`panic=60 oops=panic panic_on_no_udc=1`** (~`85 s` Gesamtzyklus statt `626 s`) für zügigere Debug-Iterationen.
+- **Addendum cont31a — Owner-Foto `16:31:58` (`input-da546fd4-f843-4f1d-aba0-2a8823b24398.jpg`, Konsole `0xb8000000`):**
+  - **Transkription des Panic-Backtraces (obere 2/3 weiß auf schwarz, unteres Drittel Rot/Schachbrett/Grün aktiv):**
+    ```text
+    [   17.386713] initramfs: panic_on_no_udc=1 set; triggering sysrq c
+    [   17.396118] sysrq: trigger a crash
+    [   17.396125] Kernel panic - not syncing: sysrq triggered crash
+    [   17.396169] CPU: 0 PID: 1 Comm: init tainted: [S]CPU_OUT_OF_SPEC, [U]=WARN
+    [   17.396202] Hardware name: Qualcomm Technologies, Inc. Unicorn MTP (DT)
+    [   17.3968xx] Call trace:
+      show_stack+0x14/0x7c (C)
+      dump_stack+0x2c/0x38
+      dump_stack_lvl+0x30/0x64
+      panic+0x354/0x390
+      ksysrq+0x120/0x138
+      proc_syscall_write+0x10/0xf0
+      vfs_write+0x150/0x43c
+      __arm64_sys_write+0x18/0x20
+    [   17.397627] CPU Features: 0x1,00000200,00780020,38100aa2,00000000
+    [   17.397958] Memory Limit: none
+    [   17.397994] Rebooting in 600 seconds...
+    ```
+  - **Damit vollständig belegt:**
+    1. `gt2pro_fbconsole` überlebt den `panic()` (`oops_in_progress`-Guard wirkt): der vollständige Call Trace steht lesbar auf dem Panel bei gleichzeitiger Farbmuster-Ausgabe im unteren Drittel.
+    2. `panic_on_no_udc=1` + `echo c > /proc/sysrq-trigger` löst exakt nach dem `5 + 12` s Initramfs-Zyklus bei `17,4` s Kernelzeit den Crash aus.
+    3. `panic=600` hält den Panic-Trace `600` s auf dem Display (`16:31:58` fotografiert), gefolgt vom gemessenen autonomen Fastboot-Return bei **`16:38:04–05 CET` (`626 s` Gesamtzeit, `Dev 082`, `slot-retry-count:a: 7`)**.
+    4. Der vollständige Readback- und Autonomie-Kreis (Bootlog + Panic-Backtrace auf dem Panel + autonomes Fastboot-Recovery ohne USB/ADB/UART) ist etabliert; für schnellere Zyklen bleibt als Folgevorschlag (noch nicht geflasht) die Verkürzung auf `panic=60` (`~85 s` Zyklus).
