@@ -2,10 +2,10 @@
 /*
  * Self-contained early-initcall bitmap console for SM8450 / realme GT 2 Pro.
  *
- * Maps the ABL cont_splash physical buffer at 0xb8000000 (1080x2412, a8r8g8b8,
- * stride 4320) via ioremap_wc(), renders kernel printk output into the upper
- * ~2/3 (y 0..1599, 67x100 chars using 2x scaled 8x8 ASCII font), and keeps the
- * visual pattern in the lower third (y 1608..2411) so both remain verified.
+ * Maps the ABL cont_splash framebuffer from /chosen/framebuffer@b8000000
+ * (fallback 1080x2412, a8r8g8b8, stride 4320) via ioremap_wc(), renders kernel
+ * printk output into the upper region with crisp inter-line spacing, and keeps
+ * a 300 px visual pattern bar in the bottom band.
  */
 
 #define pr_fmt(fmt) "gt2pro_fbconsole: " fmt
@@ -14,23 +14,23 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/minmax.h>
 #include <linux/printk.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 
-#define GT2PRO_FB_PHYS		0xb8000000ULL
-#define GT2PRO_FB_WIDTH		1080U
-#define GT2PRO_FB_HEIGHT	2412U
-#define GT2PRO_FB_STRIDE	(GT2PRO_FB_WIDTH * 4U)
-#define GT2PRO_FB_SIZE		(GT2PRO_FB_STRIDE * GT2PRO_FB_HEIGHT)
+#include "gt2pro_fb_dt.h"
 
 #define FB_SCALE		2U
 #define GLYPH_W			(8U * FB_SCALE)
 #define GLYPH_H			(8U * FB_SCALE)
+#define FB_LINE_GAP		4U
+#define FB_LINE_H		(GLYPH_H + FB_LINE_GAP)
 #define FB_XOFF			4U
-#define FB_COLS			67U	/* 4 + 67 * 16 = 1076 <= 1080 */
-#define FB_ROWS			100U	/* 100 * 16 = 1600 (y 0..1599) */
+#define GT2PRO_FB_MAX_COLS	128U
+#define GT2PRO_FB_MAX_ROWS	128U
 #define FB_SCROLL_ROWS		20U
+#define GT2PRO_BAR_HEIGHT	300U
 
 #define COL_BLACK		0xff000000U
 #define COL_WHITE		0xffffffffU
@@ -39,8 +39,11 @@
 
 static void __iomem *fb_base;
 static DEFINE_RAW_SPINLOCK(fb_lock);
-static char fb_chars[FB_ROWS][FB_COLS];
-static u32 fb_line[GT2PRO_FB_WIDTH];
+static struct gt2pro_fb_geom fb_geom;
+static unsigned int fb_cols;
+static unsigned int fb_rows;
+static char fb_chars[GT2PRO_FB_MAX_ROWS][GT2PRO_FB_MAX_COLS];
+static u32 fb_line[GT2PRO_FB_MAX_ROW_PX];
 static u32 fb_glyph_row[GLYPH_W];
 static unsigned int cur_row;
 static unsigned int cur_col;
@@ -145,37 +148,42 @@ static const u8 font8x8_ascii[95][8] = {
 
 static void fb_write_row(unsigned int y, const u32 *pixels)
 {
-	__iowrite32_copy(fb_base + (size_t)y * GT2PRO_FB_STRIDE,
-			 pixels, GT2PRO_FB_WIDTH);
+	__iowrite32_copy(fb_base + (size_t)y * fb_geom.stride,
+			 pixels, fb_geom.row_pixels);
 }
 
 static void fb_init_layout(void)
 {
 	unsigned int x, y;
+	unsigned int bars_h = (fb_geom.height > 600U) ? GT2PRO_BAR_HEIGHT : (fb_geom.height / 3U);
+	unsigned int text_h = fb_geom.height - bars_h;
+	unsigned int bar_slice = bars_h / 3U;
+	unsigned int checker_start = text_h + bar_slice;
+	unsigned int green_start = text_h + bar_slice * 2U;
 
-	for (x = 0; x < GT2PRO_FB_WIDTH; x++)
+	for (x = 0; x < fb_geom.row_pixels; x++)
 		fb_line[x] = COL_BLACK;
-	for (y = 0; y < 1600; y++)
+	for (y = 0; y < text_h; y++)
 		fb_write_row(y, fb_line);
 
-	for (x = 0; x < GT2PRO_FB_WIDTH; x++)
+	for (x = 0; x < fb_geom.row_pixels; x++)
 		fb_line[x] = COL_RED;
-	for (y = 1600; y < 1736; y++)
+	for (y = text_h; y < checker_start; y++)
 		fb_write_row(y, fb_line);
 
-	for (y = 1736; y < 2056; y++) {
-		if (y == 1736 || (y & 63U) == 0) {
+	for (y = checker_start; y < green_start; y++) {
+		if (y == checker_start || (y & 63U) == 0) {
 			unsigned int py = (y >> 6) & 1U;
 
-			for (x = 0; x < GT2PRO_FB_WIDTH; x++)
+			for (x = 0; x < fb_geom.row_pixels; x++)
 				fb_line[x] = (((x >> 6) & 1U) ^ py) ? COL_WHITE : COL_BLACK;
 		}
 		fb_write_row(y, fb_line);
 	}
 
-	for (x = 0; x < GT2PRO_FB_WIDTH; x++)
+	for (x = 0; x < fb_geom.row_pixels; x++)
 		fb_line[x] = COL_GREEN;
-	for (y = 2056; y < GT2PRO_FB_HEIGHT; y++)
+	for (y = green_start; y < fb_geom.height; y++)
 		fb_write_row(y, fb_line);
 
 	wmb();
@@ -185,7 +193,7 @@ static void fb_draw_char(unsigned int row, unsigned int col, char ch)
 {
 	const u8 *glyph;
 	unsigned int x0 = FB_XOFF + col * GLYPH_W;
-	unsigned int y0 = row * GLYPH_H;
+	unsigned int y0 = row * FB_LINE_H;
 	unsigned int sy, sx;
 
 	if (ch < 0x20 || ch > 0x7e)
@@ -194,8 +202,8 @@ static void fb_draw_char(unsigned int row, unsigned int col, char ch)
 
 	for (sy = 0; sy < 8; sy++) {
 		u8 bits = glyph[sy];
-		size_t off0 = (size_t)(y0 + sy * 2U) * GT2PRO_FB_STRIDE + x0 * 4U;
-		size_t off1 = off0 + GT2PRO_FB_STRIDE;
+		size_t off0 = (size_t)(y0 + sy * 2U) * fb_geom.stride + x0 * 4U;
+		size_t off1 = off0 + fb_geom.stride;
 
 		for (sx = 0; sx < 8; sx++) {
 			u32 px = (bits & (0x80U >> sx)) ? COL_WHITE : COL_BLACK;
@@ -212,12 +220,14 @@ static void fb_redraw_text(void)
 {
 	unsigned int r, c, sy, sx;
 
-	for (r = 0; r < FB_ROWS; r++) {
+	for (r = 0; r < fb_rows; r++) {
+		unsigned int y0 = r * FB_LINE_H;
+
 		for (sy = 0; sy < 8; sy++) {
 			for (sx = 0; sx < FB_XOFF; sx++)
 				fb_line[sx] = COL_BLACK;
 
-			for (c = 0; c < FB_COLS; c++) {
+			for (c = 0; c < fb_cols; c++) {
 				char ch = fb_chars[r][c];
 				u8 bits;
 				unsigned int x = FB_XOFF + c * GLYPH_W;
@@ -233,25 +243,33 @@ static void fb_redraw_text(void)
 				}
 			}
 
-			for (sx = FB_XOFF + FB_COLS * GLYPH_W; sx < GT2PRO_FB_WIDTH; sx++)
+			for (sx = FB_XOFF + fb_cols * GLYPH_W; sx < fb_geom.row_pixels; sx++)
 				fb_line[sx] = COL_BLACK;
 
-			fb_write_row(r * GLYPH_H + sy * 2U, fb_line);
-			fb_write_row(r * GLYPH_H + sy * 2U + 1U, fb_line);
+			fb_write_row(y0 + sy * 2U, fb_line);
+			fb_write_row(y0 + sy * 2U + 1U, fb_line);
 		}
+
+		for (sx = 0; sx < fb_geom.row_pixels; sx++)
+			fb_line[sx] = COL_BLACK;
+		for (sy = GLYPH_H; sy < FB_LINE_H; sy++)
+			fb_write_row(y0 + sy, fb_line);
 	}
 }
 
 static void fb_newline(void)
 {
+	unsigned int scroll = min_t(unsigned int, FB_SCROLL_ROWS, fb_rows / 2U);
+	unsigned int r;
+
 	cur_col = 0;
 	cur_row++;
-	if (cur_row >= FB_ROWS) {
-		memmove(fb_chars[0], fb_chars[FB_SCROLL_ROWS],
-			(FB_ROWS - FB_SCROLL_ROWS) * FB_COLS);
-		memset(fb_chars[FB_ROWS - FB_SCROLL_ROWS], ' ',
-		       FB_SCROLL_ROWS * FB_COLS);
-		cur_row = FB_ROWS - FB_SCROLL_ROWS;
+	if (cur_row >= fb_rows) {
+		for (r = 0; r < fb_rows - scroll; r++)
+			memcpy(fb_chars[r], fb_chars[r + scroll], fb_cols);
+		for (r = fb_rows - scroll; r < fb_rows; r++)
+			memset(fb_chars[r], ' ', fb_cols);
+		cur_row = fb_rows - scroll;
 		fb_redraw_text();
 	}
 }
@@ -282,7 +300,7 @@ static void gt2pro_fbcon_write(struct console *co, const char *s,
 			unsigned int spaces = 4U - (cur_col & 3U);
 
 			while (spaces--) {
-				if (cur_col >= FB_COLS)
+				if (cur_col >= fb_cols)
 					fb_newline();
 				fb_chars[cur_row][cur_col] = ' ';
 				fb_draw_char(cur_row, cur_col, ' ');
@@ -291,7 +309,7 @@ static void gt2pro_fbcon_write(struct console *co, const char *s,
 		} else if (ch >= 0x20) {
 			char out = (ch <= 0x7e) ? ch : '.';
 
-			if (cur_col >= FB_COLS)
+			if (cur_col >= fb_cols)
 				fb_newline();
 			fb_chars[cur_row][cur_col] = out;
 			fb_draw_char(cur_row, cur_col, out);
@@ -314,11 +332,20 @@ static struct console gt2pro_fbcon = {
 static int __init gt2pro_fbconsole_init(void)
 {
 	unsigned long flags;
+	unsigned int bars_h, text_h;
 
-	fb_base = ioremap_wc(GT2PRO_FB_PHYS, GT2PRO_FB_SIZE);
+	gt2pro_fb_read_geom(&fb_geom);
+	bars_h = (fb_geom.height > 600U) ? GT2PRO_BAR_HEIGHT : (fb_geom.height / 3U);
+	text_h = fb_geom.height - bars_h;
+	fb_cols = clamp_t(unsigned int, (fb_geom.row_pixels - FB_XOFF) / GLYPH_W,
+			  1U, GT2PRO_FB_MAX_COLS);
+	fb_rows = clamp_t(unsigned int, text_h / FB_LINE_H,
+			  1U, GT2PRO_FB_MAX_ROWS);
+
+	fb_base = ioremap_wc(fb_geom.phys, fb_geom.size);
 	if (!fb_base) {
-		pr_err("ioremap_wc failed for 0x%llx (%u bytes)\n",
-		       GT2PRO_FB_PHYS, GT2PRO_FB_SIZE);
+		pr_err("ioremap_wc failed for 0x%llx (%zu bytes)\n",
+		       (unsigned long long)fb_geom.phys, fb_geom.size);
 		return -ENOMEM;
 	}
 
@@ -329,10 +356,15 @@ static int __init gt2pro_fbconsole_init(void)
 	fb_init_layout();
 	raw_spin_unlock_irqrestore(&fb_lock, flags);
 
+	printk(KERN_INFO "gt2fb: panel %ux%u stride %u (fmt=%s dt=%d phys=0x%llx cols=%u rows=%u)\n",
+	       fb_geom.width, fb_geom.height, fb_geom.stride, fb_geom.format,
+	       fb_geom.from_dt, (unsigned long long)fb_geom.phys,
+	       fb_cols, fb_rows);
 	register_console(&gt2pro_fbcon);
 	pr_info("registered console %s%d at 0x%llx (%ux%u, %ux%u chars)\n",
-		gt2pro_fbcon.name, gt2pro_fbcon.index, GT2PRO_FB_PHYS,
-		GT2PRO_FB_WIDTH, GT2PRO_FB_HEIGHT, FB_COLS, FB_ROWS);
+		gt2pro_fbcon.name, gt2pro_fbcon.index,
+		(unsigned long long)fb_geom.phys,
+		fb_geom.width, fb_geom.height, fb_cols, fb_rows);
 	return 0;
 }
 early_initcall(gt2pro_fbconsole_init);

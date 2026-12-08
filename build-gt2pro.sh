@@ -503,6 +503,7 @@ if command -v httpd >/dev/null 2>&1; then
 	( cd /run/pstore && exec httpd -p 172.16.42.1:8080 -h . ) 2>/dev/null || true
 fi
 (
+	export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 	cd /run/pstore 2>/dev/null || exit 0
 	while :; do
 		sleep 5
@@ -595,7 +596,9 @@ if [ -n "${debian_url}" ]; then
 				mount --move /proc /mnt/proc 2>/dev/null || true
 				mount --move /sys /mnt/sys 2>/dev/null || true
 				mount --move /dev /mnt/dev 2>/dev/null || true
-				if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
+				if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/kmsg ]; then
+					exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/kmsg 2>&1 || true
+				elif [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
 					exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
 				elif [ -c /mnt/dev/tty0 ]; then
 					exec switch_root /mnt "${target_init}" </mnt/dev/tty0 >/mnt/dev/tty0 2>&1 || true

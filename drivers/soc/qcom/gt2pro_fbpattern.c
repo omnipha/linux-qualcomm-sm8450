@@ -15,11 +15,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 
-#define GT2PRO_FB_PHYS		0xb8000000ULL
-#define GT2PRO_FB_WIDTH		1080U
-#define GT2PRO_FB_HEIGHT	2412U
-#define GT2PRO_FB_STRIDE	(GT2PRO_FB_WIDTH * 4U)
-#define GT2PRO_FB_SIZE		(GT2PRO_FB_STRIDE * GT2PRO_FB_HEIGHT)
+#include "gt2pro_fb_dt.h"
 
 #define GT2PRO_ARGB_RED		0xffff0000U
 #define GT2PRO_ARGB_GREEN	0xff00ff00U
@@ -36,43 +32,48 @@ static void fill_checker_row(u32 *row, u32 width, bool phase)
 
 static int __init gt2pro_fbpattern_init(void)
 {
+	struct gt2pro_fb_geom g;
 	void __iomem *fb;
 	u32 *row;
-	u32 y;
+	u32 y, band1, band2;
 
-	row = kmalloc(GT2PRO_FB_STRIDE, GFP_KERNEL);
+	gt2pro_fb_read_geom(&g);
+	band1 = g.height / 3U;
+	band2 = (g.height * 2U) / 3U;
+
+	row = kmalloc(g.stride, GFP_KERNEL);
 	if (!row)
 		return -ENOMEM;
 
-	fb = ioremap_wc(GT2PRO_FB_PHYS, GT2PRO_FB_SIZE);
+	fb = ioremap_wc(g.phys, g.size);
 	if (!fb) {
-		pr_err("ioremap_wc failed for 0x%llx (%u bytes)\n",
-		       GT2PRO_FB_PHYS, GT2PRO_FB_SIZE);
+		pr_err("ioremap_wc failed for 0x%llx (%zu bytes)\n",
+		       (unsigned long long)g.phys, g.size);
 		kfree(row);
 		return -ENOMEM;
 	}
 
-	memset32(row, GT2PRO_ARGB_RED, GT2PRO_FB_WIDTH);
-	for (y = 0; y < 804; y++)
-		__iowrite32_copy(fb + y * GT2PRO_FB_STRIDE, row, GT2PRO_FB_WIDTH);
+	memset32(row, GT2PRO_ARGB_RED, g.row_pixels);
+	for (y = 0; y < band1; y++)
+		__iowrite32_copy(fb + (size_t)y * g.stride, row, g.row_pixels);
 
-	for (y = 804; y < 1608; y++) {
-		if (y == 804 || (y & 63) == 0)
-			fill_checker_row(row, GT2PRO_FB_WIDTH, (y >> 6) & 1);
-		__iowrite32_copy(fb + y * GT2PRO_FB_STRIDE, row, GT2PRO_FB_WIDTH);
+	for (y = band1; y < band2; y++) {
+		if (y == band1 || (y & 63) == 0)
+			fill_checker_row(row, g.row_pixels, (y >> 6) & 1);
+		__iowrite32_copy(fb + (size_t)y * g.stride, row, g.row_pixels);
 	}
 
-	memset32(row, GT2PRO_ARGB_GREEN, GT2PRO_FB_WIDTH);
-	for (y = 1608; y < GT2PRO_FB_HEIGHT; y++)
-		__iowrite32_copy(fb + y * GT2PRO_FB_STRIDE, row, GT2PRO_FB_WIDTH);
+	memset32(row, GT2PRO_ARGB_GREEN, g.row_pixels);
+	for (y = band2; y < g.height; y++)
+		__iowrite32_copy(fb + (size_t)y * g.stride, row, g.row_pixels);
 
 	wmb();
 	iounmap(fb);
 	kfree(row);
 
-	pr_info("wrote %u bytes pattern at 0x%llx (%ux%u stride=%u)\n",
-		GT2PRO_FB_SIZE, GT2PRO_FB_PHYS,
-		GT2PRO_FB_WIDTH, GT2PRO_FB_HEIGHT, GT2PRO_FB_STRIDE);
+	pr_info("wrote %zu bytes pattern at 0x%llx (%ux%u stride=%u dt=%d)\n",
+		g.size, (unsigned long long)g.phys,
+		g.width, g.height, g.stride, g.from_dt);
 	return 0;
 }
 early_initcall(gt2pro_fbpattern_init);
