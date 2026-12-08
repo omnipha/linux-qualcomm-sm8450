@@ -1402,3 +1402,41 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
     2. `panic_on_no_udc=1` + `echo c > /proc/sysrq-trigger` löst exakt nach dem `5 + 12` s Initramfs-Zyklus bei `17,4` s Kernelzeit den Crash aus.
     3. `panic=600` hält den Panic-Trace `600` s auf dem Display (`16:31:58` fotografiert), gefolgt vom gemessenen autonomen Fastboot-Return bei **`16:38:04–05 CET` (`626 s` Gesamtzeit, `Dev 082`, `slot-retry-count:a: 7`)**.
     4. Der vollständige Readback- und Autonomie-Kreis (Bootlog + Panic-Backtrace auf dem Panel + autonomes Fastboot-Recovery ohne USB/ADB/UART) ist etabliert; für schnellere Zyklen bleibt als Folgevorschlag (noch nicht geflasht) die Verkürzung auf `panic=60` (`~85 s` Zyklus).
+
+- **Addendum zu Sec 34/35 — Owner-Foto `16:24` zu `test17-fbconsole-hold` (`input-7194bfd0-cdd0-42ac-ba5f-aee45cf0e8dc.jpg`):**
+  - Das sichtbare Textfenster beginnt erst bei `t ~ 0.34 s` (`calling ip_auto_config...` / `[    0.344981] Freeing unused kernel memory: 896K`); ein Fehler **vor** `0.33 s` (`apps_rsc`) ist daher in diesem Foto **nicht** sichtbar (und `/init` trat zuvor in die Endlosschleife `/bin/sh </dev/tty0` ein, sodass der geplante `=== TEST17 PROBE SUMMARY ===`-Hook vor `# Never exit PID 1` nicht ausgeführt wurde).
+  - **Wörtliche Schlüsselzeilen aus `input-7194bfd0-cdd0-42ac-ba5f-aee45cf0e8dc.jpg`:**
+    ```text
+    [    0.343685] calling  ip_auto_config+0x0/0x3c0 @ 1
+    [    0.344631] clk: Not disabling unused clocks
+    [    0.344702] pd: genpd: Not disabling unused power domains
+    [    0.344981] Freeing unused kernel memory: 896K
+    [    0.345500] Run /init as init process
+    [    0.352647] initramfs: mounted /proc /sys /dev /dev/pts
+    [    0.353112] initramfs: /sys/fs/pstore empty
+    [    5.375004] initramfs: gadget-setup failed (no UDC or configfs error)
+    [   10.397005] initramfs: /dev/ttyGS0 unavailable; falling back to /dev/tty0 shell
+    [   10.478742] rpmh af20000.rsc: probe with driver rpmh failed with error -22
+    [   10.479016] probe of 100000.clock-controller with driver gcc-sm8450 returned -517 after 5 usecs
+    [   10.479535] probe of 88e3000.phy-ml with driver qcom-snps-hs-7nm-phy returned -517 after 3 usecs
+    [   10.479656] probe of b8000000.framebuffer with driver simple-framebuffer returned -517 after 0 usecs
+    [   10.479743] probe of a600000.usb-ml with driver dwc3-qcom returned -517 after 2 usecs
+    [   10.481023] platform 100000.clock-controller: deferred probe pending: platform: wait for supplier /soc/rsc@17a00000/qcom,rpmhclk
+    [   10.481066] platform 88e3000.phy-ml: deferred probe pending: platform: wait for supplier /soc/rsc@17a00000/regulators-0/ldo2
+    [   10.481109] platform 9c0000.geniqup-ml: deferred probe pending: platform: supplier 100000.clock-controller not ready
+    [   10.481147] platform b8000000.framebuffer: deferred probe pending: platform: supplier 100000.clock-controller not ready
+    [   10.481608] platform a600000.usb-ml: deferred probe pending: platform: supplier 88e3000.phy-ml not ready
+    ```
+
+## 36. `test19` — Root Cause `qcom,tcs-config` (10 → 8 Zellen) behoben: USB Gadget `1d6b:0104` in `7 s` aktiv (cont32, 2026-12-08)
+
+- **Root Cause des `apps_rsc`-Ausfalls vor `0.33 s` (`drivers/soc/qcom/rpmh-rsc.c` L1007–1009):**
+  - `rpmh_probe_tcs_config()` erzwingt `n == 2 * TCS_TYPE_NR` (`TCS_TYPE_NR = 4`, also exakt **8** `u32`-Elemente für `SLEEP_TCS=0`, `WAKE_TCS=1`, `ACTIVE_TCS=2`, `CONTROL_TCS=3`), während die aus dem Stock-DT übernommene Downstream-Eigenschaft `qcom,tcs-config` auf `rsc@17a00000` (`<0x02 0x03 0x00 0x02 0x01 0x02 0x03 0x00 0x04 0x01>`) und `rsc@af20000` (`<... 0x04 0x00>`) **10** Elemente (5 Paare inkl. `<0x04 ...>`) enthielt. Dadurch brach `rpmh_rsc_probe()` sofort mit `-EINVAL` (`-22`) ab, bevor `devm_of_platform_populate()` `qcom,rpmhclk`, `regulators-0`, `regulators-1` oder `bcm_voter` anlegen konnte.
+- **Fix (`t19_mainline.dts` / `out/dist/test19/vendor_boot-t19_mainline.img`):**
+  - `qcom,tcs-config` auf `/soc/rsc@17a00000` (`2 3 0 2 1 2 3 0`, exakt wie [`arch/arm64/boot/dts/qcom/sm8450.dtsi`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L5176)) und `/soc/rsc@af20000` (`2 0 0 1 1 1 3 0`) auf 8 Zellen gekürzt; verwaistes `power-domains`/`power-domain-names` auf `/cpus/cpu@600` entfernt. `fdtoverlay rc=0`, 4 FDTs intakt (`t19_mainline.dtb` `sha256: 93e61cd0ede074917798baf06b03c30f445cc795a23fe8905c71a9cc7168a738`, `vendor_boot-t19_mainline.img` `sha256: 79fa64094853da8dce2022ca5ac2e75f1ded0f583573fc4558160980b9603966`).
+  - `out/dist/test19/initramfs-test19.cpio.lz4` (`sha256: d572436d27704e4acb4841b4044fa7e49b4bdbe1c6ed73adc37c87fc61d8188d`, Legacy-LZ4 `02214c18`) ergänzt auf beiden Pfaden von `gadget-setup.sh` den Block `=== EARLY 0..1.0s LOG ===` auf `/dev/kmsg`; gepackt mit `Image` (`2f722154...`) + `panic=60 oops=panic panic_on_no_udc=1` nach `out/dist/test19/boot-test19-udc.img` (`sha256: a3c8fb630d6623dae7905ecbd865c117a30a501ac51b9a8697c1e4eee5646bd0`).
+- **Messung auf `RE547F` / `b45e5986` (`slot_a`, `2026-12-08T16:11:07Z` / `17:11:07 CET`, Log [`out/dist/flash-test-cont32.log`](../out/dist/flash-test-cont32.log)):**
+  - Vor Flash `Dev 082`, `slot-retry-count:a=7`; `boot_a` (`0.996 s`), `vendor_boot_a` (`0.793 s`), `set_active a`, `reboot`.
+  - **`journalctl -k`:** `17:11:07` `USB disconnect` (`Dev 82`) → **`17:11:14` (`+7 s`!)**: **`1d6b:0104` (`Bus 001 Device 083`, `Product: realme GT 2 Pro (SM8450)`, `Manufacturer: Omnipha`, `SerialNumber: 3026082182`)**, **`rndis_host` (`enx020000845002`, `02:00:00:84:50:02`)** und **`cdc_acm` (`/dev/ttyACM0`)** aktiv!
+  - Polls 1–10 (`16.1 s .. 205.9 s`): durchgehend `1d6b:0104` (`gadget_seen=1`), kein Reset.
+  - **Offene Host-Rechte zum Readback (ohne Privilege-Bypass dokumentiert):** `/dev/ttyACM0` gehört `root:dialout` (`0660`, `gregor` nicht in `dialout`) und `enx020000845002` hat nur IPv6 Link-Local (Host-IP `172.16.42.2/24` benötigt Admin-Rechte/Owner-Netzwerkbefehl für `curl http://172.16.42.1:8080/live-dmesg.txt` oder `dialout` für `ttyACM0`). Gerät läuft aktiv im Linux-Initramfs (`ttyGS0`-Shell + `httpd 172.16.42.1:8080`).
