@@ -249,7 +249,7 @@ fi
 
 require_tools() {
 	local missing=0
-	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc python3 cpio gzip sha256sum find sort; do
+	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc python3 cpio gzip lz4 sha256sum find sort; do
 		if ! command -v "${tool}" >/dev/null 2>&1; then
 			echo "ERROR: required tool not found in PATH: ${tool}" >&2
 			missing=1
@@ -291,26 +291,33 @@ setup_reproducibility_env() {
 	export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-sm8450}"
 }
 
-build_deterministic_cpio_gz() {
+build_deterministic_cpio() {
 	local src_dir="$1"
 	local out_file="$2"
 	local include_root="$3"
+	local comp="${4:-lz4}"
 
-	# Normalize timestamps before packing so cpio/gzip outputs are byte-identical across runs.
+	# Normalize timestamps before packing so cpio outputs are byte-identical across runs.
+	# Use legacy LZ4 frames (-l, magic 0x184c2102) when packing boot initramfs so Linux's
+	# unlz4() seamlessly concatenates it after stock vendor_boot's LZ4 vendor_ramdisk.
 	find "${src_dir}" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 	if [ "${include_root}" = "1" ]; then
 		(
 			cd "${src_dir}"
 			find . -print0 | LC_ALL=C sort -z | \
 				cpio --null --reproducible -o -H newc --owner=0:0 --quiet
-		) | gzip -n -9 > "${out_file}"
+		)
 	else
 		(
 			cd "${src_dir}"
 			find . -mindepth 1 -print0 | LC_ALL=C sort -z | \
 				cpio --null --reproducible -o -H newc --owner=0:0 --quiet
-		) | gzip -n -9 > "${out_file}"
-	fi
+		)
+	fi | case "${comp}" in
+		lz4) lz4 -l -9 -c > "${out_file}" ;;
+		gzip) gzip -n -9 > "${out_file}" ;;
+		*) echo "ERROR: unsupported cpio compressor: ${comp}" >&2; return 1 ;;
+	esac
 }
 
 verify_busybox_aarch64() {
@@ -431,11 +438,37 @@ log_msg() {
 
 log_msg "initramfs: mounted /proc /sys /dev /dev/pts"
 
+# Preserve any persistent pstore crash/console logs before gadget setup.
+mkdir -p /run/pstore
+pstore_count=0
+for f in /sys/fs/pstore/*; do
+	[ -e "$f" ] || continue
+	cp "$f" /run/pstore/ 2>/dev/null || true
+	sz=$(wc -c < "$f" 2>/dev/null || echo 0)
+	log_msg "initramfs: pstore file ${f##*/} (${sz} B)"
+	pstore_count=$((pstore_count + 1))
+done
+if [ "$pstore_count" -eq 0 ]; then
+	log_msg "initramfs: /sys/fs/pstore empty"
+fi
+
 # Configure and bind USB-C composite gadget (ttyGS0 console + usb0 RNDIS/ECM).
 if /sbin/gadget-setup.sh; then
 	log_msg "initramfs: usb gadget bound OK"
 else
 	log_msg "initramfs: gadget-setup failed (no UDC or configfs error)"
+	if grep -q "panic_on_no_udc=1" /proc/cmdline 2>/dev/null; then
+		log_msg "initramfs: panic_on_no_udc=1 set; triggering sysrq crash for fastboot recovery"
+		dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+		sync
+		sleep 3
+		echo c > /proc/sysrq-trigger 2>/dev/null || true
+	fi
+fi
+
+dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+if command -v httpd >/dev/null 2>&1; then
+	httpd -p 172.16.42.1:8080 -h /run/pstore 2>/dev/null || true
 fi
 
 # Optional: start an SSH daemon if dropbear is installed in a custom initramfs.
@@ -483,13 +516,13 @@ EOF
 		echo printf true false test '[' \
 		sleep usleep date uname id env pwd basename dirname seq \
 		dmesg ps top kill df du free sync hexdump strings vi less more \
-		ip ifconfig ping route netstat \
+		ip ifconfig ping route netstat httpd \
 		tar gzip gunzip zcat reboot poweroff halt
 	do
 		ln -s busybox "${stage}/bin/${applet}"
 	done
 
-	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 1
+	build_deterministic_cpio "${stage}" "${out_cpio_gz}" 1 lz4
 }
 
 prepare_minimal_initramfs() {
@@ -537,7 +570,7 @@ EOF
 		ln -s busybox "${stage}/bin/${applet}"
 	done
 
-	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 1
+	build_deterministic_cpio "${stage}" "${out_cpio_gz}" 1 lz4
 }
 
 prepare_vendor_ramdisk() {
@@ -550,7 +583,7 @@ prepare_vendor_ramdisk() {
 
 	local stage="${TMP_DIR}/vendor_ramdisk_root"
 	mkdir -p "${stage}"
-	build_deterministic_cpio_gz "${stage}" "${out_cpio_gz}" 0
+	build_deterministic_cpio "${stage}" "${out_cpio_gz}" 0 lz4
 }
 
 verify_images() {
@@ -583,7 +616,7 @@ verify_images() {
 		local ramdisk_list="${v_boot}/ramdisk.list"
 		local ramdisk_dir="${v_boot}/ramdisk_root"
 		mkdir -p "${ramdisk_dir}"
-		gzip -dc "${v_boot}/ramdisk" | cpio -t --quiet > "${ramdisk_list}"
+		lz4 -dc "${v_boot}/ramdisk" | cpio -t --quiet > "${ramdisk_list}"
 		for req in init sbin/gadget-setup.sh bin/busybox bin/sh bin/mount bin/setsid bin/cat bin/ls bin/mkdir bin/grep bin/ln bin/sleep bin/ip; do
 			grep -qx "${req}" "${ramdisk_list}" || {
 				echo "ERROR: unpacked boot.img ramdisk missing ${req}" >&2; exit 1;
@@ -591,7 +624,7 @@ verify_images() {
 		done
 		(
 			cd "${ramdisk_dir}"
-			gzip -dc "${v_boot}/ramdisk" | cpio -idmu --quiet bin/busybox init sbin/gadget-setup.sh
+			lz4 -dc "${v_boot}/ramdisk" | cpio -idmu --quiet bin/busybox init sbin/gadget-setup.sh
 		)
 		verify_busybox_aarch64 "${ramdisk_dir}/bin/busybox"
 		if command -v busybox >/dev/null 2>&1; then
@@ -602,7 +635,7 @@ verify_images() {
 		local ramdisk_list="${v_boot}/ramdisk.list"
 		local ramdisk_dir="${v_boot}/ramdisk_root"
 		mkdir -p "${ramdisk_dir}"
-		gzip -dc "${v_boot}/ramdisk" | cpio -t --quiet > "${ramdisk_list}"
+		lz4 -dc "${v_boot}/ramdisk" | cpio -t --quiet > "${ramdisk_list}"
 		for req in init bin/busybox bin/sh bin/mount bin/sleep; do
 			grep -qx "${req}" "${ramdisk_list}" || {
 				echo "ERROR: unpacked minimal boot.img ramdisk missing ${req}" >&2; exit 1;
@@ -610,7 +643,7 @@ verify_images() {
 		done
 		(
 			cd "${ramdisk_dir}"
-			gzip -dc "${v_boot}/ramdisk" | cpio -idmu --quiet bin/busybox init
+			lz4 -dc "${v_boot}/ramdisk" | cpio -idmu --quiet bin/busybox init
 		)
 		verify_busybox_aarch64 "${ramdisk_dir}/bin/busybox"
 		if command -v busybox >/dev/null 2>&1; then
@@ -717,11 +750,11 @@ cp "${IMAGE_GZ}" "${DIST_DIR}/Image.gz"
 cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
 
 if [ "${MINIMAL_INITRAMFS}" -eq 1 ] && [ -z "${INITRAMFS}" ]; then
-	prepare_minimal_initramfs "${DIST_DIR}/initramfs.cpio.gz"
+	prepare_minimal_initramfs "${DIST_DIR}/initramfs.cpio.lz4"
 else
-	prepare_initramfs "${DIST_DIR}/initramfs.cpio.gz"
+	prepare_initramfs "${DIST_DIR}/initramfs.cpio.lz4"
 fi
-prepare_vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz"
+prepare_vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.lz4"
 
 case "${KERNEL_IMAGE}" in
 	Image|Image.gz) ;;
@@ -734,7 +767,7 @@ esac
 mkbootimg \
 	--header_version "${BOOT_HEADER_VERSION}" \
 	--kernel "${DIST_DIR}/${KERNEL_IMAGE}" \
-	--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
+	--ramdisk "${DIST_DIR}/initramfs.cpio.lz4" \
 	--cmdline "${CMDLINE}" \
 	--output "${DIST_DIR}/boot.img"
 
@@ -757,7 +790,7 @@ else
 		--dtb_offset "${BOOT_DTB_OFFSET}" \
 		--dtb "${DIST_DIR}/${DTB_BASENAME}" \
 		--vendor_cmdline "${VENDOR_CMDLINE}" \
-		--vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.gz" \
+		--vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.lz4" \
 		--vendor_boot "${DIST_DIR}/vendor_boot.img"
 fi
 
@@ -768,18 +801,18 @@ MANIFEST_FILES=(
 	Image
 	Image.gz
 	"${DTB_BASENAME}"
-	initramfs.cpio.gz
-	vendor_ramdisk.cpio.gz
+	initramfs.cpio.lz4
+	vendor_ramdisk.cpio.lz4
 	boot.img
 	vendor_boot.img
 )
 
 if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
-	prepare_minimal_initramfs "${DIST_DIR}/initramfs-minimal.cpio.gz"
+	prepare_minimal_initramfs "${DIST_DIR}/initramfs-minimal.cpio.lz4"
 	mkbootimg \
 		--header_version "${BOOT_HEADER_VERSION}" \
 		--kernel "${DIST_DIR}/${KERNEL_IMAGE}" \
-		--ramdisk "${DIST_DIR}/initramfs-minimal.cpio.gz" \
+		--ramdisk "${DIST_DIR}/initramfs-minimal.cpio.lz4" \
 		--cmdline "${CMDLINE}" \
 		--output "${DIST_DIR}/boot-minimal.img"
 
@@ -789,18 +822,18 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 	cmp -s "${DIST_DIR}/${KERNEL_IMAGE}" "${v_min}/kernel" || {
 		echo "ERROR: unpacked boot-minimal.img kernel mismatch" >&2; exit 1;
 	}
-	gzip -dc "${v_min}/ramdisk" | cpio -t --quiet > "${v_min}/ramdisk.list"
+	lz4 -dc "${v_min}/ramdisk" | cpio -t --quiet > "${v_min}/ramdisk.list"
 	for req in init bin/busybox bin/sh bin/mount bin/sleep; do
 		grep -qx "${req}" "${v_min}/ramdisk.list" || {
 			echo "ERROR: unpacked boot-minimal.img ramdisk missing ${req}" >&2; exit 1;
 		}
 	done
-	MANIFEST_FILES+=(initramfs-minimal.cpio.gz boot-minimal.img)
+	MANIFEST_FILES+=(initramfs-minimal.cpio.lz4 boot-minimal.img)
 
 	mkbootimg \
 		--header_version "${BOOT_HEADER_VERSION}" \
 		--kernel "${DIST_DIR}/${KERNEL_IMAGE}" \
-		--ramdisk "${DIST_DIR}/initramfs.cpio.gz" \
+		--ramdisk "${DIST_DIR}/initramfs.cpio.lz4" \
 		--cmdline "${CMDLINE}" \
 		--output "${DIST_DIR}/boot-e1.img"
 
@@ -810,7 +843,7 @@ if [ -z "${INITRAMFS}" ] && [ "${MINIMAL_INITRAMFS}" -eq 0 ]; then
 	cmp -s "${DIST_DIR}/${KERNEL_IMAGE}" "${v_e1}/kernel" || {
 		echo "ERROR: unpacked boot-e1.img kernel mismatch" >&2; exit 1;
 	}
-	cmp -s "${DIST_DIR}/initramfs.cpio.gz" "${v_e1}/ramdisk" || {
+	cmp -s "${DIST_DIR}/initramfs.cpio.lz4" "${v_e1}/ramdisk" || {
 		echo "ERROR: unpacked boot-e1.img ramdisk mismatch" >&2; exit 1;
 	}
 	python3 - "${DIST_DIR}/boot-e1.img" <<'PYEOF'

@@ -1165,6 +1165,55 @@ Abgleich von `out/dist/test2/stock_base.dts`, `/tmp/dtbo_ferrari.dts`, [`drivers
   1. **Autonomer Fastboot-Recovery-Kanal funktioniert**: `nvmem-reboot-mode` (`qcom,reboot-reason` → PMK8350 SDAM2 `0x7148 = mode-bootloader 0x02`) im Panic-Pfad bringt das Gerät nach einem Kernel-Crash in **~14–15 s vollautomatisch ohne Tastenkombi zurück nach Bootloader-Fastboot (`18d1:d00d`)** (`slot-retry-count:a` bleibt `7`, weil `mode-bootloader` direkt Fastboot anfordert).
   2. **Kernel-Bringup-Beleg**: Da `vendor_boot_a` byte-exakter Stock war (vom ABL immer akzeptiert, in `test7-uncompimg` noch `DEAD`), beweist der Treffer auf `nvmem_reboot_mode_panic()`, dass unser Linux-7.3-Kernel **bis in `device_initcall` (`spmi_pmic_arb` → `qcom_spmi_pmic` → `qcom_spmi_sdam` → `nvmem_reboot_mode`) bootet**, danach einen Oops/Panic auslöst, über SPMI nach PMK8350 SDAM2 `0x7148` schreibt und nach `panic=5` per PSCI sauber in Fastboot neu startet.
 
+---
+
+## 29. `test11a–i` — Exakter Todespunkt (`unlz4`-Abbruch durch `gzip`-Initramfs → `No working init found`-Panic), pstore- & Kanal-Analyse (cont24, 2026-12-08)
+
+### 29.1 Aufgabe 1: Feste `ramoops`-Adresse (`0xe8000000`) & `/init`-Pstore-Sicherung
+
+- **Adresswahl & Kollisionsprüfung (`out/dist/test11/stock_ramoops.dts`)**: Stock-`dtb0` definiert `ramoops_region` ohne festes `reg` (`size = 0x240000`). In der `reserved-memory`-Map endet `trust_ui_vm_swiotlb@e5600000` (`reg = <0x00 0xe5600000 0x00 0x100000>`) bei `0xe5700000` und `tz_stat_region@e8800000` beginnt bei `0xe8800000`. `splash_region` (`cont_splash_region`) liegt bei `<0x00 0xb8000000 0x00 0x2b00000>` (`0xb8000000..0xbab00000`, `/tmp/dtbo_ferrari.dts` L13579–13583), `disp_rdump_region@e1000000` belegt `reg = <0xb8000000 0x800000>` (L13566–13570), und `vm-bootsys` ist eine UFS-Partition (kein DRAM-Bereich).
+- **Festes `ramoops@e8000000`:** `reg = <0x00 0xe8000000 0x00 0x280000>`, `record-size = <0x40000>`, `console-size = <0x40000>`, `pmsg-size = <0x200000>`, `no-map` (passt kollisionsfrei in `0xe5700000..0xe8800000`; `out/.config`: `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y`, `CONFIG_PSTORE_PMSG=y`, `# CONFIG_PSTORE_COMPRESS is not set`).
+- **Eigenes Initramfs-Readback ([`build-gt2pro.sh`](../build-gt2pro.sh))**: `/init` mountet `/sys/fs/pstore`, kopiert alle `/sys/fs/pstore/*` nach `/run/pstore/`, loggt Dateinamen/Größen nach `/dev/kmsg` und `/dev/tty0`, dumpt `dmesg > /run/pstore/live-dmesg.txt` und startet `httpd -p 172.16.42.1:8080 -h /run/pstore`. **Status:** noch kein Pstore-Readback vom Gerät, da `test11a–h` vor `/init` panikten und `test11i` ohne USB-UDC in `/init` blieb (siehe 29.3/29.4).
+
+### 29.2 Aufgabe 2: Ausgabekanäle (UART, Framebuffer, USB-Gadget)
+
+- **a) UART (`ttyMSM0`)**: `out/dist/test2/stock_base.dts` nutzt `/soc/qcom,qup_uart@99c000` (`aliases/serial0`, `stdout-path = "/soc/qcom,qup_uart@99c000:115200n8"`, `qupv3_se7_2uart_pins`) als interne UART-Verbindung und `qcom,msm-eud@88e0000` (Qualcomm Embedded USB Debugger, erfordert EUD-/TZ-Aktivierung). Über den Type-C-OTG-Port liegt nur `fsa4480@42` (`qcom,fsa4480-i2c`, Audio/SBU-Mux), **keine USB-UART-Bridge** vor.
+- **b) Framebuffer (`simpledrm`, `test6`)**: `/tmp/dtbo_ferrari.dts` L12121ff. definiert das Samsung-AMOLED-Panel `qcom,mdss_dsi_panel_samsung_amb670yf07_1440_3216_dsc_cmd_t0` als **DSI-Command-Mode** (`qcom,mdss-dsi-panel-type = "dsi_cmd_mode"`, `timing@fhd_sdc_120`, `1080x2412` unter ABL). Im Command-Mode puffert das Panel ein eigenes GRAM; `simpledrm` ([`drivers/gpu/drm/sysfb/simpledrm.c`](../drivers/gpu/drm/sysfb/simpledrm.c)) schreibt linear per `MEMREMAP_WC` in `0xb8000000`, stößt aber ohne MDP-TE-/Frame-Flush keinen Display-Refresh an. Außerdem fehlte in `t3_mainline.dts` `/aliases/framebuffer0` (behoben in `t11_mainline.dts`: `framebuffer0 = "/chosen/framebuffer@b8000000"`), und sämtliche Läufe `test5–test11h` erreichten wegen des Initramfs-Abbruchs weder `fbcon` noch `/init` (behebbar erst nach `DRM_MSM` bzw. nach Überleben in `/init`).
+- **c) USB-Gadget (`usb-ml@a600000`)**: Stock `dtb0` hat `usb-ml@a600000` (`compatible = "qcom,sm8450-dwc3", "qcom,snps-dwc3"`, flach ohne Kindknoten) sowie `phy-ml@88e3000` (`qcom,usb-snps-hs-7nm-phy`) mit Verweisen auf `gcc-sm8450`, `qcom,rpmhclk` (`0x1f`) und `pm8350`/`pm8350c` `rpmh-regulators`; diese Knoten müssen neben `ramoops@e8000000` für UDC-Bringup aktiv sein.
+
+### 29.3 Bisektion & Messungen auf `b45e5986` (`test11a–i`, 2026-12-08)
+
+Alle Läufe starteten von Bootloader-Fastboot (`18d1:d00d`, `slot_a`, `slot-retry-count:a: 7`):
+
+| Test | `boot_a` | `vendor_boot_a` | Ergebnis (`b45e5986`) | Folgerung |
+|---|---|---|---|---|
+| `test11a` | `boot-test10.img` | `vendor_boot-stock-ramoops.img` (`ec08130b...`) | `FASTBOOT_RECOVERED` **14.1 s** (`slot-retry-count:a: 7`) | Festes `ramoops@e8000000` akzeptiert; selbe Panic-Zeit. |
+| `test11b` | `boot-test11.img` (`46cd1692...`) | `vendor_boot-stock-usb-ramoops.img` (`62a4617d...`) | `FASTBOOT_RECOVERED` **14.1 s** (`Dev 065`) | `ufshc` deaktivieren ändert nichts. |
+| `test11c` | `boot-test11.img` | `vendor_boot-usb-only.img` (`ac729b95...`) | `FASTBOOT_RECOVERED` **14.1 s** (`Dev 066`) | 18 nicht-USB-DT-Treiber (`kgsl`, `smmu`, `sdhci`, `tsens`, `glink`, `gpr`, `smp2p`, `ipcc`, `bcm-voter`, `scmi`, `adsp-pas`, ...) ausgeschlossen. |
+| `test11d` | `boot-test11d.img` (`82623e77...`, diagnostisch ohne `CPU_IDLE`/`PMIC`-Leaves) | `vendor_boot-usb-only.img` | `FASTBOOT_RECOVERED` **14.1 s** (`Dev 067`) | `CPU_IDLE`/PSCI-cpuidle und 6 SPMI-PMIC-Treiber (`pwrkey`, `spmi-gpio`, `qcom-pon`, `temp-alarm`, `rtc`, `adc5`) ausgeschlossen. |
+| `test11e` | `boot-test11d.img` | `vendor_boot-stock_usb_bisect1.img` (`42d2fcb0...`) | `FASTBOOT_RECOVERED` **14.1 s** (`Dev 068`) | `disp_rsc` (`rsc@af20000`), `mmio-sram` (`17D09400`) und `qcom,smem` ausgeschlossen. |
+| `test11f` | `boot-test11d.img` | `vendor_boot-stock_usb_bisect2.img` (`50b34a1e...`) | `FASTBOOT_RECOVERED` **14.1 s** (`Dev 069`) | `qcom,scm` (`qtee`/`qseecom`) ausgeschlossen. |
+| `test11g` | `boot-test11g.img` (`22001ed2...`, `initcall_blacklist` für 9 `late_initcall`s nach `sdam`) | `vendor_boot-stock_usb_bisect2.img` | `FASTBOOT_RECOVERED` **14.1 s** (`Dev 070`) | `gpio_keys_init`, `regulator_init_complete`, `of_platform_sync_state_init`, `sync_state_resume_initcall`, `qcom_cpufreq_init`, `qcom_icc_bcm_voter_driver_init` u. a. ausgeschlossen. |
+| `test11h` | `boot-test11h_p15.img` (`cfbf28c9...`, nur `panic=15` statt `panic=5`) | `vendor_boot-stock_usb_bisect2.img` | `FASTBOOT_RECOVERED` **24.0 s** (`Dev 071`, `+9.9 s`) | Beweist direkt, dass `panic_timeout` den Reboot steuert (`9.1 s` Boot/Reboot + `panic` s). |
+| `test11i` | `boot-test11i_lz4.img` (`656c8306...`, **nur** `gzip`→`lz4 -l` Initramfs gegenüber `test11d`) | `vendor_boot-stock_usb_bisect2.img` | **Kein Reboot in 14.1 s / >120 s; USB noch leer** (`awaiting fastboot recovery`) | **14.1-s-Panic komplett eliminiert!** Kernel erreicht PID 1 `/init` und läuft weiter; UDC blieb in `11i` aus, weil `boot-test11d` zuvor `CONFIG_ARM_PSCI_CPUIDLE_DOMAIN=n` setzte (`cluster-pd` `<0x37>` fehlt `apps_rsc` `power-domains = <0x37>` → `-EPROBE_DEFER` auf `apps_rsc` → `rpmh-clk`/`gcc`/`phy`/`usb`). |
+
+- **Task-3-DT-Fix in `t11_mainline.dts` (`out/dist/test11/vendor_boot-t11_mainline.img`, `23b6157b...`)**: `pinctrl@f000000` (`qcom,waipio-pinctrl`, `reg = <0xf000000 0x1000000>`) auf `pinctrl@f100000` (`compatible = "qcom,sm8450-tlmm"`, `reg = <0x0f100000 0x300000>`, `gpio-ranges = <0x9e 0x00 0x00 0xd3>`, `__symbols__` angepasst), `/aliases/framebuffer0` ergänzt und `ramoops@e8000000` gesetzt (`fdtoverlay rc=0`, DTB-in-place-Build ok; Hardware-Test steht nach Owner-Fastboot-Recovery noch aus).
+
+### 29.4 Aufgabe 4: Exakter Todespunkt & Root Cause (vollständig belegt)
+
+1. **Todespunkt im Kernel:** [`init/main.c`](../init/main.c#L1621-L1628) `kernel_init()`:
+   `panic("No working init found.  Try passing init= option to kernel.");` — ausgeführt nach allen Initcall-Stufen `1..7s` (deshalb war `nvmem_reboot_mode` nach `sdam_driver_init` bereits aktiv und führte mit `panic=5` in `14.1 s` bzw. `panic=15` in `24.0 s` autonom nach Fastboot zurück).
+2. **Ursache in `initramfs` / `unlz4()`:**
+   - Stock `vendor_boot_a_A12.img` trägt einen `12,615,520`-Byte-`vendor_ramdisk` im **Legacy-LZ4-Format (`02 21 4c 18` = `0x184c2102`)** über 6 Chunks ohne abschließenden `0x00000000`-EOF-Chunk (`pos = 12,615,520 / 12,615,520`). Stock `boot_a_A12.img` nutzt für seinen Ramdisk ebenfalls Legacy-LZ4 (`02 21 4c 18`).
+   - Im v4-Boot hängt der ABL `[vendor_ramdisk] + [boot_ramdisk]` nahtlos aneinander in `[initrd_start .. initrd_end]`. [`lib/decompress_unlz4.c`](../lib/decompress_unlz4.c#L120-L171) liest nach Chunk 6 des `vendor_ramdisk` die nächsten 4 Byte von `boot_ramdisk`:
+     - Bei `lz4 -l` (`0x184c2102` = `ARCHIVE_MAGICNUMBER`) springt `unlz4()` in L121 (`continue`) nahtlos auf das zweite Archiv.
+     - Bei unserem bisherigen **`gzip` (`1f 8b 08 00` = `chunksize 0x00088b1f = 559,903` B)** interpretiert `unlz4()` den Gzip-Header als LZ4-Chunklänge, scheitert in `LZ4_decompress_safe()` (`"Decoding failed"` → `"decompressor failed"` in [`init/initramfs.c`](../init/initramfs.c#L563)), bricht `unpack_to_rootfs()` in L541 sofort ab und **entpackt unser `boot.img`-Initramfs mit `/init` gar nicht erst**.
+3. **Fix umgesetzt & verifiziert (`build-gt2pro.sh`):**
+   - `out/.config` sauber auf `arch/arm64/configs/omnipha_sm8450_defconfig` zurückgesetzt (`CONFIG_ARM_PSCI_CPUIDLE=y` / `CONFIG_ARM_PSCI_CPUIDLE_DOMAIN=y` wieder aktiv).
+   - [`build-gt2pro.sh`](../build-gt2pro.sh) packt Initramfs jetzt deterministisch mit `lz4 -l -9` (`02214c18`, `out/dist/initramfs.cpio.lz4` `1,183,388` B, `sha256: f1f0fd8fa9236126e7535ea906d30f2b4022f9ddc509a782f10dec3a690b7ab8`) und unterstützt optionales `panic_on_no_udc=1` auf der Cmdline (löst bei fehlendem UDC via `/proc/sysrq-trigger` autonomen Fastboot-Recovery aus).
+   - Vollbau `./build-gt2pro.sh`: `OVERALL_VERIFICATION: PASS` (`out/dist/Image` `20,695,048` B `145ab381e9402dd9eff8d326bb2f6c9873c3548eac72351998be3dd73ef94adb`, `out/dist/boot.img` `21,884,928` B `6f348dbcba28c009deda9fd7bd24252374eed2ab237c60c9e55f02238e62ce3e`).
+4. **Offen bis zur Owner-Recovery:** Gerät `b45e5986` läuft aktuell in `test11i` (`/init`-Leerlauf ohne UDC und ohne APSS-Watchdog) und benötigt einmalige Tasten-Recovery in Fastboot (`18d1:d00d`), um `out/dist/boot.img` (`PSCI_CPUIDLE_DOMAIN=y` + `lz4 -l`) für USB-Gadget (`1d6b:0104`) und Pstore-Readback zu flashen.
+
 
 
 
