@@ -1045,6 +1045,42 @@ In [`arch/arm64/configs/omnipha_sm8450_defconfig`](../arch/arm64/configs/omnipha
 - **EDL-Automatisierungslücke**: EDL `05c6:9008` (`QUSB_BULK_CID:0432_SN:B45E5986`, `ttyUSB0`) wurde auf diesem Gerät bereits früher gemessen, jedoch ist `/home/gregor/github_repos/edl/Loaders/` leer (`0` Programmer) — ohne signierten SM8450/ferrari-Firehose-Loader bleibt ein automatisiertes EDL-Flashing/-Recovery blockiert.
 - **Status**: `PACKAGE_BLOCKED #10 test9_needs_fastboot_recovery no_fastboot_device_owner_key_combo_pending`.
 
+---
+
+## 26. `test9` Hardware-Flash, 10-Minuten-Messung & EDL-Status (cont21, 2026-12-08)
+
+### 26.1 Pre-Flash-Check & Flash (`b45e5986`, Slot `_a`)
+
+- **Pre-Flight (`2026-12-08T09:04:54Z` / `10:04:54+01:00`)**: `pgrep -a -x fastboot` leer; `timeout 10 fastboot devices` liefert exakt `b45e5986 fastboot` (`lsusb`: `Bus 001 Device 061: ID 18d1:d00d Google Inc. Xiaomi Mi/Redmi 2 (fastboot)`).
+- **Slot-Variablen**: `current-slot: a`, `slot-retry-count:a: 7` (`< 8`), `slot-unbootable:a: no`, `slot-successful:a: no`.
+- **Artefakt-Verifikation (`sha256sum`)**:
+  - `out/dist/boot-image.img`: `21,737,472` B, `sha256: f9cccdc2956a3c5246ec59b27a65107a00a08a7898a89779a7a39629cbb6b63c`
+  - `out/dist/test9/vendor_boot-test9.img`: `201,326,592` B, `sha256: a8183d77558ece70a91b6bf5e2578894283516914205f2fdb01307281cc6ae9b`
+  - `out/dist/Image`: `20,695,048` B, `sha256: 90fd062cfc0a77db8b2d056b5acaae1fbc55f8b9fbe5d224edcf9b65f926027c`
+- **Flash & Reboot (`09:04:54Z .. 09:05:02Z` / `10:04:54 .. 10:05:02+01:00`)**:
+  - `fastboot -s b45e5986 flash boot_a out/dist/boot-image.img` (`09:04:54Z -> 09:04:55Z`): `Sending 'boot_a' (21228 KB) OKAY [0.745s]`, `Writing 'boot_a' OKAY [0.016s]`, `Total time: 0.949s`.
+  - `fastboot -s b45e5986 flash vendor_boot_a out/dist/test9/vendor_boot-test9.img` (`09:04:55Z -> 09:05:02Z`): `Sending 'vendor_boot_a' (196608 KB) OKAY [6.981s]`, `Writing 'vendor_boot_a' OKAY [0.444s]`, `Total time: 7.577s`.
+  - `fastboot -s b45e5986 set_active a` (`09:05:02Z`): `OKAY [0.002s]` (`Total time: 0.032s`).
+  - `fastboot -s b45e5986 reboot` (`09:05:02Z`): `OKAY [0.001s]` (`Total time: 0.051s`).
+
+### 26.2 10-Minuten-Selbst-Recovery-Messung (`label=test9-watchdog-selfrecovery`)
+
+- **Messfenster**: `09:05:02Z .. 09:15:06Z` (`10:05:02 .. 10:15:06+01:00`, `604` s Polling im 2-s-Takt in `out/dist/flash-test.log`).
+- **Messergebnis**:
+  - **`RESULT=DEAD`** (`DETAIL=timeout_604s_no_usb_no_fastboot`, `ELAPSED_S=604`)
+  - `FIRST_D00D_S=None`, `FIRST_FB_REACH_S=None` (`18d1:d00d` / `fastboot` nicht wiedergekehrt)
+  - `FASTBOOT_POLLS_SEEN=0`, `ADB_SEEN=0`, `GADGET_4EE8_SEEN=0` (`18d1:4ee8`), `MTP_2765_SEEN=0` (`22d9:2765`), `EDL_9008_SEEN=0` (`05c6:9008`), `TTY_SEEN=0`, `OTHER_USB=[]`
+- **`journalctl -k --since "2026-12-08 10:04:00"` (vollständig)**:
+  - Einziger Kernel-USB-Eintrag: `Dez 08 10:05:02 vmware007 kernel: usb 1-1: USB disconnect, device number 61` — keinerlei Re-Enumeration und keine Target-USB-/`qcom,qcom-dload-mode`-Ereignisse über `604` s.
+
+### 26.3 EDL-Escape-Hatch & Bewertung
+
+- **EDL-Escape-Hatch (`fastboot -s b45e5986 reboot-edl`)**: Konnte **nicht** ausgeführt werden, da das Gerät nach dem 604-s-Lauf im Zustand `DEAD` (ohne Fastboot/USB) verblieb (`timeout 5 fastboot devices` und `lsusb` leer).
+- **Verbleibende EDL-Automatisierungslücke**: `/home/gregor/github_repos/edl/Loaders/` ist weiterhin leer (`0` Dateien) — ohne signierten SM8450/ferrari-Firehose-Programmer lässt sich ein EDL-Recovery (`05c6:9008`) nicht automatisieren.
+- **Folgerung für den Early-Death**: Auch mit `CONFIG_PANIC_ON_OOPS=y`, `CONFIG_PANIC_TIMEOUT=5`, `panic=5 oops=panic`, Softlockup-/Hung-Task-Panic (`=1`) und `/soc/watchdog@17410000` (`qcom,apss-wdt-sm8450`, `qcom,kpss-wdt`, `timeout-sec = 30`) erfolgt innerhalb von `604` s weder ein Reboot noch eine Fastboot-Rückkehr. Der Hänger/Absturz liegt damit vor dem `qcom_wdt`-Probe und bevor Linux-Panic-/Lockup-Handler greifen (und ohne aktiv weiterlaufenden ABL-Watchdog).
+- **Status & nächste manuelle Aktion**: `PACKAGE_BLOCKED #10 test9_dead_604s_needs_button_recovery` — erneute Tasten-Recovery in Bootloader-Fastboot (`18d1:d00d`) durch den Owner nötig (danach optional `fastboot -s b45e5986 reboot-edl` ohne Flash testen sowie serielles `ttyMSM0`-UART-Log oder Display-Foto/Early-Boot-Marker erfassen).
+
+
 
 
 
