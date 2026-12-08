@@ -66,6 +66,12 @@
 		stdout-path = "framebuffer0";
 		bootargs = "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr";
 
+		/*
+		 * Clocks and MDSS_GDSC power-domain are intentionally omitted
+		 * so simple-framebuffer does not defer/timeout (-110) waiting
+		 * on dispcc or block gcc sync_state(), matching upstream sm8450
+		 * DTs and allowing clean handover once DRM_MSM binds.
+		 */
 		framebuffer0: framebuffer@b8000000 {
 			compatible = "simple-framebuffer";
 			reg = <0x0 0xb8000000 0x0 0x2b00000>;
@@ -73,16 +79,6 @@
 			height = <2412>;
 			stride = <(1080 * 4)>;
 			format = "a8r8g8b8";
-			clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
-				 <&gcc GCC_DISP_HF_AXI_CLK>,
-				 <&gcc GCC_DISP_SF_AXI_CLK>,
-				 <&dispcc DISP_CC_MDSS_VSYNC_CLK>,
-				 <&dispcc DISP_CC_MDSS_MDP_CLK>,
-				 <&dispcc DISP_CC_MDSS_BYTE0_CLK>,
-				 <&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>,
-				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
-				 <&dispcc DISP_CC_MDSS_ESC0_CLK>;
-			power-domains = <&dispcc MDSS_GDSC>;
 		};
 	};
 
@@ -111,6 +107,20 @@
 
 		regulator-always-on;
 		regulator-boot-on;
+	};
+
+	display_panel_avdd: display-panel-avdd-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "display_panel_avdd";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		gpio = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <4000>;
+		regulator-boot-on;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&display_panel_avdd_default>;
 	};
 
 	reserved-memory {
@@ -592,9 +602,68 @@
 			regulator-max-microvolt = <2800000>;
 		};
 	};
+
+	regulators-4 {
+		compatible = "qcom,pm8350b-rpmh-regulators";
+		qcom,pmic-id = "d";
+
+		vdd-l1-supply = <&vph_pwr>;
+
+		pm8350b_l1: ldo1 {
+			regulator-name = "pm8350b_l1";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
 };
 
 &dispcc {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&pm8350_l6>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "samsung,s6e3hc3-amb670yf07";
+		reg = <0>;
+
+		vddio-supply = <&pm8350c_l12>;
+		vci-supply = <&pm8350c_l13>;
+		extvdd-supply = <&pm8350b_l1>;
+		avdd-supply = <&display_panel_avdd>;
+
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&sde_dsi_active>, <&sde_te_active>;
+		pinctrl-1 = <&sde_dsi_suspend>, <&sde_te_active>;
+
+		port {
+			panel0_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel0_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&pm8350_l5>;
 	status = "okay";
 };
 
@@ -627,6 +696,34 @@
 	 * matches stock qcom,gpios-reserved = <0x1c..0x1f 0x24..0x27>.
 	 */
 	gpio-reserved-ranges = <28 4>, <36 4>;
+
+	display_panel_avdd_default: display-panel-avdd-default-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	sde_dsi_active: sde-dsi-active-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	sde_dsi_suspend: sde-dsi-suspend-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	sde_te_active: sde-te-active-state {
+		pins = "gpio86";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
 };
 
 &uart7 {
