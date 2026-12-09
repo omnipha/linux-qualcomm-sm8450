@@ -14,8 +14,9 @@ done
 [ -d /sys/class/bluetooth/hci0 ] || exit 0
 
 i=0
-while [ "$i" -lt 30 ]; do
-	if btmgmt --index 0 public-addr "${BDADDR}" >>"${LOG}" 2>&1; then
+while [ "$i" -lt 40 ]; do
+	btmgmt --index 0 public-addr "${BDADDR}" >>"${LOG}" 2>&1 || true
+	if btmgmt --index 0 info 2>/dev/null | grep -q "addr ${BDADDR}"; then
 		break
 	fi
 	sleep 0.5
@@ -23,12 +24,12 @@ while [ "$i" -lt 30 ]; do
 done
 
 i=0
-while [ "$i" -lt 30 ]; do
-	if btmgmt --index 0 power on >>"${LOG}" 2>&1; then
+while [ "$i" -lt 40 ]; do
+	btmgmt --index 0 le on >>"${LOG}" 2>&1 || true
+	btmgmt --index 0 power on >>"${LOG}" 2>&1 || true
+	if hciconfig hci0 2>/dev/null | grep -q "UP RUNNING"; then
 		break
 	fi
 	sleep 0.5
 	i=$((i + 1))
 done
-
-btmgmt --index 0 le on >>"${LOG}" 2>&1 || true
