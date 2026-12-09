@@ -942,7 +942,11 @@ fi
 
 if [ -n "${ROOTFS_IMG}" ]; then
 	[ -f "${ROOTFS_IMG}" ] || { echo "ERROR: --rootfs-img not found: ${ROOTFS_IMG}" >&2; exit 1; }
-	krel="$(make -s -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 kernelrelease)"
+	if [ "${SKIP_KERNEL}" -eq 1 ] && [ -r "${OUT_DIR}/include/config/kernel.release" ]; then
+		krel="$(cat "${OUT_DIR}/include/config/kernel.release")"
+	else
+		krel="$(make -s -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 kernelrelease)"
+	fi
 	rootfs_mnt="${TMP_DIR}/rootfs_mnt"
 	mkdir -p "${rootfs_mnt}"
 	sudo mount -o loop "${ROOTFS_IMG}" "${rootfs_mnt}"

@@ -3,24 +3,32 @@
 set -u
 
 BDADDR="${GT2PRO_BT_ADDR:-02:00:00:84:50:10}"
+LOG=/run/bt-init.log
+: > "${LOG}"
 
 i=0
-while [ ! -d /sys/class/bluetooth/hci0 ] && [ "$i" -lt 30 ]; do
+while [ ! -d /sys/class/bluetooth/hci0 ] && [ "$i" -lt 40 ]; do
 	sleep 0.5
 	i=$((i + 1))
 done
 [ -d /sys/class/bluetooth/hci0 ] || exit 0
 
-btmgmt --index 0 public-addr "${BDADDR}" >/run/bt-init.log 2>&1 || true
-
 i=0
 while [ "$i" -lt 30 ]; do
-	if btmgmt --index 0 info >>/run/bt-init.log 2>&1; then
+	if btmgmt --index 0 public-addr "${BDADDR}" >>"${LOG}" 2>&1; then
 		break
 	fi
 	sleep 0.5
 	i=$((i + 1))
 done
 
-btmgmt --index 0 power on >>/run/bt-init.log 2>&1 || true
-btmgmt --index 0 le on >>/run/bt-init.log 2>&1 || true
+i=0
+while [ "$i" -lt 30 ]; do
+	if btmgmt --index 0 power on >>"${LOG}" 2>&1; then
+		break
+	fi
+	sleep 0.5
+	i=$((i + 1))
+done
+
+btmgmt --index 0 le on >>"${LOG}" 2>&1 || true
