@@ -6,6 +6,7 @@
  * Copyright (c) 2024 Casey Connolly <kcxt@postmarketos.org>
  */
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -14,10 +15,13 @@
 #include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/ktime.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/unaligned.h>
 
 #define TCM_IDENTIFY				0x02
@@ -124,18 +128,48 @@ struct tcm_report_layout {
 	struct tcm_report_field wy;
 };
 
+#define TCM_FRAME_RING_SIZE	16
+#define TCM_FRAME_DUMP_BYTES	32
+
+struct tcm_frame_record {
+	u64 ts_ns;
+	u16 len;
+	u8 data[TCM_FRAME_DUMP_BYTES];
+};
+
+struct tcm_decoded_point {
+	u32 idx;
+	u32 cls;
+	u32 x;
+	u32 y;
+	u32 z;
+	u32 wx;
+	u32 wy;
+};
+
 struct tcm_data {
 	struct i2c_client *client;
 	struct input_dev *input;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *enable_gpio;
 	struct completion response;
+	struct completion delta_done;
 	struct touchscreen_properties props;
 	struct regulator_bulk_data supplies[2];
 
 	u16 max_x;
 	u16 max_y;
 	struct tcm_report_layout layout;
+	bool wait_delta;
+	u8 delta_code;
+	u16 delta_len;
+	char synth_report[256];
+
+	spinlock_t frame_lock;
+	struct tcm_frame_record frame_ring[TCM_FRAME_RING_SIZE];
+	u32 frame_count;
+	struct dentry *debugfs_dir;
+
 	u16 buf_size;
 	char buf[256];
 };
@@ -402,12 +436,71 @@ static bool tcm_parse_touch_report_config(struct tcm_report_layout *layout,
 	return true;
 }
 
+static void tcm_decode_object(const struct tcm_report_layout *layout,
+			      const u8 *payload, u16 bit_pos,
+			      struct tcm_decoded_point *pt)
+{
+	pt->idx = layout->idx.nbits ?
+		tcm_get_bits(payload, bit_pos + layout->idx.bit_offset, layout->idx.nbits) : 0;
+	pt->cls = layout->cls.nbits ?
+		tcm_get_bits(payload, bit_pos + layout->cls.bit_offset, layout->cls.nbits) : 1;
+	pt->x = tcm_get_bits(payload, bit_pos + layout->x.bit_offset, layout->x.nbits);
+	pt->y = tcm_get_bits(payload, bit_pos + layout->y.bit_offset, layout->y.nbits);
+	pt->z = layout->z.nbits ?
+		tcm_get_bits(payload, bit_pos + layout->z.bit_offset, layout->z.nbits) : 64;
+	pt->wx = layout->wx.nbits ?
+		tcm_get_bits(payload, bit_pos + layout->wx.bit_offset, layout->wx.nbits) : 0;
+	pt->wy = layout->wy.nbits ?
+		tcm_get_bits(payload, bit_pos + layout->wy.bit_offset, layout->wy.nbits) : 0;
+}
+
+static unsigned int tcm_count_active_objects(const struct tcm_report_layout *layout,
+					     const u8 *payload, size_t len)
+{
+	size_t total_bits = len * 8;
+	unsigned int active = 0;
+	u16 bit_pos;
+
+	if (!layout->obj_bits || total_bits < layout->pre_bits)
+		return 0;
+
+	for (bit_pos = layout->pre_bits;
+	     bit_pos + layout->obj_bits <= total_bits;
+	     bit_pos += layout->obj_bits) {
+		struct tcm_decoded_point pt;
+
+		tcm_decode_object(layout, payload, bit_pos, &pt);
+		if (pt.cls != 0 && pt.idx < 10)
+			active++;
+	}
+
+	return active;
+}
+
+static void tcm_record_frame(struct tcm_data *tcm, const void *buf, size_t len)
+{
+	struct tcm_frame_record *rec;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tcm->frame_lock, flags);
+	rec = &tcm->frame_ring[tcm->frame_count % TCM_FRAME_RING_SIZE];
+	rec->ts_ns = ktime_get_boottime_ns();
+	rec->len = min_t(size_t, len, U16_MAX);
+	memcpy(rec->data, buf, min_t(size_t, len, TCM_FRAME_DUMP_BYTES));
+	tcm->frame_count++;
+	spin_unlock_irqrestore(&tcm->frame_lock, flags);
+}
+
 static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t len)
 {
 	const struct tcm_report_layout *layout = &tcm->layout;
+	const u8 *raw_buf = (const u8 *)buf;
+	const size_t raw_len = len;
 	const u8 *payload;
 	size_t total_bits;
 	u16 bit_pos;
+
+	tcm_record_frame(tcm, raw_buf, raw_len);
 
 	if (!tcm->input)
 		return 0;
@@ -425,43 +518,37 @@ static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t
 	for (bit_pos = layout->pre_bits;
 	     bit_pos + layout->obj_bits <= total_bits;
 	     bit_pos += layout->obj_bits) {
-		u32 idx = layout->idx.nbits ?
-			tcm_get_bits(payload, bit_pos + layout->idx.bit_offset, layout->idx.nbits) : 0;
-		u32 cls = layout->cls.nbits ?
-			tcm_get_bits(payload, bit_pos + layout->cls.bit_offset, layout->cls.nbits) : 1;
-		u32 x = tcm_get_bits(payload, bit_pos + layout->x.bit_offset, layout->x.nbits);
-		u32 y = tcm_get_bits(payload, bit_pos + layout->y.bit_offset, layout->y.nbits);
-		u32 z = layout->z.nbits ?
-			tcm_get_bits(payload, bit_pos + layout->z.bit_offset, layout->z.nbits) : 64;
-		u32 wx = layout->wx.nbits ?
-			tcm_get_bits(payload, bit_pos + layout->wx.bit_offset, layout->wx.nbits) : 0;
-		u32 wy = layout->wy.nbits ?
-			tcm_get_bits(payload, bit_pos + layout->wy.bit_offset, layout->wy.nbits) : 0;
-		u8 major_width = min_t(u32, wy, 255);
-		u8 minor_width = min_t(u32, wx, 255);
+		struct tcm_decoded_point pt;
+		u8 major_width;
+		u8 minor_width;
 
-		if (cls == 0 || idx >= 10)
+		tcm_decode_object(layout, payload, bit_pos, &pt);
+		if (pt.cls == 0 || pt.idx >= 10)
 			continue;
 
+		minor_width = min_t(u32, pt.wx, 255);
+		major_width = min_t(u32, pt.wy, 255);
 		if (minor_width > major_width)
 			swap(major_width, minor_width);
 
-		if (x > tcm->max_x || y > tcm->max_y)
-			dev_warn_once(&tcm->client->dev,
-				      "touch coords out of range: idx=%u x=%u y=%u (max %ux%u)\n",
-				      idx, x, y, tcm->max_x, tcm->max_y);
+		if (pt.x > tcm->max_x || pt.y > tcm->max_y)
+			dev_info_ratelimited(&tcm->client->dev,
+					     "touch coords out of range: idx=%u x=%u y=%u (max %ux%u) raw=%*ph\n",
+					     pt.idx, pt.x, pt.y,
+					     tcm->max_x, tcm->max_y,
+					     min_t(int, raw_len, 16), raw_buf);
 
 		dev_dbg(&tcm->client->dev, "touch report: idx %u cls %u x %u y %u\n",
-			idx, cls, x, y);
+			pt.idx, pt.cls, pt.x, pt.y);
 
-		input_mt_slot(tcm->input, idx);
+		input_mt_slot(tcm->input, pt.idx);
 		input_mt_report_slot_state(tcm->input, MT_TOOL_FINGER, true);
 
-		touchscreen_report_pos(tcm->input, &tcm->props, x, y, true);
+		touchscreen_report_pos(tcm->input, &tcm->props, pt.x, pt.y, true);
 
 		input_report_abs(tcm->input, ABS_MT_TOUCH_MAJOR, major_width);
 		input_report_abs(tcm->input, ABS_MT_TOUCH_MINOR, minor_width);
-		input_report_abs(tcm->input, ABS_MT_PRESSURE, min_t(u32, z, 255));
+		input_report_abs(tcm->input, ABS_MT_PRESSURE, min_t(u32, pt.z, 255));
 	}
 
 	input_mt_sync_frame(tcm->input);
@@ -505,8 +592,20 @@ static irqreturn_t tcm_report_irq(int irq, void *data)
 
 	dev_dbg(&tcm->client->dev, "report %#x len %u\n", header->code, len);
 
+	if (tcm->wait_delta && header->code == REPORT_DELTA) {
+		tcm->delta_code = header->code;
+		tcm->delta_len = len;
+		tcm->wait_delta = false;
+		complete(&tcm->delta_done);
+		return IRQ_HANDLED;
+	}
+
 	if (len > sizeof(buf) - sizeof(*header)) {
-		dev_err(&tcm->client->dev, "report too long: %u\n", len);
+		if (header->code == REPORT_DELTA || header->code == REPORT_RAW)
+			dev_dbg(&tcm->client->dev, "large report %#x len %u\n",
+				header->code, len);
+		else
+			dev_err(&tcm->client->dev, "report too long: %u\n", len);
 		return IRQ_HANDLED;
 	}
 
@@ -590,7 +689,97 @@ static int tcm_hw_init(struct tcm_data *tcm, u16 *max_x, u16 *max_y)
 	tcm->max_x = *max_x;
 	tcm->max_y = *max_y;
 
+	{
+		static const u8 ref_obj[12] = {
+			0x10, 0x5c, 0x0c, 0xd0, 0x31, 0x0a,
+			0x60, 0x00, 0x00, 0x03, 0x00, 0x23,
+		};
+		u8 test_buf[24] = { 0 };
+		size_t pre_bytes = DIV_ROUND_UP(tcm->layout.pre_bits, 8);
+		size_t obj_bytes = DIV_ROUND_UP(tcm->layout.obj_bits, 8);
+		unsigned int zero_active;
+		unsigned int ref_active = 0;
+		struct tcm_decoded_point pt = {};
+		u8 delta_rep = REPORT_DELTA;
+		int dret_en, dret_dis = 0;
+		unsigned long dwait = 0;
+
+		zero_active = tcm_count_active_objects(&tcm->layout, test_buf, pre_bytes);
+		if (pre_bytes + obj_bytes <= sizeof(test_buf) && obj_bytes == sizeof(ref_obj)) {
+			memcpy(test_buf + pre_bytes, ref_obj, sizeof(ref_obj));
+			ref_active = tcm_count_active_objects(&tcm->layout, test_buf,
+							      pre_bytes + obj_bytes);
+			tcm_decode_object(&tcm->layout, test_buf, tcm->layout.pre_bits, &pt);
+		}
+
+		reinit_completion(&tcm->delta_done);
+		tcm->delta_code = 0;
+		tcm->delta_len = 0;
+		tcm->wait_delta = true;
+		dret_en = tcm_write_message(tcm, TCM_ENABLE_REPORT, &delta_rep, 1);
+		if (!dret_en) {
+			dwait = wait_for_completion_timeout(&tcm->delta_done,
+							    msecs_to_jiffies(250));
+			tcm->wait_delta = false;
+			dret_dis = tcm_write_message(tcm, TCM_DISABLE_REPORT, &delta_rep, 1);
+		} else {
+			tcm->wait_delta = false;
+		}
+
+		scnprintf(tcm->synth_report, sizeof(tcm->synth_report),
+			  "zero_len=%zu active=%u; ref_active=%u idx=%u cls=%u x=%u y=%u wx=%u wy=%u in_range=%d; delta_en=%d wait=%lu code=%#x len=%u dis=%d",
+			  pre_bytes, zero_active, ref_active, pt.idx, pt.cls,
+			  pt.x, pt.y, pt.wx, pt.wy,
+			  (pt.x <= tcm->max_x && pt.y <= tcm->max_y),
+			  dret_en, dwait, tcm->delta_code, tcm->delta_len, dret_dis);
+		dev_info(&tcm->client->dev, "synthetic check: %s\n", tcm->synth_report);
+	}
+
 	return 0;
+}
+
+static int tcm_frames_show(struct seq_file *s, void *unused)
+{
+	struct tcm_data *tcm = s->private;
+	struct tcm_frame_record copy[TCM_FRAME_RING_SIZE];
+	u32 count, start, n, i;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tcm->frame_lock, flags);
+	count = tcm->frame_count;
+	n = min_t(u32, count, TCM_FRAME_RING_SIZE);
+	start = count - n;
+	for (i = 0; i < n; i++)
+		copy[i] = tcm->frame_ring[(start + i) % TCM_FRAME_RING_SIZE];
+	spin_unlock_irqrestore(&tcm->frame_lock, flags);
+
+	seq_printf(s, "total_frames=%u buffered=%u\n", count, n);
+	for (i = 0; i < n; i++) {
+		u16 dump_len = min_t(u16, copy[i].len, TCM_FRAME_DUMP_BYTES);
+
+		seq_printf(s, "[%u] ts_ns=%llu len=%u data=%*ph\n",
+			   start + i, copy[i].ts_ns, copy[i].len,
+			   dump_len, copy[i].data);
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tcm_frames);
+
+static int tcm_synth_show(struct seq_file *s, void *unused)
+{
+	struct tcm_data *tcm = s->private;
+
+	seq_printf(s, "%s\n", tcm->synth_report);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tcm_synth);
+
+static void tcm_debugfs_remove(void *data)
+{
+	struct dentry *dir = data;
+
+	debugfs_remove_recursive(dir);
 }
 
 static int tcm_power_on(struct tcm_data *tcm)
@@ -633,6 +822,8 @@ static int tcm_probe(struct i2c_client *client)
 	tcm->client = client;
 
 	init_completion(&tcm->response);
+	init_completion(&tcm->delta_done);
+	spin_lock_init(&tcm->frame_lock);
 
 	tcm->supplies[0].supply = "vdd";
 	tcm->supplies[1].supply = "vcc";
@@ -696,6 +887,15 @@ static int tcm_probe(struct i2c_client *client)
 	ret = input_register_device(tcm->input);
 	if (ret)
 		return ret;
+
+	tcm->debugfs_dir = debugfs_create_dir("synaptics-tcm", NULL);
+	if (!IS_ERR_OR_NULL(tcm->debugfs_dir)) {
+		debugfs_create_file("frames", 0444, tcm->debugfs_dir, tcm, &tcm_frames_fops);
+		debugfs_create_file("synthetic_check", 0444, tcm->debugfs_dir, tcm,
+				    &tcm_synth_fops);
+		devm_add_action_or_reset(&client->dev, tcm_debugfs_remove,
+					 tcm->debugfs_dir);
+	}
 
 	return 0;
 }
