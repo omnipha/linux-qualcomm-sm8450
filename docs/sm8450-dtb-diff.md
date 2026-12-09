@@ -1535,4 +1535,23 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   - **Befund:** `CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT=y` (`out/.config:4612`) aktiviert `ARM_SMMU_sCR0_USFCFG` (`drivers/iommu/arm/arm-smmu/arm-smmu.c:1695`), sodass nicht in `iommus` geführte DMA-Master blockiert werden. In `t20_mainline.dts`/`t21d_smmu.dts`/`t21_mainline.dts` fehlt am aktiven `usb-ml@a600000` das Upstream-`iommus = <&apps_smmu 0x0 0x0>;` (`arch/arm64/boot/dts/qcom/sm8450.dtsi:5486`), wodurch `dwc3`-USB-DMA bei `GET_DESCRIPTOR` (`t=+6 s`) abgewiesen wird (`error -110/-71`), nachdem `gadget-setup.sh` bereits lief (`panic_on_no_udc=1` greift nicht).
 - **Status & Vorbau:** `out/dist/cont42/vendor_boot-e-nocs.img` (`t21e_nocs.dts`, Stage C + 4 NOCs) ist vorbereitet; weiterer Hardware-Test (Image E, `usb-ml` `iommus` + `arm-smmu.disable_bypass=0`, Task 3 `DRM_MSM`-KMS) erfordert manuelles Tasten-Recovery in ABL-Fastboot (`18d1:d00d`).
 
+## 41. `cont46` (Issue #13) — Post-Recovery Isolation Test (`boot-c` + `vendor_boot-g`) Proves `apps-smmu` + 4 NOCs + `usb-ml` `iommus` Healthy (10+ min) (2026-12-09)
+
+- **Context & Test Pairing (`RE547F` / `b45e5986`, slot `_a`, pre-flash `current-slot: a`, `slot-retry-count:a: 7`):**
+  - After Image G (`cont45`: `boot-g.img` + `vendor_boot-g.img`) hard-hung pre-USB without `panic=600` return and the owner recovered the unit to ABL fastboot (`18d1:d00d`), `boot_a` was paired with `out/dist/cont41/boot-c.img` (`sha256: 9abff52e13490ab18ac5376533a5c49ea0b917e7964cbe78b3fc540dd97dde17`, `GPIO_SHARED_PROXY=m`, holding off `s6e3hc3`/`msm_drm_bind`) and `vendor_boot_a` kept on `out/dist/cont45/vendor_boot-g.img` (`sha256: aa697d505bff43e408faea3f11de4d2fa61c8a6cb3eda250c60918f8a5495afe`, `t21g_combined.dts`: Stage C + 4 NOCs + `apps-smmu@15000000` + `mdss` `iommus <0x2800 0x402>` + `usb-ml` `iommus <0x0 0x0>`).
+  - Note: `boot-c.img` cmdline carries `panic_on_no_udc=1 oops=panic panic=600` and does **not** pass `arm-smmu.disable_bypass=0`, so `CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT=y` remained active.
+- **Measurement ([`out/dist/cont46/flash-stageH.log`](../out/dist/cont46/flash-stageH.log), [`out/dist/cont46/dmesg-bootc-vendorg.txt`](../out/dist/cont46/dmesg-bootc-vendorg.txt), `2026-12-09T10:40:07Z`):**
+  - **USB enumeration & pstore:** `1d6b:0104` (`rndis_host` + `cdc_acm` `/dev/ttyACM0`) enumerated cleanly at `t=6.2 s` (`usb 1-1: new high-speed USB device number 7`); shell responsive at `t=6.5 s`; `/sys/fs/pstore` empty (`total 0`).
+  - **Driver probes (`dmesg`):**
+    - `15000000.apps-smmu` (`arm-smmu`): **`0`** (`preserved 0 boot mappings`; `a600000.usb-ml` added to IOMMU group `8`, `ae00000.display-subsystem-ml` to IOMMU group `10`).
+    - All 4 NOCs (`soc:interconnect@1`, `1500000.interconnect`, `1740000.interconnect`, `19100000.interconnect`, `qnoc-sm8450`): **`0`**.
+    - `a600000.usb-ml` (`dwc3-qcom`): **`0`** (`0.699399 s`).
+    - `msm-mdss`: **`0`**, `msm_dpu`: **`0`**, `msm_dsi`: **`0`**, `disp_cc-sm8450`: **`0`**, `qcom-rpmhpd`: **`0`**; `ae94000.dsi.0` (`panel-samsung-s6e3hc3`) remained deferred (`-517`, `supplier display-panel-avdd-regulator not ready`) because `GPIO_SHARED_PROXY=m` in `boot-c.img`, preventing `msm_drm_bind()`.
+    - `/dev/dri/card0` remained on `b8000000.framebuffer` (`simpledrm`).
+  - **10-minute stability & post-boot return:** USB gadget `1d6b:0104` and `/dev/ttyACM0` remained alive and responsive across all polls through `t=605.8 s` (`10:50:13Z`) with zero USB disconnects or kernel panics (`panic=600` did not trigger). Triggered `/sbin/reboot-bootloader 2` at `t=605.8 s` -> returned cleanly to ABL fastboot (`18d1:d00d`, `usb 1-1: device number 8`) at `t=612.2 s`; post-boot `current-slot: a`, `slot-retry-count:a: 7`.
+- **Verdict:**
+  - `apps-smmu@15000000` + 4 NOCs + `usb-ml@a600000` `iommus` (`<0x0 0x0>`) are proven healthy and stable for >10 minutes (even with `disable_bypass=1` default).
+  - The `cont45` Image-G hard hang is isolated to the `msm_drm_bind()` / `dpu_kms_hw_init()` / `mdss` IOMMU-attach (`0x2800 0x402`) / `drm_client_setup()` path triggered once `GPIO_SHARED_PROXY=y` allows `s6e3hc3` to bind.
+
+
 
