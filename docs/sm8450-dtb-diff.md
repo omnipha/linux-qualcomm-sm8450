@@ -1804,6 +1804,20 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   - **Run 1 (`vendor_boot-l.img` with `msi-map` -> `&gic_its`):** `Bluetooth: hci0` completed QCA setup + LE scan, PCIe Gen 2 x1 enumerated `0000:01:00.0` (`17cb:1103` / `17cb:0108`), `ath11k_pci` failed `failed to enable msi: -22` (`gic_its` unavailable / `interrupt-map` `#address-cells` mismatch).
   - **Run 2 (`vendor_boot-l2.img`, DW iMSI-RX):** Zero GIC warnings; `ath11k_pci` allocated `32` MSIs (`DW-PCI-MSI-0000:01:00.0`, IRQ `150..174`), probed `wcn6855 hw2.1` (`fw_build_id WLAN.HSP.1.1-03125-QCAHSPSWPL_V1_V2_SILICONZ_LITE-3.6510.41`), registered `wlp1s0` (renamed from `wlan0`), and **`iw dev wlp1s0 scan` returned `14` APs** (`2412–2472 MHz`, `-50` to `-74 dBm`). Simultaneous `hci0` BT setup (`BTFW.HSP.2.1.0-00660-USB_UART_PATCHZ-6`, `btmgmt public-addr` -> `power on` -> `le on` -> `btmgmt find` BLE scan) and native `keel`/`deck`/`rudder` UI remained live and stable.
 
+## 55. `cont61` / `cont62` (Issue #16) — Synaptics S3908 Touchscreen Bring-Up & Evdev/Libinput Verification on `RMX3300` (2026-12-09)
+
+- **Driver (`drivers/input/touchscreen/synaptics_s3908.c`, `Kconfig`, `Makefile`) & Defconfig (`arch/arm64/configs/omnipha_sm8450_defconfig`):**
+  - Added `drivers/input/touchscreen/synaptics_s3908.c` (`compatible = "syna,s3908"`, `synaptics-tcm`) with `CONFIG_TOUCHSCREEN_SYNAPTICS_S3908=y` built-in (initramfs loads no modules).
+- **Devicetree (`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts` & `out/dist/cont61/t21m_combined.dtb`):**
+  - Enabled `&qup_i2c4_data_clk` (`drive-strength = <2>; bias-pull-up;`), `&gpi_dma0`, and `&i2c4` (`990000.i2c`, `clock-frequency = <400000>; status = "okay";`), adding `touchscreen@4b` (`compatible = "syna,s3908"`, `reg = <0x4b>`, `interrupt-parent = <&tlmm>`, `interrupts = <21 IRQ_TYPE_LEVEL_LOW>`, `reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>`, `vdd-supply = <&pm8350c_l3>`, `vcc-supply = <&pm8450_l4>`, `pinctrl-0 = <&ts_int_active &ts_reset_active>` on `gpio21`/`gpio20`).
+- **Verification on `b45e5986` (`out/dist/cont61/probe-run4-touch.txt` & live device SSH `172.16.42.1`):**
+  - `dmesg` (`run4` / live `#10`): `synaptics-tcm 5-004b: Synaptics TCM s3908-15.0.0 v1 mode 1`, `App fw v1.0 (AB172015) status 0 max 5759x12863`, `input: Synaptics TCM Oncell Touchscreen as /devices/platform/soc/9c0000.geniqup-ml/990000.i2c-ml/i2c-5/5-004b/input/input2`, `probe of 5-004b with driver synaptics-tcm returned 0 after 148972 usecs` (`157606 usecs` on live boot `#10`).
+  - `/dev/input/event2` (`udevadm` & evdev ioctls): `ID_INPUT=1`, `ID_INPUT_TOUCHSCREEN=1`, `ID_BUS=i2c`, `ID_PATH=platform-990000.i2c-ml`, `INPUT_PROP_DIRECT`, `EV_SYN`/`EV_KEY`/`EV_ABS`, `ABS_MT_SLOT` `0..9`, `ABS_MT_POSITION_X` `0..5759`, `ABS_MT_POSITION_Y` `0..12863` (matches `1080x2412` display aspect at `16/3` subpixel scale), `ABS_MT_TOUCH_MAJOR`/`MINOR`/`PRESSURE` `0..255`.
+  - `/proc/interrupts`: IRQ `140` (`msmgpio 21 Level synaptics_tcm_report`) count `10` (`run4`) / `11` (live idle `#10`, `gpio20` `out high`, `gpio21` `in high`).
+  - `phoc` (`PID 5275`, `libinput.so.10.13.0`) holds `/dev/input/event2` open on fd `25`; `libinput_udev_assign_seat("seat0")` enumerates `event2` (`Synaptics TCM Oncell Touchscreen`) with `LIBINPUT_DEVICE_CAP_TOUCH = 1` (`touch_count = 10`).
+  - Open item (requires human physical touch): live `ABS_MT_POSITION_X`/`Y` tap transcript and touch-unlock of the Phosh lockscreen.
+
+
 
 
 

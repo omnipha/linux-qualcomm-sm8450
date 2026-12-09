@@ -782,6 +782,36 @@
 	status = "okay";
 };
 
+&qup_i2c4_data_clk {
+	drive-strength = <2>;
+	bias-pull-up;
+};
+
+&gpi_dma0 {
+	status = "okay";
+};
+
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@4b {
+		compatible = "syna,s3908";
+		reg = <0x4b>;
+
+		interrupt-parent = <&tlmm>;
+		interrupts = <21 IRQ_TYPE_LEVEL_LOW>;
+
+		reset-gpios = <&tlmm 20 GPIO_ACTIVE_LOW>;
+
+		vdd-supply = <&pm8350c_l3>;
+		vcc-supply = <&pm8450_l4>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_int_active &ts_reset_active>;
+	};
+};
+
 &qupv3_id_0 {
 	status = "okay";
 };
@@ -823,6 +853,22 @@
 		function = "mdp_vsync";
 		drive-strength = <2>;
 		bias-pull-down;
+	};
+
+	ts_int_active: ts-int-active-state {
+		pins = "gpio21";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+		input-enable;
+	};
+
+	ts_reset_active: ts-reset-active-state {
+		pins = "gpio20";
+		function = "gpio";
+		drive-strength = <8>;
+		output-low;
+		bias-disable;
 	};
 
 	wlan_en: wlan-en-state {
