@@ -149,4 +149,30 @@ When launching `phoc` + `phosh` from systemd / seatd on Debian `trixie` (modeled
   - Hardware MISR/CRC on live UI: `lm` CRCs `0xf2e54134` (`lm_0`) and `0xb0bdca23` (`lm_1`), `encoder` (`INTF_1` post-DSC) CRC `0x817bb2f7` — all constant across `8/8` measured consecutive frames.
 - **Remaining Gaps for Interactive Native `deck`/`keel`/`rudder`:** (1) touchscreen input driver/DT (`event0..2` are still PMIC/GPIO keys only), (2) Adreno 730 GPU DT/firmware (`a730_sqe.fw` / `kgsl` + `freedreno`), and (3) `omnipha/keel`, `omnipha/deck`, `omnipha/rudder` `.deb` packages.
 
+---
+
+## 9. Native `keel`/`deck`/`rudder` `0.59.0` (Debian `forky`) & SSH-over-USB-C (`cont58` Run 2, Issues #13 / #14, 2026-12-09)
+
+- **Native `arm64` `.deb` Packaging (`~/github_repos/{keel,rudder,deck}` `v0.59.0`):**
+  - `trixie` lacks `libwlroots-0.20-dev`, `gsettings-desktop-schemas >= 49`, `gnome-shell-common >= 49`, and `libgnome-desktop-3 >= 51`. Built all three packages natively in an unprivileged `mmdebstrap --mode=unshare` + `bwrap` Debian `forky` `arm64` environment (`qemu-user-binfmt`); preserved unmodified source repos (`keel`/`deck`/`rudder` clean) and archived runtime + debug `.deb` artifacts under `out/dist/cont58/debs/`.
+  - `keel` (`phoc_0.59.0_arm64.deb`): built with `DEB_BUILD_PROFILES="nodoc nocheck pkg.phoc.embedwlroots"` (`-Dembed-wlroots=enabled --default-library=static`) so Phoc's 5 bundled `wlroots 0.20.2` patches (`text-input-v2` + `layer-shell`) are compiled statically into `/usr/bin/phoc`.
+  - `rudder` (`phosh-osk-stevia_0.59.0_arm64.deb`, `-common`, `-uim`): built with `DEB_BUILD_PROFILES="nodoc nocheck"` (`/usr/bin/phosh-osk-stevia`).
+  - `deck` (`phosh_0.59.0_arm64.deb`, `libphosh-0.45-0`, `phosh-common`, `phosh-plugins`, `phosh-mobile-tweaks`): built with `DEB_BUILD_PROFILES="nodoc nocheck"` (including `phosh-pin-tool` via Cargo and `/usr/libexec/phosh`).
+- **Trixie Fallback Preserved:** `out/dist/debian-rootfs-ui-trixie-fallback-arm64.img` (`2,726,297,600` B, `sha256: 50c8cafb0ac7bbdc02abe09eb8ba13e76f0e8770f7df25b4f93ce7b232210825`, Debian `trixie` `0.46`/`1.43.1`).
+- **Debian `forky` UI + SSH Rootfs (`out/dist/debian-rootfs-ui-arm64.img`, `2,147,483,648` B / `2.0 GiB`, `sha256: 080723086b9a7157a3a7d68ac5b721b828c8b0d065821db85468358251a28e6a`):**
+  - Built via `mmdebstrap --mode=unshare --arch=arm64 --variant=minbase --format=tar` + `/sbin/mke2fs -t ext4 -d -` (`e2fsck -fn`: `26284` files, `297760/524288` blocks), installing the native `.deb`s + `gnome-settings-daemon-common 51.0-2` + `openssh-server 1:10.6p2-1`.
+  - **`/init` & Permissions Fix:** mounts `proc`, `sysfs`, `debugfs` (`/sys/kernel/debug`), `devtmpfs`, `devpts`, `/dev/shm` (`tmpfs`), starts `systemd-udevd`, `dbus-daemon --system`, `/usr/sbin/sshd -E /run/sshd.log`, `seatd -u root -g root`, and `/usr/local/bin/gt2pro-phoc-start` (`gt2pro-phosh-child` launches `/usr/bin/phosh-osk-stevia` + `/usr/libexec/phosh`). Directory permissions hardened explicitly (`0755 root:root` on `/`, `/etc`, `/usr` so `glycin`'s `bwrap --unshare-all` SVG icon loaders succeed; `0700 root:root` on `/root`, `/root/.ssh`; `0600` on `/root/.ssh/authorized_keys`).
+  - **SSH-over-USB-C (`usb0`, Issue #14):** `/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf` sets `ListenAddress 172.16.42.1`, `PermitRootLogin prohibit-password`, `PasswordAuthentication no`, `PubkeyAuthentication yes` with owner public key `vmware007-flash` (`ed25519`) in `/root/.ssh/authorized_keys`.
+- **Channel Matrix (mb009, measured 2026-12-09):**
+  - `fastboot` (`18d1:d00d`, `-s b45e5986`): `boot_a` / `vendor_boot_a` flash & slot recovery only.
+  - `/dev/ttyACM0` (`1d6b:0104` CDC ACM): initramfs + `/bin/sh` rescue console.
+  - HTTP `http://172.16.42.1:8080`: read-only live dmesg & `/run/pstore/` artifacts.
+  - **SSH `root@172.16.42.1:22` (`usb0` <-> `172.16.42.2`): primary read/write userspace iteration channel** (`ssh`/`scp`, no reflash).
+- **Live Verification (`RE547F`/`b45e5986`, `boot-dsc12-rc.img` + `vendor_boot-k.img`, booted `19:17:10Z`):**
+  - `SSH round-trip PASS` on Attempt 1 (`t=109.8s`, `out/dist/cont58/ssh-roundtrip.txt`): `Linux debian-gt2pro 7.3.0-g53c791c8082c-dirty #8 SMP PREEMPT`, `uid=0`, `/root/.probe` rw verified, `/debian.img (deleted) on / type ext4 (rw,relatime)`. Live `scp` + `gt2pro-phoc-start` iteration verified without reboot.
+  - Native stack running on `/dev/dri/card1` (`DSI-1` `1080x2412@120Hz`, `pitch[0]=4320`, `pixman`): `Phoc 0.59.0` (`PID 296`), `Phosh 0.59.0` (`PID 314`, `Phosh ready after 1.05s`), `Stevia 0.59.0` (`PID 317`), `sshd` (`PID 285`), `seatd` (`PID 286`).
+  - `CRC_LM` (`10/10` frames `0xff440ce0 0xe4337e44`), `CRC_ENCODER` (`10/10` frames `0x0f89626f`), `ui-native-screenshot.png` (`27K` PNG), zero DPU/DSI/IOMMU/underrun errors in `dmesg-native.txt`, stable > `215 s`.
+- **Remaining Gaps:** (1) touchscreen input driver/DT (`event0..2` remain PMIC/GPIO keys only), (2) Adreno 730 GPU DT/firmware (`a730_sqe.fw` / `kgsl` + `freedreno`), (3) repository package rename `#1` (`keel`/`deck`/`rudder`) and Omnipha APT repo publishing, (4) persistent `userdata` partition mount (`rw`) vs RAM loop (`debian.img` on `/dev/loop0`).
+
+
 
