@@ -1708,3 +1708,10 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   - **>10-minute post-render stability:** Monitored `31` consecutive polls over **`629.9 s`** post-render (`/proc/uptime = 663.76 s` final) — all `31/31` polls reported `DSI=connected/enabled`, `ALIVE=1`, zero resets, zero USB disconnects. Returned cleanly via `/sbin/reboot-bootloader 2` to ABL fastboot (`18d1:d00d` Dev 032, `current-slot: a`, `slot-retry-count:a: 7`).
 - **Verdict & Next Step:**
   - **PASS (userspace DRM KMS render verified on `card1-DSI-1` + >10 min stable).** Issue #13 remains **OPEN** awaiting an **owner photo** of the physical panel output (`fastboot -s b45e5986 reboot` boots `boot-modetest.img` and auto-renders the `1080x2412` test pattern in ~7 s).
+
+## 49. `cont54` (Issue #13) — Unflashed Reboot & Held DRM Frame (`fb=96` on CRTC `91`) for Owner Panel Photo (2026-12-09)
+
+- **Action (`out/dist/cont54/cont54-hold.log`, `dmesg-cont54.txt`):** Verified `18d1:d00d` Dev 032 (`b45e5986`, `current-slot: a`, `slot-retry-count:a: 7`, zero flashing) and issued `fastboot -s b45e5986 reboot` at **`15:17:48Z` (`16:17:48 CET`)**.
+- **Verification:** `/dev/ttyACM0` enumerated at **`t=6.57 s`** (`15:17:55Z`). Confirmed `drm-kms-render` (`PID 178`, `DRM_RENDER_ALIVE=1`, `SETCRTC: OK`, `DIRTYFB: rc=0`) and read-only `modetest -M msm -p` showing CRTC `91` driving `fb=96` (`1080x2412@120.00Hz`), `card1-DSI-1` = `connected`/`enabled`/`1080x2412`, and USB gadget `1d6b:0104` active across `3/3` hold polls (`UPTIME=56.78 s`).
+- **Photo Window:** Opened at **`15:18:50Z` (`16:18:50 CET`)** with **no further reboot**, holding the rendered frame indefinitely on `card1-DSI-1` for the owner photo.
+
