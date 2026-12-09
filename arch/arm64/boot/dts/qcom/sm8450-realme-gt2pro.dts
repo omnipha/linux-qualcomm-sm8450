@@ -917,6 +917,16 @@
 	};
 };
 
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8450/adsp.mdt";
+	status = "okay";
+};
+
+&remoteproc_cdsp {
+	firmware-name = "qcom/sm8450/cdsp.mdt";
+	status = "okay";
+};
+
 &uart7 {
 	status = "okay";
 };

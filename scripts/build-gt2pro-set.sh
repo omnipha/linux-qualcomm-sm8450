@@ -34,6 +34,13 @@ sync_rootfs_helpers() {
 	printf 'ath11k_pci\nhci_uart\n' | sudo tee "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf" >/dev/null
 	sudo chmod 0644 "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 
+	if [ -d "${OUT_DIR}/firmware/qcom/sm8450" ]; then
+		sudo mkdir -p "${mnt}/lib/firmware/qcom/sm8450"
+		sudo cp -a "${OUT_DIR}/firmware/qcom/sm8450/." "${mnt}/lib/firmware/qcom/sm8450/"
+		sudo chown -R root:root "${mnt}/lib/firmware/qcom/sm8450"
+		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom/sm8450"
+	fi
+
 	sudo tee "${mnt}/init" >/dev/null <<'EOF'
 #!/bin/sh
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

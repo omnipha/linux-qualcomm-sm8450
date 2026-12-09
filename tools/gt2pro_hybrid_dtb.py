@@ -141,14 +141,14 @@ def node_prop_indent(block: str) -> str:
 
 
 def set_prop(block: str, prop: str, new_line_with_indent: str) -> str:
-    """Replace `prop = ...;` or `prop;` at this node's own indent, else insert before phandle/end."""
+    """Replace `prop = ...;` or `prop;` at this node's own indent, else insert right after `{`."""
     indent = node_prop_indent(block)
     pat = re.compile(rf'(?m)^{indent}{re.escape(prop)}(?:\s*=.*?)?;\s*$')
     if pat.search(block):
         return pat.sub(new_line_with_indent, block, count=1)
-    ph = re.search(rf'(?m)^{indent}phandle\s*=', block)
-    if ph:
-        return block[:ph.start()] + new_line_with_indent + "\n" + block[ph.start():]
+    open_nl = block.find("\n", block.find("{"))
+    if open_nl != -1:
+        return block[:open_nl + 1] + new_line_with_indent + "\n" + block[open_nl + 1:]
     close = block.rfind("}")
     return block[:close] + new_line_with_indent + "\n" + block[close:]
 
@@ -1261,6 +1261,76 @@ def patch_add_mainline_nodes(dts: str) -> str:
     return dts
 
 
+def patch_remoteprocs(dts: str) -> str:
+    def _aoss(blk: str) -> str:
+        return set_prop(
+            blk,
+            "compatible",
+            '\t\t\tcompatible = "qcom,sm8450-aoss-qmp", "qcom,aoss-qmp";',
+        )
+
+    dts = replace_node_body(dts, "/soc/power-controller@c300000", _aoss)
+
+    adsp_ml = """\t\tremoteproc-adsp@03000000 {
+\t\t\tcompatible = "qcom,sm8450-adsp-pas";
+\t\t\treg = <0x3000000 0x10000>;
+\t\t\tinterrupts-extended = <0x3d 0x06 0x01 0x45 0x00 0x00 0x45 0x01 0x00 0x45 0x02 0x00 0x45 0x03 0x00>;
+\t\t\tinterrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+\t\t\tclocks = <0x1f 0x00>;
+\t\t\tclock-names = "xo";
+\t\t\tpower-domains = <0x572 4 0x572 5>;
+\t\t\tpower-domain-names = "lcx", "lmx";
+\t\t\tmemory-region = <0x44>;
+\t\t\tqcom,qmp = <0x41>;
+\t\t\tqcom,smem-states = <0x46 0x00>;
+\t\t\tqcom,smem-state-names = "stop";
+\t\t\tfirmware-name = "qcom/sm8450/adsp.mdt";
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0xa9>;
+
+\t\t\tglink-edge {
+\t\t\t\tinterrupts-extended = <0x47 0x03 0x00 0x01>;
+\t\t\t\tmboxes = <0x47 0x03 0x00>;
+\t\t\t\tlabel = "lpass";
+\t\t\t\tqcom,remote-pid = <0x02>;
+\t\t\t\tphandle = <0x312>;
+\t\t\t};
+\t\t};"""
+    dts = replace_node(dts, "/soc/remoteproc-adsp@03000000", adsp_ml)
+
+    cdsp_ml = """\t\tremoteproc-cdsp@32300000 {
+\t\t\tcompatible = "qcom,sm8450-cdsp-pas";
+\t\t\treg = <0x32300000 0x10000>;
+\t\t\tinterrupts-extended = <0x01 0x00 0x242 0x01 0x4a 0x00 0x00 0x4a 0x01 0x00 0x4a 0x02 0x00 0x4a 0x03 0x00>;
+\t\t\tinterrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+\t\t\tclocks = <0x1f 0x00>;
+\t\t\tclock-names = "xo";
+\t\t\tpower-domains = <0x572 0 0x572 10>;
+\t\t\tpower-domain-names = "cx", "mxc";
+\t\t\tmemory-region = <0x48>;
+\t\t\tqcom,qmp = <0x41>;
+\t\t\tqcom,smem-states = <0x4b 0x00>;
+\t\t\tqcom,smem-state-names = "stop";
+\t\t\tfirmware-name = "qcom/sm8450/cdsp.mdt";
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0xa5>;
+
+\t\t\tglink-edge {
+\t\t\t\tinterrupts-extended = <0x47 0x06 0x00 0x01>;
+\t\t\t\tmboxes = <0x47 0x06 0x00>;
+\t\t\t\tlabel = "cdsp";
+\t\t\t\tqcom,remote-pid = <0x05>;
+\t\t\t};
+\t\t};"""
+    dts = replace_node(dts, "/soc/remoteproc-cdsp@32300000", cdsp_ml)
+
+    def _disable(blk: str) -> str:
+        return set_prop(blk, "status", '\t\t\tstatus = "disabled";')
+
+    dts = replace_node_body(dts, "/soc/qcom,pmic_glink_log", _disable)
+    return dts
+
+
 def patch_symbols(dts: str) -> str:
     # Prune unused Coresight debug/trace symbols so the modified DTB stays well
     # within stock dtb0's 493,518-byte slot while retaining all symbols needed
@@ -1313,6 +1383,7 @@ def build_hybrid_dts(stock_dtb0: bytes, bootargs: str) -> str:
     dts = patch_disable_stock_stubs(dts)
     dts = patch_apps_rsc_and_smmu(dts)
     dts = patch_add_mainline_nodes(dts)
+    dts = patch_remoteprocs(dts)
     dts = patch_symbols(dts)
     return dts
 
