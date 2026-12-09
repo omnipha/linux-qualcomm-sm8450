@@ -94,6 +94,36 @@ struct tcm_app_info {
 	u8 has_hybrid_data[2];
 } __packed;
 
+#define TCM_TOUCH_END				0x00
+#define TCM_TOUCH_FOREACH_ACTIVE_OBJECT		0x01
+#define TCM_TOUCH_FOREACH_OBJECT		0x02
+#define TCM_TOUCH_FOREACH_END			0x03
+#define TCM_TOUCH_PAD_TO_NEXT_BYTE		0x04
+#define TCM_TOUCH_OBJECT_N_INDEX		0x06
+#define TCM_TOUCH_OBJECT_N_CLASSIFICATION	0x07
+#define TCM_TOUCH_OBJECT_N_X_POSITION		0x08
+#define TCM_TOUCH_OBJECT_N_Y_POSITION		0x09
+#define TCM_TOUCH_OBJECT_N_Z			0x0a
+#define TCM_TOUCH_OBJECT_N_X_WIDTH		0x0b
+#define TCM_TOUCH_OBJECT_N_Y_WIDTH		0x0c
+
+struct tcm_report_field {
+	u16 bit_offset;
+	u8 nbits;
+};
+
+struct tcm_report_layout {
+	u16 pre_bits;
+	u16 obj_bits;
+	struct tcm_report_field idx;
+	struct tcm_report_field cls;
+	struct tcm_report_field x;
+	struct tcm_report_field y;
+	struct tcm_report_field z;
+	struct tcm_report_field wx;
+	struct tcm_report_field wy;
+};
+
 struct tcm_data {
 	struct i2c_client *client;
 	struct input_dev *input;
@@ -105,7 +135,7 @@ struct tcm_data {
 
 	u16 max_x;
 	u16 max_y;
-	bool report_v2_be16;
+	struct tcm_report_layout layout;
 	u16 buf_size;
 	char buf[256];
 };
@@ -258,124 +288,171 @@ static void tcm_input_close(struct input_dev *dev)
 		dev_err(&tcm->client->dev, "failed to turn off sensing: %d\n", ret);
 }
 
-struct tcm_report_point {
-	u8 unknown;
-	u8 buttons;
-	__le32 point; /* idx : 4, class : 4, x : 12, y : 12 */
-	u8 z;
-	u8 width_x;
-	u8 width_y;
-	u8 tx;
-	u8 rx;
-} __packed;
-
-struct tcm_report_point_v2 {
-	u8 idx_class; /* idx : 4, classification : 4 */
-	__be16 x;
-	__be16 y;
-	u8 widths[3]; /* x_width : 12, y_width : 12 */
-	u8 vendor[4];
-} __packed;
-
-static int tcm_handle_touch_report_v2(struct tcm_data *tcm, const u8 *buf, size_t len)
+static u32 tcm_get_bits(const u8 *buf, u16 bit_offset, u8 nbits)
 {
-	const size_t pre_bytes = 7; /* 0x10 (8b) + 0xc6 (48b) */
-	const struct tcm_report_point_v2 *point;
-	size_t i, count;
+	u32 val = 0;
+	u8 got = 0;
 
-	if (len < pre_bytes) {
-		dev_dbg(&tcm->client->dev, "short v2 touch report len %zu\n", len);
-		return 0;
+	while (got < nbits) {
+		u16 byte_idx = bit_offset >> 3;
+		u8 bit_in_byte = bit_offset & 7;
+		u8 take = min_t(u8, nbits - got, 8 - bit_in_byte);
+		u8 mask = (1U << take) - 1;
+
+		val |= ((u32)((buf[byte_idx] >> bit_in_byte) & mask)) << got;
+		bit_offset += take;
+		got += take;
 	}
 
-	buf += pre_bytes;
-	len -= pre_bytes;
-	if (len % sizeof(*point))
-		dev_dbg(&tcm->client->dev, "unexpected v2 touch report len %zu (point %zu)\n",
-			len, sizeof(*point));
+	return val;
+}
 
-	count = len / sizeof(*point);
-	for (i = 0; i < count; i++) {
-		u16 idx, cls, x, y, wx, wy;
-		u8 major_width, minor_width;
+static void tcm_set_default_layout(struct tcm_report_layout *layout)
+{
+	*layout = (struct tcm_report_layout) {
+		.pre_bits = 8,
+		.obj_bits = 88,
+		.idx = { .bit_offset = 0, .nbits = 4 },
+		.cls = { .bit_offset = 4, .nbits = 4 },
+		.x = { .bit_offset = 8, .nbits = 12 },
+		.y = { .bit_offset = 20, .nbits = 12 },
+		.z = { .bit_offset = 32, .nbits = 8 },
+		.wx = { .bit_offset = 40, .nbits = 8 },
+		.wy = { .bit_offset = 48, .nbits = 8 },
+	};
+}
 
-		point = (const struct tcm_report_point_v2 *)buf;
-		idx = point->idx_class & 0xf;
-		cls = (point->idx_class >> 4) & 0xf;
-		x = be16_to_cpu(point->x);
-		y = be16_to_cpu(point->y);
-		wx = point->widths[0] | ((point->widths[1] & 0xf) << 8);
-		wy = (point->widths[1] >> 4) | (point->widths[2] << 4);
-		minor_width = min_t(u16, wx, 255);
-		major_width = min_t(u16, wy, 255);
-		if (minor_width > major_width)
-			swap(major_width, minor_width);
+static bool tcm_parse_touch_report_config(struct tcm_report_layout *layout,
+					  const u8 *cfg, u16 cfg_len)
+{
+	struct tcm_report_layout parsed = {};
+	bool in_loop = false;
+	bool after_loop = false;
+	u16 bits = 0;
+	u16 i = 0;
 
-		if (cls != 0 && idx < 10) {
-			if (x > tcm->max_x || y > tcm->max_y)
-				dev_warn_once(&tcm->client->dev,
-					      "touch v2 coords out of range: idx=%u x=%u y=%u (max %ux%u) raw=%*ph\n",
-					      idx, x, y, tcm->max_x, tcm->max_y,
-					      (int)sizeof(*point), buf);
-			dev_dbg(&tcm->client->dev,
-				"touch v2: idx %u cls %u x %u y %u wx %u wy %u\n",
-				idx, cls, x, y, wx, wy);
-			input_mt_slot(tcm->input, idx);
-			input_mt_report_slot_state(tcm->input, MT_TOOL_FINGER, true);
-			touchscreen_report_pos(tcm->input, &tcm->props, x, y, true);
-			input_report_abs(tcm->input, ABS_MT_TOUCH_MAJOR, major_width);
-			input_report_abs(tcm->input, ABS_MT_TOUCH_MINOR, minor_width);
-			input_report_abs(tcm->input, ABS_MT_PRESSURE, 64);
+	while (i < cfg_len) {
+		u8 code = cfg[i++];
+		u8 nbits;
+
+		if (code == TCM_TOUCH_END)
+			break;
+
+		switch (code) {
+		case TCM_TOUCH_FOREACH_ACTIVE_OBJECT:
+		case TCM_TOUCH_FOREACH_OBJECT:
+			parsed.pre_bits = bits;
+			bits = 0;
+			in_loop = true;
+			continue;
+		case TCM_TOUCH_FOREACH_END:
+			parsed.obj_bits = bits;
+			bits = 0;
+			in_loop = false;
+			after_loop = true;
+			continue;
+		case TCM_TOUCH_PAD_TO_NEXT_BYTE:
+			bits = round_up(bits, 8);
+			continue;
+		default:
+			if (i >= cfg_len)
+				return false;
+			nbits = cfg[i++];
+			break;
 		}
 
-		buf += sizeof(*point);
+		if (in_loop && !after_loop && nbits > 0 && nbits <= 32) {
+			struct tcm_report_field f = { .bit_offset = bits, .nbits = nbits };
+
+			switch (code) {
+			case TCM_TOUCH_OBJECT_N_INDEX:
+				parsed.idx = f;
+				break;
+			case TCM_TOUCH_OBJECT_N_CLASSIFICATION:
+				parsed.cls = f;
+				break;
+			case TCM_TOUCH_OBJECT_N_X_POSITION:
+				parsed.x = f;
+				break;
+			case TCM_TOUCH_OBJECT_N_Y_POSITION:
+				parsed.y = f;
+				break;
+			case TCM_TOUCH_OBJECT_N_Z:
+				parsed.z = f;
+				break;
+			case TCM_TOUCH_OBJECT_N_X_WIDTH:
+				parsed.wx = f;
+				break;
+			case TCM_TOUCH_OBJECT_N_Y_WIDTH:
+				parsed.wy = f;
+				break;
+			default:
+				break;
+			}
+		}
+
+		bits += nbits;
 	}
 
-	input_mt_sync_frame(tcm->input);
-	input_sync(tcm->input);
-	return 0;
+	if (!parsed.obj_bits || !parsed.x.nbits || !parsed.y.nbits ||
+	    parsed.x.nbits > 32 || parsed.y.nbits > 32)
+		return false;
+
+	*layout = parsed;
+	return true;
 }
 
 static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t len)
 {
-	const struct tcm_report_point *point;
+	const struct tcm_report_layout *layout = &tcm->layout;
+	const u8 *payload;
+	size_t total_bits;
+	u16 bit_pos;
 
 	if (!tcm->input)
 		return 0;
 
 	buf += sizeof(struct tcm_message_header);
 	len -= sizeof(struct tcm_message_header);
-
-	if (tcm->report_v2_be16)
-		return tcm_handle_touch_report_v2(tcm, (const u8 *)buf, len);
+	payload = (const u8 *)buf;
+	total_bits = len * 8;
 
 	dev_dbg(&tcm->client->dev, "touch report len %zu\n", len);
-	if (len < 1 || ((len - 1) % sizeof(*point)))
-		dev_dbg(&tcm->client->dev, "unexpected touch report len %zu (point %zu)\n",
-			len, sizeof(*point));
 
-	buf++; /* Skip the FPS report */
+	if (!layout->obj_bits || total_bits < layout->pre_bits)
+		return 0;
 
-	for (int i = 0; i < (len - 1) / sizeof(*point); i++) {
-		u8 major_width, minor_width;
-		u16 idx, x, y;
-		u32 _point;
+	for (bit_pos = layout->pre_bits;
+	     bit_pos + layout->obj_bits <= total_bits;
+	     bit_pos += layout->obj_bits) {
+		u32 idx = layout->idx.nbits ?
+			tcm_get_bits(payload, bit_pos + layout->idx.bit_offset, layout->idx.nbits) : 0;
+		u32 cls = layout->cls.nbits ?
+			tcm_get_bits(payload, bit_pos + layout->cls.bit_offset, layout->cls.nbits) : 1;
+		u32 x = tcm_get_bits(payload, bit_pos + layout->x.bit_offset, layout->x.nbits);
+		u32 y = tcm_get_bits(payload, bit_pos + layout->y.bit_offset, layout->y.nbits);
+		u32 z = layout->z.nbits ?
+			tcm_get_bits(payload, bit_pos + layout->z.bit_offset, layout->z.nbits) : 64;
+		u32 wx = layout->wx.nbits ?
+			tcm_get_bits(payload, bit_pos + layout->wx.bit_offset, layout->wx.nbits) : 0;
+		u32 wy = layout->wy.nbits ?
+			tcm_get_bits(payload, bit_pos + layout->wy.bit_offset, layout->wy.nbits) : 0;
+		u8 major_width = min_t(u32, wy, 255);
+		u8 minor_width = min_t(u32, wx, 255);
 
-		point = (const struct tcm_report_point *)buf;
-		_point = le32_to_cpu(point->point);
-
-		minor_width = point->width_x;
-		major_width = point->width_y;
+		if (cls == 0 || idx >= 10)
+			continue;
 
 		if (minor_width > major_width)
 			swap(major_width, minor_width);
 
-		idx = _point & 0xf;
-		x = (_point >> 8) & 0xfff;
-		y = (_point >> 20) & 0xfff;
+		if (x > tcm->max_x || y > tcm->max_y)
+			dev_warn_once(&tcm->client->dev,
+				      "touch coords out of range: idx=%u x=%u y=%u (max %ux%u)\n",
+				      idx, x, y, tcm->max_x, tcm->max_y);
 
-		dev_dbg(&tcm->client->dev, "touch report: idx %u x %u y %u\n",
-			idx, x, y);
+		dev_dbg(&tcm->client->dev, "touch report: idx %u cls %u x %u y %u\n",
+			idx, cls, x, y);
 
 		input_mt_slot(tcm->input, idx);
 		input_mt_report_slot_state(tcm->input, MT_TOOL_FINGER, true);
@@ -384,9 +461,7 @@ static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t
 
 		input_report_abs(tcm->input, ABS_MT_TOUCH_MAJOR, major_width);
 		input_report_abs(tcm->input, ABS_MT_TOUCH_MINOR, minor_width);
-		input_report_abs(tcm->input, ABS_MT_PRESSURE, point->z);
-
-		buf += sizeof(*point);
+		input_report_abs(tcm->input, ABS_MT_PRESSURE, min_t(u32, z, 255));
 	}
 
 	input_mt_sync_frame(tcm->input);
@@ -489,23 +564,24 @@ static int tcm_hw_init(struct tcm_data *tcm, u16 *max_x, u16 *max_y)
 		 get_unaligned_le16(app_info.max_touch_report_config_size),
 		 get_unaligned_le16(app_info.max_touch_report_payload_size));
 
+	tcm_set_default_layout(&tcm->layout);
 	ret = tcm_read_message(tcm, TCM_GET_TOUCH_REPORT_CONFIG, cfg_buf, sizeof(cfg_buf));
 	if (!ret) {
 		struct tcm_message_header *hdr = (struct tcm_message_header *)cfg_buf;
-		static const u8 s3908_v2_prefix[] = {
-			0x10, 0x08, 0xc6, 0x30, 0x01,
-			0x06, 0x04, 0x07, 0x04, 0x08, 0x10, 0x09, 0x10,
-			0x0b, 0x0c, 0x0c, 0x0c, 0xcb, 0x20, 0x03, 0x00,
-		};
+		bool parsed_ok;
 
 		cfg_len = min_t(u16, le16_to_cpu(hdr->length),
 				sizeof(cfg_buf) - sizeof(*hdr));
-		if (cfg_len >= sizeof(s3908_v2_prefix) &&
-		    !memcmp(cfg_buf + sizeof(*hdr), s3908_v2_prefix,
-			    sizeof(s3908_v2_prefix)))
-			tcm->report_v2_be16 = true;
-		dev_info(&tcm->client->dev, "touch report config (code %#x len %u v2=%d): %*ph\n",
-			 hdr->code, cfg_len, tcm->report_v2_be16,
+		parsed_ok = (hdr->code == REPORT_OK) &&
+			    tcm_parse_touch_report_config(&tcm->layout,
+							  cfg_buf + sizeof(*hdr),
+							  cfg_len);
+		dev_info(&tcm->client->dev,
+			 "touch report config (code %#x len %u parsed=%d pre=%u obj=%u x=%u:%u y=%u:%u): %*ph\n",
+			 hdr->code, cfg_len, parsed_ok,
+			 tcm->layout.pre_bits, tcm->layout.obj_bits,
+			 tcm->layout.x.bit_offset, tcm->layout.x.nbits,
+			 tcm->layout.y.bit_offset, tcm->layout.y.nbits,
 			 min_t(u16, cfg_len, 32), cfg_buf + sizeof(*hdr));
 	} else {
 		dev_warn(&tcm->client->dev, "failed to read touch report config: %d\n", ret);
