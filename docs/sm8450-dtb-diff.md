@@ -1715,3 +1715,23 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
 - **Verification:** `/dev/ttyACM0` enumerated at **`t=6.57 s`** (`15:17:55Z`). Confirmed `drm-kms-render` (`PID 178`, `DRM_RENDER_ALIVE=1`, `SETCRTC: OK`, `DIRTYFB: rc=0`) and read-only `modetest -M msm -p` showing CRTC `91` driving `fb=96` (`1080x2412@120.00Hz`), `card1-DSI-1` = `connected`/`enabled`/`1080x2412`, and USB gadget `1d6b:0104` active across `3/3` hold polls (`UPTIME=56.78 s`).
 - **Photo Window:** Opened at **`15:18:50Z` (`16:18:50 CET`)** with **no further reboot**, holding the rendered frame indefinitely on `card1-DSI-1` for the owner photo.
 
+## 50. `cont55` (Issue #13) — Fixing `msm` Dumb-Buffer / Fbdev Stride Padding (`4352` -> `4320`) When No Adreno GPU Is Bound (2026-12-09)
+
+- **Root Cause (`pitch = 4352` vs `4320`):**
+  - On the `1080x2412` (`XRGB8888`) `card1-DSI-1` panel, `simpledrm` / `gt2fb` (`b8000000.framebuffer`) uses an unpadded scanline stride of `1080 * 4 = 4320` bytes.
+  - By contrast, `drivers/gpu/drm/msm/msm_gem.c#L676-L707` (`msm_gem_dumb_create()`) unconditionally computed `pitch_align = drm_format_info_min_pitch(info, 0, 32)` (`128` bytes for Adreno 32-pixel alignment), causing `drm_mode_size_dumb()` to round `4320` up to **`4352`** (`1088 * 4`, `size = 10,498,048` B) for both `drm-kms-render` and `modetest`. Likewise, `drivers/gpu/drm/msm/msm_fbdev.c#L111` (`msm_fbdev_driver_fbdev_probe()`) unconditionally padded `ALIGN(sizes->surface_width, 32)` -> `4352`.
+  - `_dpu_format_populate_plane_sizes_linear()` (`dpu_formats.c#L196-L197`) propagated `fb->pitches[0]` (`4352`) into `SSPP_SRC_YSTRIDE0` (`sspp_8` offset `0x24 = 0x1100` in live debugfs dump), while `layout->plane_size[0]` remained `1080 * 2412 * 4 = 10,419,840` B.
+- **Minimal Kernel Fix (`drivers/gpu/drm/msm/msm_gem.c`, `drivers/gpu/drm/msm/msm_fbdev.c`):**
+  - In `msm_gem_dumb_create()` and `msm_fbdev_driver_fbdev_probe()`, apply the 32-pixel Adreno pitch alignment only when `priv && priv->gpu_pdev` is non-NULL; when no Adreno GPU is attached (display-only DPU/DSI scanout), pass `pitch_align = 0` to `drm_mode_size_dumb()` and unpadded `sizes->surface_width` to `drm_format_info_min_pitch()`, yielding **`pitch = 4320`** (`size = 10,420,224` B page-rounded for dumb BOs).
+- **Build, Flash & Verification (`out/dist/cont55/`):**
+  - Rebuilt `out/arch/arm64/boot/Image` (`sha256: c3b31fa1daa6ea16ec1747276e1113b302321286caa7da74184d7cb654ebed0e`) and packed `out/dist/cont55/boot-pitch4320.img` (`sha256: 97d04ed09cc5cf4b849ab01b73c2b649e8b39f99086795abb332ee475a7a2aba`) with `out/dist/cont53/initramfs-modetest.cpio.lz4` and `panic_on_no_udc=1 oops=panic panic=600`.
+  - Pre-flight (`18d1:d00d` Dev 034 `b45e5986`, `current-slot: a`, `slot-retry-count:a: 7`). Flashed `boot_a` (`0.957 s`) + unchanged `out/dist/cont52/vendor_boot-k.img` (`0.746 s`), `set_active a`, `reboot` (`15:25:42Z` / `16:25:42 CET`).
+  - `/dev/ttyACM0` opened at **`t=6.57 s`** (`16:25:49 CET`). `dmesg` (`dmesg-cont55.txt`, `sha256: edaad68c20e8191c277a7abbcf938ba17d52f61a6eb9f70a0b977f329d6c18f3`): `simpledrm` probed on minor `0` (`0.140407 s`), `dpu_kms_hw_init` (`0.650815 s`), `Initialized msm 1.13.0 for ae01000.display-controller on minor 1` (`0.659598 s`), `fb0: msmdrmfb` (`1.033651 s`), `panel-samsung-s6e3hc3` **`0`** (`1.033753 s`), `usb gadget bound OK` (`1.127176 s`), `launching drm-kms-render` (`1.140162 s`). **`/dev/dri/card0` is NOT present** (`msm` owns `/dev/dri/card1` + `renderD128` on minor `1`).
+  - **Pitch & Register Verification (`shell-cont55.txt`, `kms-dump-cont55.txt`):**
+    - `drm-kms-render`: `fb_id=97 1080x2412 pitch=4320 size=10420224 fnv1a_32=0x76676d53`, `SETCRTC: OK (crtc=91 conn=36 fb=97)`, `DIRTYFB: rc=0`.
+    - DebugFS `/sys/kernel/debug/dri/1/framebuffer`: both `framebuffer[97]` (`drm-kms-render`) and `framebuffer[93]` (`[fbcon]`) report `pitch[0]=4320`, `size=10420224`.
+    - Hardware register `sspp_8` offset `0x24` (`SSPP_SRC_YSTRIDE0`): **`000010e0`** (`4320`, down from `00001100` / `4352`).
+    - Pulled `out/dist/cont55/rendered-frame.ppm` (`7,814,897` B, `sha256: 8895bb659f2991c9b422dd0bc4285a3abcc2ebb56fc1d753f6e3e8bf879722d1`, byte-identical to `cont53`).
+  - **Held Frame for Owner Photo:** `6/6` polls over `60 s` (`UPTIME=87.83 s`, `DSI=connected/enabled`, `ALIVE=1`, `1d6b:0104` active); **no reboot issued** — panel holds the `pitch=4320` frame indefinitely (`--hold`) for the new owner photo (`16:27:15 CET` / `15:27:15Z`).
+
+
