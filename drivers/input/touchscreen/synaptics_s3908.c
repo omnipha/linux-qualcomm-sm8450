@@ -103,6 +103,9 @@ struct tcm_data {
 	struct touchscreen_properties props;
 	struct regulator_bulk_data supplies[2];
 
+	u16 max_x;
+	u16 max_y;
+	bool report_v2_be16;
 	u16 buf_size;
 	char buf[256];
 };
@@ -266,6 +269,73 @@ struct tcm_report_point {
 	u8 rx;
 } __packed;
 
+struct tcm_report_point_v2 {
+	u8 idx_class; /* idx : 4, classification : 4 */
+	__be16 x;
+	__be16 y;
+	u8 widths[3]; /* x_width : 12, y_width : 12 */
+	u8 vendor[4];
+} __packed;
+
+static int tcm_handle_touch_report_v2(struct tcm_data *tcm, const u8 *buf, size_t len)
+{
+	const size_t pre_bytes = 7; /* 0x10 (8b) + 0xc6 (48b) */
+	const struct tcm_report_point_v2 *point;
+	size_t i, count;
+
+	if (len < pre_bytes) {
+		dev_dbg(&tcm->client->dev, "short v2 touch report len %zu\n", len);
+		return 0;
+	}
+
+	buf += pre_bytes;
+	len -= pre_bytes;
+	if (len % sizeof(*point))
+		dev_dbg(&tcm->client->dev, "unexpected v2 touch report len %zu (point %zu)\n",
+			len, sizeof(*point));
+
+	count = len / sizeof(*point);
+	for (i = 0; i < count; i++) {
+		u16 idx, cls, x, y, wx, wy;
+		u8 major_width, minor_width;
+
+		point = (const struct tcm_report_point_v2 *)buf;
+		idx = point->idx_class & 0xf;
+		cls = (point->idx_class >> 4) & 0xf;
+		x = be16_to_cpu(point->x);
+		y = be16_to_cpu(point->y);
+		wx = point->widths[0] | ((point->widths[1] & 0xf) << 8);
+		wy = (point->widths[1] >> 4) | (point->widths[2] << 4);
+		minor_width = min_t(u16, wx, 255);
+		major_width = min_t(u16, wy, 255);
+		if (minor_width > major_width)
+			swap(major_width, minor_width);
+
+		if (cls != 0 && idx < 10) {
+			if (x > tcm->max_x || y > tcm->max_y)
+				dev_warn_once(&tcm->client->dev,
+					      "touch v2 coords out of range: idx=%u x=%u y=%u (max %ux%u) raw=%*ph\n",
+					      idx, x, y, tcm->max_x, tcm->max_y,
+					      (int)sizeof(*point), buf);
+			dev_dbg(&tcm->client->dev,
+				"touch v2: idx %u cls %u x %u y %u wx %u wy %u\n",
+				idx, cls, x, y, wx, wy);
+			input_mt_slot(tcm->input, idx);
+			input_mt_report_slot_state(tcm->input, MT_TOOL_FINGER, true);
+			touchscreen_report_pos(tcm->input, &tcm->props, x, y, true);
+			input_report_abs(tcm->input, ABS_MT_TOUCH_MAJOR, major_width);
+			input_report_abs(tcm->input, ABS_MT_TOUCH_MINOR, minor_width);
+			input_report_abs(tcm->input, ABS_MT_PRESSURE, 64);
+		}
+
+		buf += sizeof(*point);
+	}
+
+	input_mt_sync_frame(tcm->input);
+	input_sync(tcm->input);
+	return 0;
+}
+
 static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t len)
 {
 	const struct tcm_report_point *point;
@@ -275,6 +345,9 @@ static int tcm_handle_touch_report(struct tcm_data *tcm, const char *buf, size_t
 
 	buf += sizeof(struct tcm_message_header);
 	len -= sizeof(struct tcm_message_header);
+
+	if (tcm->report_v2_be16)
+		return tcm_handle_touch_report_v2(tcm, (const u8 *)buf, len);
 
 	dev_dbg(&tcm->client->dev, "touch report len %zu\n", len);
 	if (len < 1 || ((len - 1) % sizeof(*point)))
@@ -333,7 +406,9 @@ static irqreturn_t tcm_report_irq(int irq, void *data)
 	header = (struct tcm_message_header *)buf;
 	ret = tcm_recv_report(tcm, buf, sizeof(buf));
 	if (ret) {
-		dev_err(&tcm->client->dev, "failed to read report: %d\n", ret);
+		dev_err_ratelimited(&tcm->client->dev,
+				    "failed to read report (len=%zu): %d\n",
+				    sizeof(buf), ret);
 		return IRQ_HANDLED;
 	}
 
@@ -377,7 +452,7 @@ static int tcm_hw_init(struct tcm_data *tcm, u16 *max_x, u16 *max_y)
 	int ret;
 	struct tcm_identification id = { 0 };
 	struct tcm_app_info app_info = { 0 };
-	u8 cfg_buf[128] = { 0 };
+	u8 cfg_buf[256] = { 0 };
 	u16 cfg_len, status;
 
 	ret = tcm_read_message(tcm, TCM_RUN_APPLICATION_FIRMWARE, &id, sizeof(id));
@@ -417,14 +492,27 @@ static int tcm_hw_init(struct tcm_data *tcm, u16 *max_x, u16 *max_y)
 	ret = tcm_read_message(tcm, TCM_GET_TOUCH_REPORT_CONFIG, cfg_buf, sizeof(cfg_buf));
 	if (!ret) {
 		struct tcm_message_header *hdr = (struct tcm_message_header *)cfg_buf;
+		static const u8 s3908_v2_prefix[] = {
+			0x10, 0x08, 0xc6, 0x30, 0x01,
+			0x06, 0x04, 0x07, 0x04, 0x08, 0x10, 0x09, 0x10,
+			0x0b, 0x0c, 0x0c, 0x0c, 0xcb, 0x20, 0x03, 0x00,
+		};
 
 		cfg_len = min_t(u16, le16_to_cpu(hdr->length),
 				sizeof(cfg_buf) - sizeof(*hdr));
-		dev_info(&tcm->client->dev, "touch report config (code %#x len %u): %*ph\n",
-			 hdr->code, cfg_len, cfg_len, cfg_buf + sizeof(*hdr));
+		if (cfg_len >= sizeof(s3908_v2_prefix) &&
+		    !memcmp(cfg_buf + sizeof(*hdr), s3908_v2_prefix,
+			    sizeof(s3908_v2_prefix)))
+			tcm->report_v2_be16 = true;
+		dev_info(&tcm->client->dev, "touch report config (code %#x len %u v2=%d): %*ph\n",
+			 hdr->code, cfg_len, tcm->report_v2_be16,
+			 min_t(u16, cfg_len, 32), cfg_buf + sizeof(*hdr));
 	} else {
 		dev_warn(&tcm->client->dev, "failed to read touch report config: %d\n", ret);
 	}
+
+	tcm->max_x = *max_x;
+	tcm->max_y = *max_y;
 
 	return 0;
 }

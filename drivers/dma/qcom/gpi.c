@@ -527,6 +527,7 @@ struct gpi_desc {
 	struct gchan *gchan;
 	struct gpi_tre tre[MAX_TRE];
 	u32 num_tre;
+	bool linked_no_eot;
 };
 
 static const u32 GPII_CHAN_DIR[MAX_CHANNELS_PER_GPII] = {
@@ -992,6 +993,42 @@ gpi_free_desc:
 	gpi_desc = NULL;
 }
 
+/*
+ * Retire a linked TX descriptor that has no IEOT/IEOB (used by geni_i2c
+ * for I2C_M_RD where TX only emits CONFIG0 + GO with TRE_FLAGS_LINK).
+ * Hardware does not raise an event on TX in this mode; by the time RX
+ * completes, the linked TX TREs have already been consumed.
+ */
+static void gpi_retire_linked_tx_desc(struct gpii *gpii)
+{
+	struct gchan *tx_chan = &gpii->gchan[GPI_TX_CHAN];
+	struct gpi_ring *tx_ring = &tx_chan->ch_ring;
+	struct virt_dma_desc *vd;
+	struct gpi_desc *gpi_desc;
+	unsigned long flags;
+
+	spin_lock_irqsave(&tx_chan->vc.lock, flags);
+	vd = vchan_next_desc(&tx_chan->vc);
+	if (!vd) {
+		spin_unlock_irqrestore(&tx_chan->vc.lock, flags);
+		return;
+	}
+
+	gpi_desc = to_gpi_desc(vd);
+	if (!gpi_desc->linked_no_eot) {
+		spin_unlock_irqrestore(&tx_chan->vc.lock, flags);
+		return;
+	}
+
+	tx_ring->rp = gpi_desc->db;
+	smp_wmb();
+	dma_cookie_complete(&vd->tx);
+	list_del(&vd->node);
+	spin_unlock_irqrestore(&tx_chan->vc.lock, flags);
+
+	kfree(gpi_desc);
+}
+
 /* processing transfer completion events */
 static void gpi_process_xfer_compl_event(struct gchan *gchan,
 					 struct xfer_compl_event *compl_event)
@@ -1043,6 +1080,9 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 	smp_wmb();
 
 	chid = compl_event->chid;
+	if (gchan->protocol == QCOM_GPI_I2C && chid == GPI_RX_CHAN)
+		gpi_retire_linked_tx_desc(gpii);
+
 	if (compl_event->code == MSM_GPI_TCE_EOT && gpii->ieob_set) {
 		if (chid == GPI_RX_CHAN)
 			goto gpi_free_desc;
@@ -1668,10 +1708,12 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_GO, TRE_FLAGS_TYPE);
 
-		if (i2c->multi_msg)
+		if (i2c->multi_msg) {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_LINK);
-		else
+			desc->linked_no_eot = true;
+		} else {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_CHAIN);
+		}
 	}
 
 	if (i2c->op == I2C_READ || i2c->multi_msg == false) {
