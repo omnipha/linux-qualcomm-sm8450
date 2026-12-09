@@ -849,13 +849,23 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
 
 	device_for_each_child_node_scoped(adc->dev, child) {
 		ret = adc5_get_fw_channel_data(adc, &prop, child, adc->data);
+		if (ret == -EINVAL) {
+			dev_warn(adc->dev, "skipping unsupported ADC channel %pfwP (%d)\n",
+				 child, ret);
+			continue;
+		}
 		if (ret)
 			return ret;
 
-		prop.scale_fn_type =
-			adc->data->adc_chans[prop.channel].scale_fn_type;
-		*chan_props = prop;
 		adc_chan = &adc->data->adc_chans[prop.channel];
+		if (!adc_chan->datasheet_name) {
+			dev_warn(adc->dev, "skipping unmapped ADC channel 0x%x (%pfwP)\n",
+				 prop.channel, child);
+			continue;
+		}
+
+		prop.scale_fn_type = adc_chan->scale_fn_type;
+		*chan_props = prop;
 
 		iio_chan->channel = prop.channel;
 		iio_chan->datasheet_name = adc_chan->datasheet_name;
@@ -867,6 +877,10 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
 		chan_props++;
 		index++;
 	}
+
+	adc->nchannels = index;
+	if (!adc->nchannels)
+		return dev_err_probe(adc->dev, -ENODEV, "no supported channels\n");
 
 	return 0;
 }
