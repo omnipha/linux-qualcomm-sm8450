@@ -1572,5 +1572,27 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   3. **Next single variable (requires manual owner button recovery to ABL fastboot `18d1:d00d`; stopped here without blind flashing):**
      - Pair existing `out/dist/cont42/boot.img` (`sha256: a651b6e02a4445e6f3cc7373feffc02aebae73829ecb55e06e177e57c2944bc6`, `GPIO_SHARED_PROXY=y`, **without** `arm-smmu.disable_bypass=0`) with `out/dist/cont45/vendor_boot-g.img` (single variable vs Image G: drop `arm-smmu.disable_bypass=0`). If that still hard-hangs pre-USB, test dropping `CONFIG_DRM_FBDEV_EMULATION` (to bypass `drm_client_setup()`/`fbcon`) in the subsequent cycle.
 
+## 43. `cont48` (Issue #13) — Dropping `arm-smmu.disable_bypass=0` Eliminates the Hard Hang (`panic=600` Returns at `609 s`), Pinpointing Dual-Device IOMMU Group 10 (`smmu_sde_unsec_cb`) as Remaining Pre-USB Panic (2026-12-09)
+
+- **Context & Single-Variable Pair (`RE547F` / `b45e5986`, slot `_a`):**
+  - Pre-flash check (`lsusb` Bus 001 Device 009 `18d1:d00d` serial `b45e5986`): `pgrep -a -x fastboot` empty, `current-slot: a`, `slot-retry-count:a: 7`.
+  - Flashed **only** `boot_a` + `vendor_boot_a`, isolating **one variable** vs `cont45` Image G (drop `arm-smmu.disable_bypass=0`) and **one DTB delta** vs `cont44` Image F (add `apps-smmu@15000000` + `mdss` `iommus` + `usb-ml` `iommus`):
+    - `boot_a`: `out/dist/cont42/boot.img` (`sha256: a651b6e02a4445e6f3cc7373feffc02aebae73829ecb55e06e177e57c2944bc6`, `CONFIG_GPIO_SHARED_PROXY=y`, cmdline `... panic_on_no_udc=1 oops=panic panic=600`, **without** `arm-smmu.disable_bypass=0`).
+    - `vendor_boot_a`: `out/dist/cont45/vendor_boot-g.img` (`sha256: aa697d505bff43e408faea3f11de4d2fa61c8a6cb3eda250c60918f8a5495afe`, Stage C + 4 NOCs + `apps-smmu@15000000` + `display-subsystem-ml` `iommus = <0x96 0x2800 0x402>` + `usb-ml` `iommus = <0x96 0x0 0x0>`).
+- **Measurement ([`out/dist/cont48/flash-cont48.log`](../out/dist/cont48/flash-cont48.log), `sha256: e8278c2b130d39049e92bf6844d58dbe2f5abafa491ba1e75e5885d2d5fe0898`, `2026-12-09T11:39:38Z`):**
+  - `11:39:38Z`–`11:39:39Z` (`12:39:39 CET`): Flashed `boot` (`0.942 s`) + `vendor_boot` (`0.716 s`), `set_active a` (`0.032 s`), `reboot` (`0.051 s`); host `journalctl -k` recorded `usb 1-1: USB disconnect, device number 9`.
+  - `t=26 s` (`11:40:05Z`) & `t=99 s` (`11:41:18Z`): **No USB gadget** (`1d6b:0104` / `/dev/ttyACM0` absent; only stale `/dev/ttyACM0` node from `11:50` CET), no USB re-enumeration before `t=600 s` -> pre-USB panic (`< 6 s`).
+  - **`t=609 s` (`12:49:48 CET` / `11:49:48Z`):** **Autonomous `panic=600` fastboot return** (`usb 1-1: new high-speed USB device number 10`, `18d1:d00d`, `SerialNumber: b45e5986`); post-return `current-slot: a`, `slot-retry-count:a: 7`. *(Note: `dmesg` / `/sys/fs/pstore` could not be collected because USB never enumerated and `cont42` `pstore-c-avdd.txt` already proved `/sys/fs/pstore` is empty across `panic=600` resets.)*
+- **Verdict & Exact Root Cause:**
+  1. **Hard-hang trigger eliminated:** Removing `arm-smmu.disable_bypass=0` (with `vendor_boot-g.img` unchanged) turned the `cont45`/`cont47` pre-USB hard hang into a clean `panic=600` fastboot return (`t=609 s`). Thus `arm-smmu.disable_bypass=0` (`arm-smmu.c#L1698` + `arm-smmu-qcom.c#L500-L515`) must **stay out** of the kernel cmdline (`disable_bypass=1` default).
+  2. **Exact cause of the remaining pre-USB panic (verified from `cont46` `dmesg` + mainline `v7.3` source):**
+     - `out/dist/cont46/dmesg-bootc-vendorg.txt` (`L926-927`) logged **two** platform devices bound to the identical stream ID `<0x96 0x2800 0x402>` in **IOMMU group 10**:
+       - `platform ae00000.display-subsystem-ml: Adding to iommu group 10`
+       - `platform soc:qcom,smmu_sde_unsec_cb: Adding to iommu group 10` (inherited from stock DT in `out/dist/cont45/t21g_combined.dts#L18659-L18667`).
+     - When `GPIO_SHARED_PROXY=y` unblocks `s6e3hc3_probe()` -> `msm_drm_bind()` -> `dpu_kms_hw_init()` ([`dpu_kms.c#L1181`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L1181)) -> `_dpu_kms_mmu_init()` -> `msm_kms_init_vm()` -> `msm_iommu_new()` -> `iommu_attach_device()`, [`drivers/iommu/iommu.c#L2206`](../drivers/iommu/iommu.c#L2206) enforces `if (list_count_nodes(&group->devices) != 1) goto out_unlock;` (`ret = -EINVAL`).
+     - On `-EINVAL`, `dpu_kms_hw_init()` unwinds via `_dpu_kms_hw_destroy()` ([`dpu_kms.c#L1289`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L1289)) -> `dpu_kms_global_obj_fini()` -> `drm_atomic_private_obj_fini()` ([`drm_atomic.c#L1045`](../drivers/gpu/drm/drm_atomic.c#L1045)), and `msm_drm_uninit()` -> `dpu_kms_destroy()` ([`dpu_kms.c#L916`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L916)) invokes `_dpu_kms_hw_destroy()` a **second time**, causing a deterministic `list_del(&obj->head)` / double-free panic pre-USB.
+  3. **Next single variable:** Keep `out/dist/cont42/boot.img` (without `arm-smmu.disable_bypass=0`) and build `vendor_boot-i.img` from `t21g_combined.dts` with `/soc/qcom,smmu_sde_unsec_cb` disabled (`status = "disabled";` or `iommus` removed) so `ae00000.display-subsystem-ml` is the sole device in IOMMU group 10 (`list_count_nodes(&group->devices) == 1`). Optionally also guard `dpu_kms_global_obj_fini()` against double-invocation.
+
+
 
 
