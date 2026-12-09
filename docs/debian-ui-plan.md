@@ -115,3 +115,21 @@ When launching `phoc` + `phosh` from systemd / seatd on Debian `trixie` (modeled
     (phoc:4069): phoc-idle-inhibit-WARNING **: 02:16:29.485: Failed to get screensaver session proxy: Cannot spawn a message bus without a machine-id: Invalid machine ID in /var/lib/dbus/machine-id or /etc/machine-id
     ```
     Note: ensure `/etc/machine-id` and `$XDG_RUNTIME_DIR` exist when running `phoc` / `phosh` later.
+
+---
+
+## 7. Measured `phoc` Real DRM (`/dev/dri/card1`) Bring-Up (`cont56`, 2026-12-09)
+
+- **Rebuilt UI Rootfs (`out/dist/debian-rootfs-ui-arm64.img`, `2,726,297,600` B / `2.6 GB`, `sha256: c46ce9c4cc06aec54e2eb95e555c057447d93441318bff4b5f35472e8ba07cb2`):**
+  - Added `dbus-daemon`, `grim`, and `libdrm-tests` to the `cont38` `mmdebstrap` package set (`trixie` `arm64`, `phosh 0.46.0-3+deb13u1`, `phoc 0.46.0-1`, `squeekboard 1.43.1-1`, `seatd 0.9.1-1`), preserving `/usr/local/sbin/gt2pro-reboot-fastboot`.
+  - Baked `/usr/local/bin/phoc` wrapper + `/usr/local/bin/gt2pro-phoc-start` + `/etc/phosh/phoc.ini` (`[output:DSI-1] scale = 2`) into the rootfs to eliminate the `phoc -S` segfault (`XDG_RUNTIME_DIR=/run/user/0` created `0700` before launch), default to `WLR_RENDERER=pixman` when no Adreno/kgsl GPU is bound, detect `/dev/dri/card1` (`DSI-1`) via `WLR_DRM_DEVICES=/dev/dri/card1` + `WLR_BACKENDS=drm,libinput` + `WLR_LIBINPUT_NO_DEVICES=1`, and initialize `systemd-udevd` + `libseat`.
+- **Boot & Live Verification (`out/dist/cont56/boot-debian-ui.img` + `out/dist/cont52/vendor_boot-k.img`):**
+  - Pitch-fixed `7.3.0-g82cbf1d0a478-dirty` kernel (`msm_gem_dumb_create()` `pitch_align = 0` without GPU -> `4320` B stride) + `vendor_boot-k.img` booted via HTTP RAM loop (`172.16.42.2:8081`) at `16:08:44Z`: `TRANSFER_DONE` at `t=122.9 s`, Debian PID 1 at `t=134.8 s`.
+  - `phoc` (`PID 302`) opened `/dev/dri/card1 (msm)` (`Found 2 DRM CRTCs`, `Found 8 DRM planes`, `Creating pixman renderer`, `Running compositor on wayland display 'wayland-0'`, `Found connector 'DSI-1'`, `1080x2412 @ 120.000 Hz (preferred)`, `Output 'DSI-1' added ... 70mm x 155mm`, `Enabling shell mode`).
+  - DebugFS `/sys/kernel/debug/dri/1/framebuffer` confirmed `phoc` framebuffers (`94`, `95`, `96`) at `1080x2412 XR24`, `pitch[0]=4320`, `SSPP_SRC_YSTRIDE0 = 0x10e0` (`4320`), and `grim` captured `out/dist/cont56/partB-phoc-screenshot.png` (`1080x2412` PNG, `9,655` B) after mounting `tmpfs` on `/dev/shm`.
+- **Remaining Gaps Before Full `keel`/`deck` Session:**
+  1. Mount `tmpfs` on `/dev/shm` in `/init` (needed for `wlr_keyboard` keymap and `wl_shm` clients like `grim`/`phosh`/`deck`) and invoke `seatd -u root -g root` (or boot `systemd` PID 1 with `seatd.service` / `systemd-logind`).
+  2. Start `phosh` / `deck` + `squeekboard` / `rudder` client inside the Wayland session (`phosh-session` / `-E "phosh"`).
+  3. Enable touchscreen panel digitizer in DT (`event0..2` currently only PMIC keys/gpio-keys).
+  4. Enable Adreno 730 GPU (`a730_sqe.fw` / `kgsl` DT + `freedreno` Mesa) for hardware GLES/dmabuf instead of `pixman`, and publish `omnipha/keel`, `omnipha/deck`, `omnipha/rudder` `.deb` packages.
+
