@@ -110,6 +110,15 @@
 		regulator-boot-on;
 	};
 
+	extvdd_fixed: extvdd-fixed-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "extvdd_fixed";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
 	display_panel_avdd: display-panel-avdd-regulator {
 		compatible = "regulator-fixed";
 		regulator-name = "display_panel_avdd";
@@ -668,20 +677,6 @@
 			regulator-max-microvolt = <2800000>;
 		};
 	};
-
-	regulators-4 {
-		compatible = "qcom,pm8350b-rpmh-regulators";
-		qcom,pmic-id = "d";
-
-		vdd-l1-supply = <&vph_pwr>;
-
-		pm8350b_l1: ldo1 {
-			regulator-name = "pm8350b_l1";
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1200000>;
-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-		};
-	};
 };
 
 &dispcc {
@@ -706,7 +701,7 @@
 
 		vddio-supply = <&pm8350c_l12>;
 		vci-supply = <&pm8350c_l13>;
-		extvdd-supply = <&pm8350b_l1>;
+		extvdd-supply = <&extvdd_fixed>;
 		avdd-supply = <&display_panel_avdd>;
 
 		reset-gpios = <&tlmm 3 GPIO_ACTIVE_LOW>;

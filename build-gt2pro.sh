@@ -125,6 +125,9 @@ VENDOR_CMDLINE="${VENDOR_CMDLINE:-${DEFAULT_CMDLINE}}"
 CLEAN_BUILD=0
 SKIP_KERNEL=0
 WITH_MODULES=0
+SYNC_DEFCONFIG=0
+HYBRID_DTB=0
+ROOTFS_IMG="${ROOTFS_IMG:-}"
 MINIMAL_INITRAMFS="${MINIMAL_INITRAMFS:-0}"
 
 # Derived SM8450 / taro (realme GT 2 Pro, ferrari) mkbootimg constants (header v4).
@@ -146,7 +149,10 @@ the realme GT 2 Pro (RE547F, SM8450 / taro) reproducibly into DIST_DIR.
 Options:
   --clean                  Remove OUT_DIR and DIST_DIR before building
   --skip-kernel            Skip kernel/DTB make step (repackage existing OUT_DIR outputs)
+  --sync-defconfig         Force re-applying DEFCONFIG before building kernel
   --with-modules           Also build kernel modules (Image.gz modules ${DTB_REL})
+  --hybrid-dtb             Generate stock-dtb0-based hybrid DTB via tools/gt2pro_hybrid_dtb.py
+  --rootfs-img PATH        Install matching stripped /lib/modules/<ver> into ext4 rootfs image PATH (implies --with-modules)
   --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
   --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
@@ -187,9 +193,22 @@ while [ "$#" -gt 0 ]; do
 			SKIP_KERNEL=1
 			shift
 			;;
+		--sync-defconfig)
+			SYNC_DEFCONFIG=1
+			shift
+			;;
 		--with-modules)
 			WITH_MODULES=1
 			shift
+			;;
+		--hybrid-dtb)
+			HYBRID_DTB=1
+			shift
+			;;
+		--rootfs-img)
+			ROOTFS_IMG="$2"
+			WITH_MODULES=1
+			shift 2
 			;;
 		--initramfs)
 			INITRAMFS="$2"
@@ -885,7 +904,7 @@ if [ "${SKIP_KERNEL}" -eq 0 ]; then
 	defconfig_sha="$(sha256sum "${defconfig_path}" | awk '{print $1}')"
 	stamp_file="${OUT_DIR}/.${DEFCONFIG}.sha256"
 
-	if [ ! -f "${OUT_DIR}/.config" ] || [ ! -f "${stamp_file}" ] || [ "$(cat "${stamp_file}")" != "${defconfig_sha}" ]; then
+	if [ "${SYNC_DEFCONFIG}" -eq 1 ] || [ ! -f "${OUT_DIR}/.config" ] || [ ! -f "${stamp_file}" ] || [ "$(cat "${stamp_file}")" != "${defconfig_sha}" ]; then
 		make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DEFCONFIG}"
 		make -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 olddefconfig
 		printf '%s\n' "${defconfig_sha}" > "${stamp_file}"
@@ -910,7 +929,39 @@ mkdir -p "${DIST_DIR}"
 
 cp "${IMAGE_RAW}" "${DIST_DIR}/Image"
 cp "${IMAGE_GZ}" "${DIST_DIR}/Image.gz"
-cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
+if [ "${HYBRID_DTB}" -eq 1 ]; then
+	[ -f "${STOCK_VENDOR_BOOT}" ] || { echo "ERROR: --hybrid-dtb requires STOCK_VENDOR_BOOT (${STOCK_VENDOR_BOOT})" >&2; exit 1; }
+	python3 "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" \
+		--stock-vendor-boot "${STOCK_VENDOR_BOOT}" \
+		--bootargs "${CMDLINE}" \
+		--out-dtb "${DIST_DIR}/${DTB_BASENAME}" \
+		--out-dts "${DIST_DIR}/sm8450-realme-gt2pro-hybrid.dts"
+else
+	cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
+fi
+
+if [ -n "${ROOTFS_IMG}" ]; then
+	[ -f "${ROOTFS_IMG}" ] || { echo "ERROR: --rootfs-img not found: ${ROOTFS_IMG}" >&2; exit 1; }
+	krel="$(make -s -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 kernelrelease)"
+	rootfs_mnt="${TMP_DIR}/rootfs_mnt"
+	mkdir -p "${rootfs_mnt}"
+	sudo mount -o loop "${ROOTFS_IMG}" "${rootfs_mnt}"
+	trap 'sudo umount "${rootfs_mnt}" 2>/dev/null || true; rm -rf "${TMP_DIR}"' EXIT
+	for old_mod in "${rootfs_mnt}/lib/modules/"*; do
+		[ -d "${old_mod}" ] || continue
+		if [ "$(basename "${old_mod}")" != "${krel}" ]; then
+			sudo rm -rf "${old_mod}"
+		fi
+	done
+	sudo make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 \
+		INSTALL_MOD_PATH="${rootfs_mnt}" INSTALL_MOD_STRIP=1 modules_install
+	sudo depmod -a -b "${rootfs_mnt}" "${krel}"
+	sudo chmod -R a+rX "${rootfs_mnt}/lib/modules/${krel}"
+	sync
+	sudo umount "${rootfs_mnt}"
+	trap 'rm -rf "${TMP_DIR}"' EXIT
+	echo "Installed kernel modules for ${krel} into ${ROOTFS_IMG}"
+fi
 
 if [ "${MINIMAL_INITRAMFS}" -eq 1 ] && [ -z "${INITRAMFS}" ]; then
 	prepare_minimal_initramfs "${DIST_DIR}/initramfs.cpio.lz4"

@@ -1,0 +1,126 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-3-Clause
+# Repeatable full image-set builder for realme GT 2 Pro (mb009 / SM8450):
+# builds Image, modules, hybrid DTB, boot.img, vendor_boot.img, and syncs
+# modules + init/WLAN/BT/capture helpers into the Debian UI rootfs image.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
+DIST_DIR="${DIST_DIR:-${OUT_DIR}/dist}"
+ROOTFS_IMG="${ROOTFS_IMG:-${DIST_DIR}/debian-rootfs-ui-arm64.img}"
+DEBIAN_URL="${DEBIAN_URL:-http://172.16.42.2:8081/$(basename "${ROOTFS_IMG}")}"
+DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender debian_url=${DEBIAN_URL}"
+CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
+
+sync_rootfs_helpers() {
+	local img="$1"
+	local mnt
+	mnt="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-rootfs.XXXXXX")"
+	trap 'sudo umount "'"${mnt}"'" 2>/dev/null || true; rmdir "'"${mnt}"'" 2>/dev/null || true' RETURN
+
+	sudo mount -o loop "${img}" "${mnt}"
+
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-bt-init" \
+		"${mnt}/usr/local/sbin/gt2pro-bt-init"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-reboot-fastboot" \
+		"${mnt}/usr/local/sbin/gt2pro-reboot-fastboot"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \
+		"${mnt}/usr/local/bin/gt2pro-tap-capture.py"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture-start" \
+		"${mnt}/usr/local/bin/gt2pro-tap-capture-start"
+
+	sudo mkdir -p "${mnt}/etc/modules-load.d"
+	printf 'ath11k_pci\nhci_uart\n' | sudo tee "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf" >/dev/null
+	sudo chmod 0644 "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf"
+
+	sudo tee "${mnt}/init" >/dev/null <<'EOF'
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+/bin/mount -t proc proc /proc 2>/dev/null || true
+/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
+/bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/mkdir -p /dev/pts /dev/shm /run/user/0 /run/pstore /run/dbus /run/sshd
+/bin/chmod 0700 /run/user/0
+/bin/chmod 0755 /run/sshd
+/bin/mount -t devpts devpts /dev/pts 2>/dev/null || true
+/bin/mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
+if [ -r /etc/hostname ] && command -v hostname >/dev/null 2>&1; then
+    hostname -F /etc/hostname 2>/dev/null || true
+fi
+if [ ! -s /etc/machine-id ] && command -v dbus-uuidgen >/dev/null 2>&1; then
+    dbus-uuidgen > /etc/machine-id 2>/dev/null || true
+fi
+echo "DEBIAN-ROOTFS-PID1-START" > /dev/kmsg
+echo "=== debian rootfs pid1 ==="
+echo "hostname: $(cat /etc/hostname 2>/dev/null)"
+/bin/cat /etc/os-release 2>/dev/null || true
+/bin/ip addr 2>/dev/null | grep -E "^[0-9]|inet" | head -20 || true
+if [ -d /opt/wifi-debs ] && ! command -v iw >/dev/null 2>&1; then
+    dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
+fi
+if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
+    depmod -a >/run/depmod.log 2>&1 || true
+fi
+if [ -x /lib/systemd/systemd-udevd ]; then
+    /lib/systemd/systemd-udevd --daemon >/run/udevd.log 2>&1 || true
+    udevadm trigger --action=add --subsystem-match=platform --subsystem-match=pci --subsystem-match=serial --subsystem-match=drm --subsystem-match=input >/dev/null 2>&1 || true
+    udevadm settle --timeout=5 >/dev/null 2>&1 || true
+fi
+for mod in pci-pwrctrl-pwrseq ath11k_pci hci_uart; do
+    modprobe "${mod}" >/dev/null 2>&1 || true
+done
+if [ -x /usr/local/sbin/gt2pro-bt-init ]; then
+    /usr/local/sbin/gt2pro-bt-init &
+fi
+if [ -x /usr/bin/dbus-daemon ]; then
+    /usr/bin/dbus-daemon --system --fork --nopidfile >/run/dbus-system.log 2>&1 || true
+fi
+if [ -x /usr/sbin/sshd ]; then
+    if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
+        ssh-keygen -A >/run/ssh-keygen.log 2>&1 || true
+    fi
+    /usr/sbin/sshd -E /run/sshd.log || true
+fi
+if command -v seatd >/dev/null 2>&1; then
+    seatd -u root -g root >/run/seatd.log 2>&1 &
+    w=0
+    while [ ! -S /run/seatd.sock ] && [ "$w" -lt 20 ]; do
+        sleep 0.1
+        w=$((w + 1))
+    done
+fi
+if [ -x /usr/local/bin/gt2pro-phoc-start ] && ! grep -q "no_phoc" /proc/cmdline 2>/dev/null; then
+    /usr/local/bin/gt2pro-phoc-start >/run/phoc-start.log 2>&1 || true
+fi
+if [ -x /usr/local/bin/gt2pro-tap-capture-start ]; then
+    /usr/local/bin/gt2pro-tap-capture-start >/run/tap-capture-start.log 2>&1 || true
+fi
+echo "=== shell ready ==="
+while true; do
+    /bin/sh
+    sleep 1
+done
+EOF
+	sudo chmod 0755 "${mnt}/init"
+	sync
+	sudo umount "${mnt}"
+	rmdir "${mnt}"
+	trap - RETURN
+}
+
+export CMDLINE
+EXTRA_ARGS=(
+	--sync-defconfig
+	--with-modules
+	--hybrid-dtb
+	--out-dir "${OUT_DIR}"
+	--dist-dir "${DIST_DIR}"
+)
+if [ -f "${ROOTFS_IMG}" ]; then
+	sync_rootfs_helpers "${ROOTFS_IMG}"
+	EXTRA_ARGS+=(--rootfs-img "${ROOTFS_IMG}")
+fi
+
+exec "${REPO_ROOT}/build-gt2pro.sh" "${EXTRA_ARGS[@]}" "$@"

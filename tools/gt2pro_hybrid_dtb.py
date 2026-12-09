@@ -1,0 +1,1348 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Generate the bootable realme GT 2 Pro (SM8450 / RMX3300) hybrid DTB
+reproducibly from stock vendor_boot dtb0 and tracked repo definitions.
+
+Why a stock-dtb0-based hybrid DTB is needed (docs/sm8450-dtb-diff.md Sec 18):
+    The stock Qualcomm ABL refuses any standalone mainline-compiled DTB
+    (returning to fastboot in ~5 s even with identical root properties and
+    /__symbols__). Instead, it boots cleanly when stock dtb0 from
+    vendor_boot_a_A12.img is modified in-place with mainline -ml subsystem
+    nodes while keeping the stock skeleton intact for ABL and dtbo_ferrari.
+
+This script codifies every verified DT delta from cont41..cont61 in version
+control so no DT state lives only in out/dist/.
+"""
+
+import argparse
+import os
+import re
+import struct
+import subprocess
+import tempfile
+
+FDT_MAGIC_BYTES = b"\xd0\x0d\xfe\xed"
+VENDOR_BOOT_MAGIC = b"VNDRBOOT"
+HEADER_V4_STRUCT = struct.Struct("<8s5I2048sI16sIIQ4I")
+
+DEFAULT_BOOTARGS = (
+    "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 "
+    "console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 "
+    "clk_ignore_unused pd_ignore_unused nokaslr "
+    "panic_on_no_udc=1 oops=panic panic=600"
+)
+
+
+def align_up(size: int, page_size: int) -> int:
+    return ((size + page_size - 1) // page_size) * page_size
+
+
+def extract_dtb0_from_vendor_boot(vboot_path: str) -> bytes:
+    raw = open(vboot_path, "rb").read()
+    fields = HEADER_V4_STRUCT.unpack_from(raw, 0)
+    if fields[0] != VENDOR_BOOT_MAGIC:
+        raise ValueError(f"{vboot_path}: bad VNDRBOOT magic")
+    page_size = fields[2]
+    vramdisk_size = fields[5]
+    dtb_size = fields[10]
+    vramdisk_off = align_up(HEADER_V4_STRUCT.size, page_size)
+    dtb_off = vramdisk_off + align_up(vramdisk_size, page_size)
+    dtb_region = raw[dtb_off:dtb_off + dtb_size]
+    if dtb_region[:4] != FDT_MAGIC_BYTES:
+        raise ValueError(f"{vboot_path}: DTB #0 missing FDT magic")
+    sz = struct.unpack(">I", dtb_region[4:8])[0]
+    return dtb_region[:sz]
+
+
+def find_matching_brace(text: str, open_idx: int) -> int:
+    """Return index of matching '}' for '{' at open_idx, ignoring strings."""
+    depth = 0
+    i = open_idx
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    raise ValueError(f"Unmatched '{{' at offset {open_idx}")
+
+
+def find_node_span(text: str, path: str) -> tuple[int, int]:
+    """Find (start_idx, end_idx_inclusive_of_semicolon) for a DTS node path."""
+    if path == "/":
+        m = re.search(r'(?m)^/\s*\{', text)
+        if not m:
+            raise KeyError("root node / not found")
+        brace = text.find("{", m.start())
+        close = find_matching_brace(text, brace)
+        semi = text.find(";", close)
+        return m.start(), (semi + 1 if semi != -1 else close + 1)
+
+    parts = [p for p in path.split("/") if p]
+    cur_start, cur_end = find_node_span(text, "/")
+    for depth_idx, part in enumerate(parts, start=1):
+        sub = text[cur_start:cur_end]
+        # Match child node directly inside current block at exact indentation depth_idx tabs
+        indent = "\t" * depth_idx
+        pat = re.compile(rf'(?m)^{indent}{re.escape(part)}\s*\{{')
+        m = pat.search(sub)
+        if not m:
+            raise KeyError(f"Node '{part}' not found while resolving '{path}'")
+        abs_start = cur_start + m.start()
+        brace = text.find("{", abs_start)
+        close = find_matching_brace(text, brace)
+        semi = text.find(";", close)
+        cur_start = abs_start
+        cur_end = (semi + 1) if semi != -1 else (close + 1)
+    return cur_start, cur_end
+
+
+def replace_node(text: str, path: str, new_block: str) -> str:
+    s, e = find_node_span(text, path)
+    return text[:s] + new_block + text[e:]
+
+
+def delete_node(text: str, path: str) -> str:
+    s, e = find_node_span(text, path)
+    # Eat one preceding blank line if present
+    while s > 0 and text[s - 1] == "\n" and s > 1 and text[s - 2] == "\n":
+        s -= 1
+    return text[:s] + text[e:]
+
+
+def insert_before_node(text: str, target_path: str, snippet: str) -> str:
+    s, _ = find_node_span(text, target_path)
+    return text[:s] + snippet + text[s:]
+
+
+def insert_after_node(text: str, target_path: str, snippet: str) -> str:
+    _, e = find_node_span(text, target_path)
+    return text[:e] + snippet + text[e:]
+
+
+def replace_node_body(text: str, path: str, transform_fn) -> str:
+    s, e = find_node_span(text, path)
+    block = text[s:e]
+    new_block = transform_fn(block)
+    return text[:s] + new_block + text[e:]
+
+
+def node_prop_indent(block: str) -> str:
+    m = re.match(r'^(\t*)', block)
+    return (m.group(1) if m else "") + "\t"
+
+
+def set_prop(block: str, prop: str, new_line_with_indent: str) -> str:
+    """Replace `prop = ...;` or `prop;` at this node's own indent, else insert before phandle/end."""
+    indent = node_prop_indent(block)
+    pat = re.compile(rf'(?m)^{indent}{re.escape(prop)}(?:\s*=.*?)?;\s*$')
+    if pat.search(block):
+        return pat.sub(new_line_with_indent, block, count=1)
+    ph = re.search(rf'(?m)^{indent}phandle\s*=', block)
+    if ph:
+        return block[:ph.start()] + new_line_with_indent + "\n" + block[ph.start():]
+    close = block.rfind("}")
+    return block[:close] + new_line_with_indent + "\n" + block[close:]
+
+
+def del_prop(block: str, prop: str) -> str:
+    indent = node_prop_indent(block)
+    pat = re.compile(rf'(?m)^{indent}{re.escape(prop)}(?:\s*=.*?)?;\n?')
+    return pat.sub("", block)
+
+
+def patch_chosen_and_reserved(dts: str, bootargs: str) -> str:
+    chosen_new = f"""\tchosen {{
+\t\t#address-cells = <0x02>;
+\t\t#size-cells = <0x02>;
+\t\tranges;
+\t\tstdout-path = "framebuffer0";
+\t\tbootargs = "{bootargs}";
+\t\tphandle = <0x257>;
+
+\t\tframebuffer@b8000000 {{
+\t\t\tcompatible = "simple-framebuffer";
+\t\t\treg = <0x00 0xb8000000 0x00 0x2b00000>;
+\t\t\twidth = <0x438>;
+\t\t\theight = <0x96c>;
+\t\t\tstride = <0x10e0>;
+\t\t\tformat = "a8r8g8b8";
+\t\t\tmemory-region = <0x570>;
+\t\t\tclocks = <0x25 0x01 0x23 0x1c 0x23 0x1d 0x25 0x4b 0x25 0x3c>;
+\t\t\tpower-domains = <0x25 0x00>;
+\t\t}};
+\t}};"""
+    dts = replace_node(dts, "/chosen", chosen_new)
+
+    ramoops_new = """\t\tramoops@e8000000 {
+\t\t\tcompatible = "ramoops";
+\t\t\treg = <0x00 0xe8000000 0x00 0x280000>;
+\t\t\trecord-size = <0x40000>;
+\t\t\tconsole-size = <0x40000>;
+\t\t\tpmsg-size = <0x200000>;
+\t\t\tno-map;
+\t\t\tphandle = <0x26d>;
+\t\t};
+
+\t\tsplash_region {
+\t\t\treg = <0x00 0xb8000000 0x00 0x2b00000>;
+\t\t\tlabel = "cont_splash_region";
+\t\t\tno-map;
+\t\t\tphandle = <0x570>;
+\t\t};"""
+    dts = replace_node(dts, "/reserved-memory/ramoops_region", ramoops_new)
+
+    def _aliases(blk: str) -> str:
+        blk = re.sub(
+            r'(?m)^(\t\tserial0\s*=\s*.*?;\n)',
+            r'\1\t\tserial1 = "/soc/geniqup-ml@8c0000/serial@894000";\n'
+            r'\t\tframebuffer0 = "/chosen/framebuffer@b8000000";\n',
+            blk,
+            count=1,
+        )
+        return blk
+
+    dts = replace_node_body(dts, "/aliases", _aliases)
+    return dts
+
+
+def patch_cpus_and_psci(dts: str) -> str:
+    def _cpus(blk: str) -> str:
+        blk = re.sub(r'(?m)^\t{3}power-domains = <[^>]+>;\n', "", blk)
+        blk = re.sub(r'(?m)^\t{3}power-domain-names = "psci";\n', "", blk)
+        return blk
+
+    dts = replace_node_body(dts, "/cpus", _cpus)
+
+    psci_new = """\t\tpsci {
+\t\t\tcompatible = "arm,psci-1.0";
+\t\t\tmethod = "smc";
+\t\t};"""
+    dts = replace_node(dts, "/soc/psci", psci_new)
+    dts = replace_node_body(dts, "/soc/cluster-device", lambda b: del_prop(b, "power-domains"))
+    return dts
+
+
+def patch_clocks_and_watchdog(dts: str) -> str:
+    gcc_new = """\t\tclock-controller@100000 {
+\t\t\tcompatible = "qcom,gcc-sm8450";
+\t\t\treg = <0x100000 0x1f4200>;
+\t\t\tclocks = <0x1f 0x00 0x20>;
+\t\t\tclock-names = "bi_tcxo", "sleep_clk";
+\t\t\t#clock-cells = <0x01>;
+\t\t\t#reset-cells = <0x01>;
+\t\t\t#power-domain-cells = <0x01>;
+\t\t\tphandle = <0x23>;
+\t\t};"""
+    dts = replace_node(dts, "/soc/clock-controller@100000", gcc_new)
+
+    dispcc_new = """\t\tclock-controller@af00000 {
+\t\t\tcompatible = "qcom,sm8450-dispcc";
+\t\t\treg = <0xaf00000 0x20000>;
+\t\t\tclocks = <0x1f 0x00 0x1f 0x01 0x23 27 0x20 0x590 0 0x590 1 0 0 0 0 0 0 0 0>;
+\t\t\tpower-domains = <0x572 6>;
+\t\t\trequired-opps = <0x574>;
+\t\t\t#clock-cells = <1>;
+\t\t\t#reset-cells = <1>;
+\t\t\t#power-domain-cells = <1>;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x25>;
+\t\t};"""
+    dts = replace_node(dts, "/soc/clock-controller@af00000", dispcc_new)
+
+    wdt_snippet = """\t\twatchdog@17410000 {
+\t\t\tcompatible = "qcom,apss-wdt-sm8450", "qcom,kpss-wdt";
+\t\t\tstatus = "disabled";
+\t\t\treg = <0x17410000 0x1000>;
+\t\t\tclocks = <0x20>;
+\t\t\tinterrupts = <0x00 0x00 0x01>;
+\t\t\ttimeout-sec = <0x1e>;
+\t\t};
+
+"""
+    dts = insert_before_node(dts, "/soc/qcom,rimps@17400000", wdt_snippet)
+    return dts
+
+
+def patch_pinctrl(dts: str) -> str:
+    ml_pinctrl_children = """
+\t\t\tdisplay-panel-avdd-default-ml-state {
+\t\t\t\tpins = "gpio64";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <8>;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x581>;
+\t\t\t};
+
+\t\t\tsde-dsi-active-ml-state {
+\t\t\t\tpins = "gpio3";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <8>;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x582>;
+\t\t\t};
+
+\t\t\tsde-dsi-suspend-ml-state {
+\t\t\t\tpins = "gpio3";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x583>;
+\t\t\t};
+
+\t\t\tsde-te-active-ml-state {
+\t\t\t\tpins = "gpio86";
+\t\t\t\tfunction = "mdp_vsync";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x584>;
+\t\t\t};
+
+\t\t\tqup-i2c4-data-clk-ml-state {
+\t\t\t\tpins = "gpio16", "gpio17";
+\t\t\t\tfunction = "qup4";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x632>;
+\t\t\t};
+
+\t\t\tts-int-active-ml-state {
+\t\t\t\tpins = "gpio21";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <8>;
+\t\t\t\tbias-disable;
+\t\t\t\tinput-enable;
+\t\t\t\tphandle = <0x633>;
+\t\t\t};
+
+\t\t\tts-reset-active-ml-state {
+\t\t\t\tpins = "gpio20";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <8>;
+\t\t\t\toutput-low;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x634>;
+\t\t\t};
+
+\t\t\twlan-en-ml-state {
+\t\t\t\tpins = "gpio80";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <16>;
+\t\t\t\toutput-low;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x603>;
+\t\t\t};
+
+\t\t\tbt-en-ml-state {
+\t\t\t\tpins = "gpio81";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <16>;
+\t\t\t\toutput-low;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x604>;
+\t\t\t};
+
+\t\t\txo-clk-ml-state {
+\t\t\t\tpins = "gpio204";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <16>;
+\t\t\t\toutput-low;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x605>;
+\t\t\t};
+
+\t\t\tpcie0-default-ml-state {
+\t\t\t\tphandle = <0x606>;
+
+\t\t\t\tperst-pins {
+\t\t\t\t\tpins = "gpio94";
+\t\t\t\t\tfunction = "gpio";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tbias-pull-down;
+\t\t\t\t};
+
+\t\t\t\tclkreq-pins {
+\t\t\t\t\tpins = "gpio95";
+\t\t\t\t\tfunction = "pcie0_clkreqn";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tbias-pull-up;
+\t\t\t\t};
+
+\t\t\t\twake-pins {
+\t\t\t\t\tpins = "gpio96";
+\t\t\t\t\tfunction = "gpio";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tbias-pull-up;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tuart20-default-ml-state {
+\t\t\t\tphandle = <0x607>;
+
+\t\t\t\tcts-pins {
+\t\t\t\t\tpins = "gpio76";
+\t\t\t\t\tfunction = "qup20";
+\t\t\t\t\tbias-disable;
+\t\t\t\t};
+
+\t\t\t\trts-pins {
+\t\t\t\t\tpins = "gpio77";
+\t\t\t\t\tfunction = "qup20";
+\t\t\t\t\tbias-disable;
+\t\t\t\t};
+
+\t\t\t\trx-pins {
+\t\t\t\t\tpins = "gpio78";
+\t\t\t\t\tfunction = "qup20";
+\t\t\t\t\tbias-disable;
+\t\t\t\t};
+
+\t\t\t\ttx-pins {
+\t\t\t\t\tpins = "gpio79";
+\t\t\t\t\tfunction = "qup20";
+\t\t\t\t\tbias-disable;
+\t\t\t\t};
+\t\t\t};"""
+
+    def _tlmm(blk: str) -> str:
+        blk = blk.replace("pinctrl@f000000 {", "pinctrl@f100000 {", 1)
+        blk = set_prop(blk, "compatible", '\t\t\tcompatible = "qcom,sm8450-tlmm";')
+        blk = set_prop(
+            blk,
+            "reg",
+            "\t\t\treg = <0xf100000 0x300000>;\n"
+            "\t\t\tgpio-ranges = <0x9e 0x00 0x00 0xd3>;\n"
+            "\t\t\tgpio-reserved-ranges = <0x1c 0x04 0x24 0x04>;",
+        )
+        blk = re.sub(
+            r'(?m)^(\t\t\tphandle\s*=\s*<0x9e>;\n)',
+            r'\1' + ml_pinctrl_children + "\n",
+            blk,
+            count=1,
+        )
+        return blk
+
+    return replace_node_body(dts, "/soc/pinctrl@f000000", _tlmm)
+
+
+def patch_interconnects(dts: str) -> str:
+    nocs = [
+        ("/soc/interconnect@0", "qcom,sm8450-clk-virt"),
+        ("/soc/interconnect@1", "qcom,sm8450-mc-virt"),
+        ("/soc/interconnect@1500000", "qcom,sm8450-config-noc"),
+        ("/soc/interconnect@1680000", "qcom,sm8450-system-noc"),
+        ("/soc/interconnect@16c0000", "qcom,sm8450-pcie-anoc"),
+        ("/soc/interconnect@1740000", "qcom,sm8450-mmss-noc"),
+        ("/soc/interconnect@19100000", "qcom,sm8450-gem-noc"),
+    ]
+    for path, compat in nocs:
+        def _upd(blk: str, c=compat) -> str:
+            blk = set_prop(blk, "compatible", f'\t\t\tcompatible = "{c}";')
+            blk = set_prop(blk, "#interconnect-cells", "\t\t\t#interconnect-cells = <2>;")
+            blk = del_prop(blk, "qcom,bcm-voter-names")
+            blk = set_prop(blk, "qcom,bcm-voters", "\t\t\tqcom,bcm-voters = <0x5b>;")
+            return blk
+        dts = replace_node_body(dts, path, _upd)
+    return dts
+
+
+def patch_disable_stock_stubs(dts: str) -> str:
+    dts = replace_node_body(
+        dts,
+        "/soc/ufshc@1d84000",
+        lambda b: set_prop(b, "compatible", '\t\t\tcompatible = "qcom,ufshc-disabled";'),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/qcom,qupv3_0_geni_se@9c0000",
+        lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/kgsl-smmu@3da0000",
+        lambda b: set_prop(b, "compatible", '\t\t\tcompatible = "qcom,qsmmu-v500-disabled";'),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/qcom,kgsl-3d0@3d00000",
+        lambda b: set_prop(b, "compatible", '\t\t\tcompatible = "qcom,adreno-gpu-disabled";'),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/qcom,smmu_sde_unsec_cb",
+        lambda b: del_prop(b, "iommus"),
+    )
+
+    def _disp_rsc(blk: str) -> str:
+        blk = re.sub(r'(?m)^(\t\trsc@af20000\s*\{\n)', r'\1\t\t\tstatus = "disabled";\n', blk, count=1)
+        blk = set_prop(
+            blk,
+            "qcom,tcs-config",
+            "\t\t\tqcom,tcs-config = <0x02 0x00 0x00 0x01 0x01 0x01 0x03 0x00>;",
+        )
+        return blk
+
+    dts = replace_node_body(dts, "/soc/rsc@af20000", _disp_rsc)
+    return dts
+
+
+def patch_apps_rsc_and_smmu(dts: str) -> str:
+    rpmh_extra = """\t\t\tpower-controller {
+\t\t\t\tcompatible = "qcom,sm8450-rpmhpd";
+\t\t\t\t#power-domain-cells = <0x01>;
+\t\t\t\toperating-points-v2 = <0x573>;
+\t\t\t\tphandle = <0x572>;
+
+\t\t\t\topp-table {
+\t\t\t\t\tcompatible = "operating-points-v2";
+\t\t\t\t\tphandle = <0x573>;
+
+\t\t\t\t\topp3 {
+\t\t\t\t\t\topp-level = <56>;
+\t\t\t\t\t\tphandle = <0x585>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp4 {
+\t\t\t\t\t\topp-level = <0x40>;
+\t\t\t\t\t\tphandle = <0x574>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp6 {
+\t\t\t\t\t\topp-level = <128>;
+\t\t\t\t\t\tphandle = <0x586>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp8 {
+\t\t\t\t\t\topp-level = <192>;
+\t\t\t\t\t\tphandle = <0x587>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp10 {
+\t\t\t\t\t\topp-level = <256>;
+\t\t\t\t\t\tphandle = <0x588>;
+\t\t\t\t\t};
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tregulators-0 {
+\t\t\t\tcompatible = "qcom,pm8350-rpmh-regulators";
+\t\t\t\tqcom,pmic-id = "b";
+\t\t\t\tvdd-s10-supply = <0x571>;
+\t\t\t\tvdd-s11-supply = <0x571>;
+\t\t\t\tvdd-s12-supply = <0x571>;
+\t\t\t\tvdd-l2-l7-supply = <0x579>;
+\t\t\t\tvdd-l3-l5-supply = <0x579>;
+\t\t\t\tvdd-l6-l9-l10-supply = <0x576>;
+
+\t\t\t\tsmps10 {
+\t\t\t\t\tregulator-name = "pm8350_s10";
+\t\t\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\t\t\tphandle = <0x600>;
+\t\t\t\t};
+
+\t\t\t\tsmps11 {
+\t\t\t\t\tregulator-name = "pm8350_s11";
+\t\t\t\t\tregulator-min-microvolt = <0xcf080>;
+\t\t\t\t\tregulator-max-microvolt = <0x10d880>;
+\t\t\t\t\tphandle = <0x575>;
+\t\t\t\t};
+
+\t\t\t\tsmps12 {
+\t\t\t\t\tregulator-name = "pm8350_s12";
+\t\t\t\t\tregulator-min-microvolt = <0x12ad40>;
+\t\t\t\t\tregulator-max-microvolt = <0x155cc0>;
+\t\t\t\t\tphandle = <0x576>;
+\t\t\t\t};
+
+\t\t\t\tldo2 {
+\t\t\t\t\tregulator-name = "pm8350_l2";
+\t\t\t\t\tregulator-min-microvolt = <0x2ee000>;
+\t\t\t\t\tregulator-max-microvolt = <0x2ee000>;
+\t\t\t\t\tregulator-initial-mode = <0x03>;
+\t\t\t\t\tphandle = <0x578>;
+\t\t\t\t};
+
+\t\t\t\tldo5 {
+\t\t\t\t\tregulator-name = "pm8350_l5";
+\t\t\t\t\tregulator-min-microvolt = <0xd6d80>;
+\t\t\t\t\tregulator-max-microvolt = <0xdea80>;
+\t\t\t\t\tregulator-initial-mode = <0x03>;
+\t\t\t\t\tphandle = <0x577>;
+\t\t\t\t};
+
+\t\t\t\tldo6 {
+\t\t\t\t\tregulator-name = "pm8350_l6";
+\t\t\t\t\tregulator-min-microvolt = <1200000>;
+\t\t\t\t\tregulator-max-microvolt = <1200000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x589>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tregulators-1 {
+\t\t\t\tcompatible = "qcom,pm8350c-rpmh-regulators";
+\t\t\t\tqcom,pmic-id = "c";
+\t\t\t\tvdd-s1-supply = <0x571>;
+\t\t\t\tvdd-bob-supply = <0x571>;
+\t\t\t\tvdd-l1-l12-supply = <0x579>;
+\t\t\t\tvdd-l3-l4-l5-l7-l13-supply = <0x579>;
+
+\t\t\t\tsmps1 {
+\t\t\t\t\tregulator-name = "pm8350c_s1";
+\t\t\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\t\t\tregulator-max-microvolt = <2024000>;
+\t\t\t\t\tphandle = <0x601>;
+\t\t\t\t};
+
+\t\t\t\tbob {
+\t\t\t\t\tregulator-name = "vreg_bob";
+\t\t\t\t\tregulator-min-microvolt = <0x2de600>;
+\t\t\t\t\tregulator-max-microvolt = <0x3c6cc0>;
+\t\t\t\t\tregulator-initial-mode = <0x02>;
+\t\t\t\t\tphandle = <0x579>;
+\t\t\t\t};
+
+\t\t\t\tldo1 {
+\t\t\t\t\tregulator-name = "pm8350c_l1";
+\t\t\t\t\tregulator-min-microvolt = <0x1b7740>;
+\t\t\t\t\tregulator-max-microvolt = <0x1b7740>;
+\t\t\t\t\tregulator-initial-mode = <0x03>;
+\t\t\t\t\tphandle = <0x57a>;
+\t\t\t\t};
+
+\t\t\t\tldo3 {
+\t\t\t\t\tregulator-name = "pm8350c_l3";
+\t\t\t\t\tregulator-min-microvolt = <3008000>;
+\t\t\t\t\tregulator-max-microvolt = <3304000>;
+\t\t\t\t\tregulator-initial-mode = <0x03>;
+\t\t\t\t\tphandle = <0x630>;
+\t\t\t\t};
+
+\t\t\t\tldo12 {
+\t\t\t\t\tregulator-name = "pm8350c_l12";
+\t\t\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x58a>;
+\t\t\t\t};
+
+\t\t\t\tldo13 {
+\t\t\t\t\tregulator-name = "pm8350c_l13";
+\t\t\t\t\tregulator-min-microvolt = <3000000>;
+\t\t\t\t\tregulator-max-microvolt = <3000000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x58b>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tregulators-3 {
+\t\t\t\tcompatible = "qcom,pmr735a-rpmh-regulators";
+\t\t\t\tqcom,pmic-id = "e";
+\t\t\t\tvdd-s2-supply = <0x571>;
+
+\t\t\t\tsmps2 {
+\t\t\t\t\tregulator-name = "pmr735a_s2";
+\t\t\t\t\tregulator-min-microvolt = <500000>;
+\t\t\t\t\tregulator-max-microvolt = <1040000>;
+\t\t\t\t\tphandle = <0x602>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tregulators-4 {
+\t\t\t\tcompatible = "qcom,pm8450-rpmh-regulators";
+\t\t\t\tqcom,pmic-id = "h";
+\t\t\t\tvdd-l4-supply = <0x579>;
+
+\t\t\t\tldo4 {
+\t\t\t\t\tregulator-name = "pm8450_l4";
+\t\t\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\t\t\tregulator-initial-mode = <0x03>;
+\t\t\t\t\tphandle = <0x631>;
+\t\t\t\t};
+\t\t\t};
+"""
+
+    def _apps_rsc(blk: str) -> str:
+        blk = set_prop(
+            blk,
+            "qcom,tcs-config",
+            "\t\t\tqcom,tcs-config = <0x02 0x03 0x00 0x02 0x01 0x02 0x03 0x00>;",
+        )
+        blk = del_prop(blk, "power-domains")
+        return blk
+
+    dts = replace_node_body(dts, "/soc/rsc@17a00000", _apps_rsc)
+    rpmhclk_new = """\t\t\tqcom,rpmhclk {
+\t\t\t\tcompatible = "qcom,sm8450-rpmh-clk";
+\t\t\t\t#clock-cells = <0x01>;
+\t\t\t\tclock-names = "xo";
+\t\t\t\tclocks = <0x272>;
+\t\t\t\tphandle = <0x1f>;
+\t\t\t};
+
+""" + rpmh_extra
+    dts = replace_node(dts, "/soc/rsc@17a00000/qcom,rpmhclk", rpmhclk_new)
+
+    def _smmu(blk: str) -> str:
+        blk = set_prop(
+            blk,
+            "compatible",
+            '\t\t\tcompatible = "qcom,sm8450-smmu-500", "arm,mmu-500";',
+        )
+        blk = set_prop(blk, "reg", "\t\t\treg = <0x15000000 0x100000>;")
+        blk = del_prop(blk, "reg-names")
+        return blk
+
+    dts = replace_node_body(dts, "/soc/apps-smmu@15000000", _smmu)
+    return dts
+
+
+def patch_add_mainline_nodes(dts: str) -> str:
+    top_nodes = """\tvph-pwr-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "vph_pwr";
+\t\tregulator-min-microvolt = <0x387520>;
+\t\tregulator-max-microvolt = <0x387520>;
+\t\tregulator-always-on;
+\t\tregulator-boot-on;
+\t\tphandle = <0x571>;
+\t};
+
+\textvdd-fixed-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "extvdd_fixed";
+\t\tregulator-min-microvolt = <1200000>;
+\t\tregulator-max-microvolt = <1200000>;
+\t\tregulator-always-on;
+\t\tregulator-boot-on;
+\t\tphandle = <0x596>;
+\t};
+
+\twcn6855-pmu {
+\t\tcompatible = "qcom,wcn6855-pmu";
+\t\tpinctrl-0 = <0x604 0x603 0x605>;
+\t\tpinctrl-names = "default";
+\t\twlan-enable-gpios = <0x9e 0x50 0x00>;
+\t\tbt-enable-gpios = <0x9e 0x51 0x00>;
+\t\tswctrl-gpios = <0x9e 0x52 0x00>;
+\t\txo-clk-gpios = <0x9e 0xcc 0x00>;
+\t\tvddio-supply = <0x600>;
+\t\tvddaon-supply = <0x575>;
+\t\tvddpmu-supply = <0x576>;
+\t\tvddpmumx-supply = <0x602>;
+\t\tvddpmucx-supply = <0x575>;
+\t\tvddrfa0p95-supply = <0x575>;
+\t\tvddrfa1p3-supply = <0x576>;
+\t\tvddrfa1p9-supply = <0x601>;
+\t\tvddpcie1p3-supply = <0x576>;
+\t\tvddpcie1p9-supply = <0x601>;
+\t\tphandle = <0x610>;
+
+\t\tregulators {
+\t\t\tldo0 {
+\t\t\t\tregulator-name = "vreg_pmu_rfa_cmn_0p8";
+\t\t\t\tphandle = <0x611>;
+\t\t\t};
+
+\t\t\tldo1 {
+\t\t\t\tregulator-name = "vreg_pmu_aon_0p8";
+\t\t\t\tphandle = <0x612>;
+\t\t\t};
+
+\t\t\tldo2 {
+\t\t\t\tregulator-name = "vreg_pmu_wlcx_0p8";
+\t\t\t\tphandle = <0x613>;
+\t\t\t};
+
+\t\t\tldo3 {
+\t\t\t\tregulator-name = "vreg_pmu_wlmx_0p8";
+\t\t\t\tphandle = <0x614>;
+\t\t\t};
+
+\t\t\tldo4 {
+\t\t\t\tregulator-name = "vreg_pmu_btcmx_0p8";
+\t\t\t\tphandle = <0x615>;
+\t\t\t};
+
+\t\t\tldo5 {
+\t\t\t\tregulator-name = "vreg_pmu_pcie_1p8";
+\t\t\t\tphandle = <0x616>;
+\t\t\t};
+
+\t\t\tldo6 {
+\t\t\t\tregulator-name = "vreg_pmu_pcie_0p9";
+\t\t\t\tphandle = <0x617>;
+\t\t\t};
+
+\t\t\tldo7 {
+\t\t\t\tregulator-name = "vreg_pmu_rfa_0p8";
+\t\t\t\tphandle = <0x618>;
+\t\t\t};
+
+\t\t\tldo8 {
+\t\t\t\tregulator-name = "vreg_pmu_rfa_1p2";
+\t\t\t\tphandle = <0x619>;
+\t\t\t};
+
+\t\t\tldo9 {
+\t\t\t\tregulator-name = "vreg_pmu_rfa_1p7";
+\t\t\t\tphandle = <0x61a>;
+\t\t\t};
+\t\t};
+\t};
+
+\tdisplay-panel-avdd-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "display_panel_avdd";
+\t\tregulator-min-microvolt = <5500000>;
+\t\tregulator-max-microvolt = <5500000>;
+\t\tgpio = <0x9e 64 0>;
+\t\tenable-active-high;
+\t\tstartup-delay-us = <4000>;
+\t\tregulator-boot-on;
+\t\tpinctrl-names = "default";
+\t\tpinctrl-0 = <0x581>;
+\t\tphandle = <0x580>;
+\t};
+
+"""
+    dts = insert_before_node(dts, "/soc", top_nodes)
+
+    soc_ml_nodes = """\t\tphy-ml@88e3000 {
+\t\t\tcompatible = "qcom,sm8450-usb-hs-phy", "qcom,usb-snps-hs-7nm-phy";
+\t\t\treg = <0x88e3000 0x400>;
+\t\t\tstatus = "okay";
+\t\t\t#phy-cells = <0x00>;
+\t\t\tclocks = <0x1f 0x00>;
+\t\t\tclock-names = "ref";
+\t\t\tresets = <0x23 0x15>;
+\t\t\tvdda-pll-supply = <0x577>;
+\t\t\tvdda18-supply = <0x57a>;
+\t\t\tvdda33-supply = <0x578>;
+\t\t\tphandle = <0x57b>;
+\t\t};
+
+\t\tusb-ml@a600000 {
+\t\t\tcompatible = "qcom,sm8450-dwc3", "qcom,snps-dwc3";
+\t\t\tiommus = <0x96 0x0 0x0>;
+\t\t\treg = <0xa600000 0xfc100>;
+\t\t\tstatus = "okay";
+\t\t\tclocks = <0x23 0x14 0x23 0xa9 0x23 0x0c 0x23 0xae 0x23 0xab 0x23 0xaf>;
+\t\t\tclock-names = "cfg_noc", "core", "iface", "sleep", "mock_utmi", "xo";
+\t\t\tassigned-clocks = <0x23 0xab 0x23 0xa9>;
+\t\t\tassigned-clock-rates = <0x124f800 0xbebc200>;
+\t\t\tinterrupts-extended = <0x01 0x00 0x85 0x04 0x01 0x00 0x82 0x04 0x01 0x00 0x83 0x04 0x3d 0x0e 0x03 0x3d 0x0f 0x03 0x3d 0x11 0x04>;
+\t\t\tinterrupt-names = "dwc_usb3", "pwr_event", "hs_phy_irq", "dp_hs_phy_irq", "dm_hs_phy_irq", "ss_phy_irq";
+\t\t\tpower-domains = <0x23 0x03>;
+\t\t\tresets = <0x23 0x1a>;
+\t\t\tsnps,dis_u2_susphy_quirk;
+\t\t\tsnps,dis_u3_susphy_quirk;
+\t\t\tsnps,dis_enblslpm_quirk;
+\t\t\tsnps,dis-u1-entry-quirk;
+\t\t\tsnps,dis-u2-entry-quirk;
+\t\t\tqcom,select-utmi-as-pipe-clk;
+\t\t\tdr_mode = "peripheral";
+\t\t\tmaximum-speed = "high-speed";
+\t\t\tphys = <0x57b>;
+\t\t\tphy-names = "usb2-phy";
+\t\t};
+
+\t\tgeniqup-ml@8c0000 {
+\t\t\tcompatible = "qcom,geni-se-qup";
+\t\t\treg = <0x8c0000 0x2000>;
+\t\t\tclock-names = "m-ahb", "s-ahb";
+\t\t\tclocks = <0x23 0x8a 0x23 0x8b>;
+\t\t\tiommus = <0x96 0x483 0x00>;
+\t\t\t#address-cells = <0x01>;
+\t\t\t#size-cells = <0x01>;
+\t\t\tranges;
+\t\t\tstatus = "okay";
+
+\t\t\tserial@894000 {
+\t\t\t\tcompatible = "qcom,geni-uart";
+\t\t\t\treg = <0x894000 0x4000>;
+\t\t\t\tclock-names = "se";
+\t\t\t\tclocks = <0x23 0x82>;
+\t\t\t\tpinctrl-names = "default";
+\t\t\t\tpinctrl-0 = <0x607>;
+\t\t\t\tinterrupts = <0x00 0x24b 0x04>;
+\t\t\t\tinterconnects = <0xc7 0x02 0x07 0xc7 0x05 0x07 0x9c 0x02 0x07 0x9d 0x1f 0x07>;
+\t\t\t\tinterconnect-names = "qup-core", "qup-config";
+\t\t\t\tstatus = "okay";
+
+\t\t\t\tbluetooth {
+\t\t\t\t\tcompatible = "qcom,wcn6855-bt";
+\t\t\t\t\tvddrfacmn-supply = <0x611>;
+\t\t\t\t\tvddaon-supply = <0x612>;
+\t\t\t\t\tvddwlcx-supply = <0x613>;
+\t\t\t\t\tvddwlmx-supply = <0x614>;
+\t\t\t\t\tvddbtcmx-supply = <0x615>;
+\t\t\t\t\tvddrfa0p8-supply = <0x618>;
+\t\t\t\t\tvddrfa1p2-supply = <0x619>;
+\t\t\t\t\tvddrfa1p7-supply = <0x61a>;
+\t\t\t\t};
+\t\t\t};
+\t\t};
+
+\t\tphy-ml@1c06000 {
+\t\t\tcompatible = "qcom,sm8450-qmp-gen3x1-pcie-phy";
+\t\t\treg = <0x1c06000 0x2000>;
+\t\t\tclocks = <0x23 0x2f 0x23 0x31 0x23 0x32 0x23 0x34 0x23 0x36>;
+\t\t\tclock-names = "aux", "cfg_ahb", "ref", "rchng", "pipe";
+\t\t\tclock-output-names = "pcie_0_pipe_clk";
+\t\t\t#clock-cells = <0x00>;
+\t\t\t#phy-cells = <0x00>;
+\t\t\tresets = <0x23 0x07>;
+\t\t\treset-names = "phy";
+\t\t\tassigned-clocks = <0x23 0x34>;
+\t\t\tassigned-clock-rates = <0x5f5e100>;
+\t\t\tvdda-phy-supply = <0x577>;
+\t\t\tvdda-pll-supply = <0x589>;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x620>;
+\t\t};
+
+\t\tpcie-ml@1c00000 {
+\t\t\tcompatible = "qcom,pcie-sm8450-pcie0";
+\t\t\treg = <0x1c00000 0x3000 0x60000000 0xf1d 0x60000f20 0xa8 0x60001000 0x1000 0x60100000 0x100000>;
+\t\t\treg-names = "parf", "dbi", "elbi", "atu", "config";
+\t\t\tdevice_type = "pci";
+\t\t\tlinux,pci-domain = <0x00>;
+\t\t\tbus-range = <0x00 0xff>;
+\t\t\tnum-lanes = <0x01>;
+\t\t\t#address-cells = <0x03>;
+\t\t\t#size-cells = <0x02>;
+\t\t\tranges = <0x1000000 0x00 0x00 0x60200000 0x00 0x100000 0x2000000 0x00 0x60300000 0x60300000 0x00 0x3d00000>;
+\t\t\tinterrupts = <0x00 0x8d 0x04 0x00 0x8e 0x04 0x00 0x8f 0x04 0x00 0x90 0x04 0x00 0x91 0x04 0x00 0x92 0x04 0x00 0x93 0x04 0x00 0x94 0x04 0x00 0x8c 0x04>;
+\t\t\tinterrupt-names = "msi0", "msi1", "msi2", "msi3", "msi4", "msi5", "msi6", "msi7", "global";
+\t\t\t#interrupt-cells = <0x01>;
+\t\t\tinterrupt-map-mask = <0x00 0x00 0x00 0x07>;
+\t\t\tinterrupt-map = <0x00 0x00 0x00 0x01 0x01 0x00 0x95 0x04 0x00 0x00 0x00 0x02 0x01 0x00 0x96 0x04 0x00 0x00 0x00 0x03 0x01 0x00 0x97 0x04 0x00 0x00 0x00 0x04 0x01 0x00 0x98 0x04>;
+\t\t\tinterconnects = <0xc3 0x01 0x07 0x43 0x01 0x07 0x9c 0x02 0x07 0x9d 0x33 0x07>;
+\t\t\tinterconnect-names = "pcie-mem", "cpu-pcie";
+\t\t\tclocks = <0x23 0x36 0x23 0x37 0x620 0x1f 0x00 0x23 0x2f 0x23 0x31 0x23 0x33 0x23 0x38 0x23 0x39 0x23 0x1a 0x23 0x08 0x23 0x09>;
+\t\t\tclock-names = "pipe", "pipe_mux", "phy_pipe", "ref", "aux", "cfg", "bus_master", "bus_slave", "slave_q2a", "ddrss_sf_tbu", "aggre0", "aggre1";
+\t\t\tiommu-map = <0x00 0x96 0x1c00 0x00 0x01 0x100 0x96 0x1c01 0x00 0x01>;
+\t\t\tresets = <0x23 0x04>;
+\t\t\treset-names = "pci";
+\t\t\tpower-domains = <0x23 0x00>;
+\t\t\tphys = <0x620>;
+\t\t\tphy-names = "pciephy";
+\t\t\tperst-gpios = <0x9e 0x5e 0x01>;
+\t\t\twake-gpios = <0x9e 0x60 0x00>;
+\t\t\tpinctrl-names = "default";
+\t\t\tpinctrl-0 = <0x606>;
+\t\t\toperating-points-v2 = <0x622>;
+\t\t\tstatus = "okay";
+\t\t\tmax-link-speed = <2>;
+\t\t\tphandle = <0x621>;
+
+\t\t\topp-table {
+\t\t\t\tcompatible = "operating-points-v2";
+\t\t\t\tphandle = <0x622>;
+
+\t\t\t\topp-2500000 {
+\t\t\t\t\topp-hz = <0x00 0x2625a0>;
+\t\t\t\t\trequired-opps = <0x585>;
+\t\t\t\t\topp-peak-kBps = <0x3d090 0x01>;
+\t\t\t\t\topp-level = <0x01>;
+\t\t\t\t};
+
+\t\t\t\topp-5000000 {
+\t\t\t\t\topp-hz = <0x00 0x4c4b40>;
+\t\t\t\t\trequired-opps = <0x585>;
+\t\t\t\t\topp-peak-kBps = <0x7a120 0x01>;
+\t\t\t\t\topp-level = <0x02>;
+\t\t\t\t};
+
+\t\t\t\topp-8000000 {
+\t\t\t\t\topp-hz = <0x00 0x7a1200>;
+\t\t\t\t\trequired-opps = <0x588>;
+\t\t\t\t\topp-peak-kBps = <0xf05b4 0x01>;
+\t\t\t\t\topp-level = <0x03>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tpcie@0 {
+\t\t\t\tdevice_type = "pci";
+\t\t\t\treg = <0x00 0x00 0x00 0x00 0x00>;
+\t\t\t\tbus-range = <0x01 0xff>;
+\t\t\t\t#address-cells = <0x03>;
+\t\t\t\t#size-cells = <0x02>;
+\t\t\t\tranges;
+\t\t\t\tphandle = <0x623>;
+
+\t\t\t\twifi@0 {
+\t\t\t\t\tcompatible = "pci17cb,1103";
+\t\t\t\t\treg = <0x10000 0x00 0x00 0x00 0x00>;
+\t\t\t\t\tvddrfacmn-supply = <0x611>;
+\t\t\t\t\tvddaon-supply = <0x612>;
+\t\t\t\t\tvddwlcx-supply = <0x613>;
+\t\t\t\t\tvddwlmx-supply = <0x614>;
+\t\t\t\t\tvddpcie1p8-supply = <0x616>;
+\t\t\t\t\tvddpcie0p9-supply = <0x617>;
+\t\t\t\t\tvddrfa0p8-supply = <0x618>;
+\t\t\t\t\tvddrfa1p2-supply = <0x619>;
+\t\t\t\t\tvddrfa1p8-supply = <0x61a>;
+\t\t\t\t};
+\t\t\t};
+\t\t};
+
+\t\tdma-controller-ml@900000 {
+\t\t\tcompatible = "qcom,sm8450-gpi-dma", "qcom,sm6350-gpi-dma";
+\t\t\t#dma-cells = <3>;
+\t\t\treg = <0x900000 0x60000>;
+\t\t\tinterrupts = <0x00 244 0x04 0x00 245 0x04 0x00 246 0x04 0x00 247 0x04 0x00 248 0x04 0x00 249 0x04 0x00 250 0x04 0x00 251 0x04 0x00 252 0x04 0x00 253 0x04 0x00 254 0x04 0x00 255 0x04>;
+\t\t\tdma-channels = <12>;
+\t\t\tdma-channel-mask = <0x7e>;
+\t\t\tiommus = <0x96 0x5b6 0x00>;
+\t\t\tdma-coherent;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x635>;
+\t\t};
+
+\t\tgeniqup-ml@9c0000 {
+\t\t\tcompatible = "qcom,geni-se-qup";
+\t\t\treg = <0x9c0000 0x2000>;
+\t\t\tclock-names = "m-ahb", "s-ahb";
+\t\t\tclocks = <0x23 0x86 0x23 0x87>;
+\t\t\tiommus = <0x96 0x5a3 0x00>;
+\t\t\tdma-coherent;
+\t\t\t#address-cells = <0x01>;
+\t\t\t#size-cells = <0x01>;
+\t\t\tranges;
+\t\t\tstatus = "okay";
+
+\t\t\ti2c-ml@990000 {
+\t\t\t\tcompatible = "qcom,geni-i2c";
+\t\t\t\treg = <0x990000 0x4000>;
+\t\t\t\tclock-names = "se";
+\t\t\t\tclocks = <0x23 0x5e>;
+\t\t\t\tpinctrl-names = "default";
+\t\t\t\tpinctrl-0 = <0x632>;
+\t\t\t\tinterrupts = <0x00 0x25d 0x04>;
+\t\t\t\t#address-cells = <0x01>;
+\t\t\t\t#size-cells = <0x00>;
+\t\t\t\tinterconnects = <0xc7 0x00 0x07 0xc7 0x03 0x07 0xc8 0x02 0x07 0x9c 0x0c 0x07>;
+\t\t\t\tinterconnect-names = "qup-core", "qup-config";
+\t\t\t\tdmas = <0x635 0 4 3 0x635 1 4 3>;
+\t\t\t\tdma-names = "tx", "rx";
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\tstatus = "okay";
+
+\t\t\t\ttouchscreen@4b {
+\t\t\t\t\tcompatible = "syna,s3908";
+\t\t\t\t\treg = <0x4b>;
+\t\t\t\t\tinterrupt-parent = <0x9e>;
+\t\t\t\t\tinterrupts = <21 0x08>;
+\t\t\t\t\treset-gpios = <0x9e 20 0x01>;
+\t\t\t\t\tvdd-supply = <0x630>;
+\t\t\t\t\tvcc-supply = <0x631>;
+\t\t\t\t\tpinctrl-names = "default";
+\t\t\t\t\tpinctrl-0 = <0x633 0x634>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tserial@99c000 {
+\t\t\t\tcompatible = "qcom,geni-debug-uart";
+\t\t\t\treg = <0x99c000 0x4000>;
+\t\t\t\tclock-names = "se";
+\t\t\t\tclocks = <0x23 0x64>;
+\t\t\t\tinterrupts = <0x00 0x260 0x04>;
+\t\t\t\tstatus = "okay";
+\t\t\t};
+\t\t};
+
+"""
+    dts = insert_before_node(dts, "/soc/ssusb@a600000", soc_ml_nodes)
+
+    def _ssusb(blk: str) -> str:
+        return re.sub(
+            r'(?m)^(\t\t\tcompatible = "qcom,dwc-usb3-msm";\n)',
+            r'\1\t\t\tstatus = "disabled";\n',
+            blk,
+            count=1,
+        )
+
+    dts = replace_node_body(dts, "/soc/ssusb@a600000", _ssusb)
+
+    mdss_ml = """
+\t\tdisplay-subsystem-ml@ae00000 {
+\t\t\tcompatible = "qcom,sm8450-mdss";
+\t\t\treg = <0xae00000 0x1000>;
+\t\t\treg-names = "mdss";
+\t\t\tinterconnects = <0x31b 14 0 0x43 3 0>,
+\t\t\t\t\t<0x31b 14 0 0x43 3 0>,
+\t\t\t\t\t<0x9c 2 3 0x9d 14 3>;
+\t\t\tinterconnect-names = "mdp0-mem", "mdp1-mem", "cpu-cfg";
+\t\t\tresets = <0x25 0>;
+\t\t\tpower-domains = <0x25 0>;
+\t\t\tclocks = <0x25 1 0x23 28 0x23 29 0x25 60>;
+\t\t\tinterrupts = <0 83 4>;
+\t\t\tinterrupt-controller;
+\t\t\t#interrupt-cells = <1>;
+\t\t\tiommus = <0x96 0x2800 0x402>;
+\t\t\t#address-cells = <1>;
+\t\t\t#size-cells = <1>;
+\t\t\tranges;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x58d>;
+
+\t\t\tdisplay-controller@ae01000 {
+\t\t\t\tcompatible = "qcom,sm8450-dpu";
+\t\t\t\treg = <0xae01000 0x8f000 0xaeb0000 0x3000>;
+\t\t\t\treg-names = "mdp", "vbif";
+\t\t\t\tclocks = <0x23 28 0x23 29 0x25 1 0x25 63 0x25 60 0x25 75>;
+\t\t\t\tclock-names = "bus", "nrt_bus", "iface", "lut", "core", "vsync";
+\t\t\t\tassigned-clocks = <0x25 75>;
+\t\t\t\tassigned-clock-rates = <19200000>;
+\t\t\t\toperating-points-v2 = <0x594>;
+\t\t\t\tpower-domains = <0x572 6>;
+\t\t\t\tinterrupt-parent = <0x58d>;
+\t\t\t\tinterrupts = <0>;
+\t\t\t\tstatus = "okay";
+
+\t\t\t\tports {
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tport@0 {
+\t\t\t\t\t\treg = <0>;
+
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tremote-endpoint = <0x58f>;
+\t\t\t\t\t\t\tphandle = <0x591>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\topp-table {
+\t\t\t\t\tcompatible = "operating-points-v2";
+\t\t\t\t\tphandle = <0x594>;
+
+\t\t\t\t\topp-172000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <172000000>;
+\t\t\t\t\t\trequired-opps = <0x585>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp-200000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <200000000>;
+\t\t\t\t\t\trequired-opps = <0x574>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp-325000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <325000000>;
+\t\t\t\t\t\trequired-opps = <0x586>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp-375000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <375000000>;
+\t\t\t\t\t\trequired-opps = <0x587>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp-500000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <500000000>;
+\t\t\t\t\t\trequired-opps = <0x588>;
+\t\t\t\t\t};
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tdsi@ae94000 {
+\t\t\t\tcompatible = "qcom,sm8450-dsi-ctrl", "qcom,mdss-dsi-ctrl";
+\t\t\t\treg = <0xae94000 0x400>;
+\t\t\t\treg-names = "dsi_ctrl";
+\t\t\t\tinterrupt-parent = <0x58d>;
+\t\t\t\tinterrupts = <4>;
+\t\t\t\tclocks = <0x25 3 0x25 6 0x25 65 0x25 55 0x25 1 0x23 28>;
+\t\t\t\tclock-names = "byte", "byte_intf", "pixel", "core", "iface", "bus";
+\t\t\t\tassigned-clocks = <0x25 4 0x25 66>;
+\t\t\t\tassigned-clock-parents = <0x590 0 0x590 1>;
+\t\t\t\toperating-points-v2 = <0x595>;
+\t\t\t\tpower-domains = <0x572 6>;
+\t\t\t\tphys = <0x590>;
+\t\t\t\tphy-names = "dsi";
+\t\t\t\tvdda-supply = <0x589>;
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
+\t\t\t\tstatus = "okay";
+\t\t\t\tphandle = <0x58e>;
+
+\t\t\t\tports {
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tport@0 {
+\t\t\t\t\t\treg = <0>;
+
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tremote-endpoint = <0x591>;
+\t\t\t\t\t\t\tphandle = <0x58f>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+
+\t\t\t\t\tport@1 {
+\t\t\t\t\t\treg = <1>;
+
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tremote-endpoint = <0x593>;
+\t\t\t\t\t\t\tdata-lanes = <0 1 2 3>;
+\t\t\t\t\t\t\tphandle = <0x592>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\topp-table {
+\t\t\t\t\tcompatible = "operating-points-v2";
+\t\t\t\t\tphandle = <0x595>;
+
+\t\t\t\t\topp-187500000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <187500000>;
+\t\t\t\t\t\trequired-opps = <0x574>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp-300000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <300000000>;
+\t\t\t\t\t\trequired-opps = <0x586>;
+\t\t\t\t\t};
+
+\t\t\t\t\topp-358000000 {
+\t\t\t\t\t\topp-hz = /bits/ 64 <358000000>;
+\t\t\t\t\t\trequired-opps = <0x587>;
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\tpanel@0 {
+\t\t\t\t\tcompatible = "samsung,s6e3hc3-amb670yf07";
+\t\t\t\t\treg = <0>;
+\t\t\t\t\tvddio-supply = <0x58a>;
+\t\t\t\t\tvci-supply = <0x58b>;
+\t\t\t\t\textvdd-supply = <0x596>;
+\t\t\t\t\tavdd-supply = <0x580>;
+\t\t\t\t\treset-gpios = <0x9e 3 1>;
+\t\t\t\t\tpinctrl-names = "default", "sleep";
+\t\t\t\t\tpinctrl-0 = <0x582 0x584>;
+\t\t\t\t\tpinctrl-1 = <0x583 0x584>;
+
+\t\t\t\t\tport {
+
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tremote-endpoint = <0x592>;
+\t\t\t\t\t\t\tphandle = <0x593>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tphy@ae94400 {
+\t\t\t\tcompatible = "qcom,sm8450-dsi-phy-5nm";
+\t\t\t\treg = <0xae94400 0x200 0xae94600 0x280 0xae94900 0x260>;
+\t\t\t\treg-names = "dsi_phy", "dsi_phy_lane", "dsi_pll";
+\t\t\t\t#clock-cells = <1>;
+\t\t\t\t#phy-cells = <0>;
+\t\t\t\tclocks = <0x25 1 0x1f 0>;
+\t\t\t\tclock-names = "iface", "ref";
+\t\t\t\tvdds-supply = <0x577>;
+\t\t\t\tstatus = "okay";
+\t\t\t\tphandle = <0x590>;
+\t\t\t};
+\t\t};
+"""
+    dts = insert_after_node(dts, "/soc/qmi-ts-sensors", "\n" + mdss_ml)
+    return dts
+
+
+def patch_symbols(dts: str) -> str:
+    # Prune unused Coresight debug/trace symbols so the modified DTB stays well
+    # within stock dtb0's 493,518-byte slot while retaining all symbols needed
+    # by ABL and dtbo_ferrari.dtb.
+    coresight_prefixes = (
+        "/soc/tpda@", "/soc/tpdm@", "/soc/funnel", "/soc/replicator",
+        "/soc/tmc@", "/soc/cti@", "/soc/ete", "/soc/ssc_etm", "/soc/audio_etm",
+        "/soc/tpdm_", "/soc/lpass_stm", "/soc/sensor_stm", "/soc/tgu@",
+    )
+
+    def _syms(blk: str) -> str:
+        blk = blk.replace('"/soc/pinctrl@f000000', '"/soc/pinctrl@f100000')
+        out_lines = []
+        for line in blk.splitlines(keepends=True):
+            if re.match(r'^\t\t(?:CPU_PD[0-7]|CLUSTER_PD)\s*=', line):
+                continue
+            if any(p in line for p in coresight_prefixes):
+                continue
+            out_lines.append(line)
+        blk = "".join(out_lines)
+        if 'framebuffer0 =' not in blk:
+            blk = re.sub(
+                r'(?m)^(\t__symbols__\s*\{\n)',
+                r'\1\t\tframebuffer0 = "/chosen/framebuffer@b8000000";\n',
+                blk,
+                count=1,
+            )
+        return blk
+
+    return replace_node_body(dts, "/__symbols__", _syms)
+
+
+def build_hybrid_dts(stock_dtb0: bytes, bootargs: str) -> str:
+    with tempfile.TemporaryDirectory() as td:
+        dtb_in = os.path.join(td, "stock.dtb")
+        dts_raw = os.path.join(td, "stock.dts")
+        with open(dtb_in, "wb") as f:
+            f.write(stock_dtb0)
+        subprocess.run(
+            ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", dts_raw, dtb_in],
+            check=True,
+        )
+        dts = open(dts_raw, "r", encoding="utf-8").read()
+
+    dts = patch_chosen_and_reserved(dts, bootargs)
+    dts = patch_cpus_and_psci(dts)
+    dts = patch_clocks_and_watchdog(dts)
+    dts = patch_pinctrl(dts)
+    dts = patch_interconnects(dts)
+    dts = patch_disable_stock_stubs(dts)
+    dts = patch_apps_rsc_and_smmu(dts)
+    dts = patch_add_mainline_nodes(dts)
+    dts = patch_symbols(dts)
+    return dts
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__)
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--stock-vendor-boot", help="Path to stock vendor_boot_a_A12.img")
+    src.add_argument("--stock-dtb", help="Path to raw extracted dtb0 blob")
+    p.add_argument("--out-dtb", required=True, help="Output compiled hybrid DTB")
+    p.add_argument("--out-dts", help="Optional output generated hybrid DTS")
+    p.add_argument("--bootargs", default=DEFAULT_BOOTARGS, help="/chosen/bootargs string")
+    args = p.parse_args()
+
+    if args.stock_vendor_boot:
+        stock_dtb0 = extract_dtb0_from_vendor_boot(args.stock_vendor_boot)
+    else:
+        stock_dtb0 = open(args.stock_dtb, "rb").read()
+
+    dts = build_hybrid_dts(stock_dtb0, args.bootargs)
+
+    with tempfile.TemporaryDirectory() as td:
+        dts_path = args.out_dts or os.path.join(td, "hybrid.dts")
+        with open(dts_path, "w", encoding="utf-8") as f:
+            f.write(dts)
+        subprocess.run(
+            ["dtc", "-q", "-@", "-I", "dts", "-O", "dtb", "-o", args.out_dtb, dts_path],
+            check=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

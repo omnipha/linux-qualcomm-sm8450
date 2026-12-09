@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+PID_FILE="/run/gt2pro-tap-capture.pid"
+if [ -r "$PID_FILE" ]; then
+	old_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+	if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null && grep -q "gt2pro-tap-capture" "/proc/$old_pid/cmdline" 2>/dev/null; then
+		exit 0
+	fi
+fi
+setsid nohup /usr/bin/python3 -u /usr/local/bin/gt2pro-tap-capture.py >/root/cont63-tap-capture-daemon.out 2>&1 </dev/null &
+sleep 1
