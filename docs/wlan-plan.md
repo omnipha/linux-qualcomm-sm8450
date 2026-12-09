@@ -122,3 +122,23 @@ Runtime load check (if modular): `modprobe ath11k_pci` (never `ath11k_snoc`, whi
    - `lspci` / `ls /sys/bus/pci/devices` (expect `17cb:1103`),
    - `dmesg | grep -iE "pcie|pwrseq|mhi|ath11k"`,
    - `ip link` (expect `wlan0`), `iw dev wlan0 scan`.
+
+---
+
+## 6. Measured Bring-Up Results (`cont60` — Issue #12, 2026-12-09)
+
+Measured on `realme GT 2 Pro` (`RMX3300`, `RE547F`, serial `b45e5986`, slot `a`, `slot-retry-count:a = 7`) running kernel `7.3.0-g8a4781a21202-dirty #9 SMP PREEMPT` (`Image` + modules, `out/dist/cont60/boot-wlan.img` + `vendor_boot-l2.img`) and the native Debian `forky` UI rootfs (`keel`/`deck`/`rudder` `0.59.0` + SSH).
+
+### 6.1 Key Hardware Findings
+
+1. **Power sequencing + PCIe0 link:** `wcn6855-pmu` (`pwrseq-qcom_wcn`), `1c06000.phy-ml` (`qcom-qmp-pcie-phy`), and `pci-pwrctrl-pwrseq` bring up PCIe0 Gen 2 x1 (`5.0 GT/s`, `4.000 Gb/s`) cleanly (`1c00000.pcie-ml`) and enumerate `0000:01:00.0` as `17cb:1103` (subsystem `17cb:0108`, `BAR 0 [mem 0x60400000-0x605fffff 64bit]`, MSI cap 32 vectors).
+2. **Interconnect cell-count fix (`t21l` DTB):** `t21k_combined.dts` left `interconnect@0` (`clk_virt`, `<0xc7>`) and `interconnect@16c0000` (`pcie_noc`, `<0xc3>`) as downstream `qcom,waipio-*` with `#interconnect-cells = <1>`. Converting both to `qcom,sm8450-clk-virt` and `qcom,sm8450-pcie-anoc` with `#interconnect-cells = <2>` resolved `-517`/parse failures on mainline `pcie0` and `uart20`.
+3. **GICv3-ITS vs DesignWare iMSI-RX:**
+   - **Run 1 (`vendor_boot-l.img`, `msi-map` -> `&gic_its`):** Both `pcieport` and `ath11k_pci` failed MSI allocation (`ath11k_pci 0000:01:00.0: failed to enable msi: -22`); `pcieport` fell back to INTx and hit `WARN_ON(*type == IRQ_TYPE_NONE)` in `gic_irq_domain_translate` because stock `intc` omits `#address-cells` (`0` vs `2` assumed in mainline `interrupt-map`).
+   - **Run 2 (`vendor_boot-l2.img`, `/delete-property/ msi-map` + 3-cell `intc` `interrupt-map`):** Removing `msi-map` and `msi-map-mask` enabled DesignWare integrated iMSI-RX (`pp->use_imsi_rx = true`, `msi0..msi7` = `GIC_SPI 141..148`). Zero GIC warnings; `ath11k_pci` allocated **32 MSI vectors** (`DW-PCI-MSI-0000:01:00.0`, IRQ `150..174`: `bhi`, `mhi`, `ce0..8`, `DP_EXT_IRQ`).
+4. **WLAN (`ath11k_pci`) Live Scan:**
+   - `ath11k_pci 0000:01:00.0: wcn6855 hw2.1`, `chip_id 0x12`, `board_id 0xff`, `soc_id 0x400c1211`, `fw_version 0x11088c35` (`WLAN.HSP.1.1-03125-QCAHSPSWPL_V1_V2_SILICONZ_LITE-3.6510.41`), `mhi0_IPCR` (`qcom_mhi_qrtr`) probed `0`, created `wlp1s0` (renamed from `wlan0`).
+   - `ip link set wlp1s0 up` + `iw dev wlp1s0 scan` returned **`14` nearby 2.4 GHz APs** (`2412–2472 MHz`, `-50 dBm` to `-74 dBm`, public BSSIDs/SSIDs omitted from docs).
+5. **Companion Bluetooth (`uart20` / `serial0-0` / `hci_uart_qca`):**
+   - `894000.serial` (`ttyHS1`, `serial1` alias) + `hci_uart_qca` probed `0` (`QCA Product ID 0x13`, `SOC 0x400c1211`, `ROM 0x201`, uploaded `qca/wcnhpbtfw21.tlv` + `qca/wcnhpnv21g.bin`, build `BTFW.HSP.2.1.0-00660-USB_UART_PATCHZ-6`).
+   - OTP BD address starts unconfigured (`00:00:00:00:5a:ad`, `DOWN RAW`); after `btmgmt public-addr <addr>`, `btmgmt power on`, and `btmgmt le on`, `hci0` is `UP RUNNING` (HCI/LMP 5.3) and `btmgmt find` discovers nearby BLE devices.
