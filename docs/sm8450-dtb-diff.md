@@ -1593,6 +1593,28 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
      - On `-EINVAL`, `dpu_kms_hw_init()` unwinds via `_dpu_kms_hw_destroy()` ([`dpu_kms.c#L1289`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L1289)) -> `dpu_kms_global_obj_fini()` -> `drm_atomic_private_obj_fini()` ([`drm_atomic.c#L1045`](../drivers/gpu/drm/drm_atomic.c#L1045)), and `msm_drm_uninit()` -> `dpu_kms_destroy()` ([`dpu_kms.c#L916`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L916)) invokes `_dpu_kms_hw_destroy()` a **second time**, causing a deterministic `list_del(&obj->head)` / double-free panic pre-USB.
   3. **Next single variable:** Keep `out/dist/cont42/boot.img` (without `arm-smmu.disable_bypass=0`) and build `vendor_boot-i.img` from `t21g_combined.dts` with `/soc/qcom,smmu_sde_unsec_cb` disabled (`status = "disabled";` or `iommus` removed) so `ae00000.display-subsystem-ml` is the sole device in IOMMU group 10 (`list_count_nodes(&group->devices) == 1`). Optionally also guard `dpu_kms_global_obj_fini()` against double-invocation.
 
+## 44. `cont49` (Issue #13) — Image I (`vendor_boot-i.img` with Unique IOMMU Group 10) Still Panics Pre-USB (`panic=600` Return at `610 s`); Upstream-Style `dpu_kms_global_obj_fini()` Idempotency Guard Added (`507f5bc8c`, Rebuilt Unflashed) (2026-12-09)
+
+- **Context & Image I Build (`out/dist/cont49/`, `RE547F` / `b45e5986`, slot `_a`):**
+  - Pre-flash check (`lsusb` Bus 001 Device 010 `18d1:d00d` serial `b45e5986`): `pgrep -a -x fastboot` empty, `current-slot: a`, `slot-retry-count:a: 7`.
+  - Built `out/dist/cont49/t21i_combined.dts` (`sha256: f0d4177fe27b285ae347430af6079a1f93499309543eb895e24d17e385825ada`) as a 1-line diff from `out/dist/cont45/t21g_combined.dts`: dropped `iommus = <0x96 0x2800 0x402>;` on `/soc/qcom,smmu_sde_unsec_cb` while keeping `/soc/qcom,smmu_sde_unsec_cb` (`phandle = <0x464>`) intact for `dtbo_ferrari.dtb` (`fragment@100`).
+  - Compiled `out/dist/cont49/t21i_combined.dtb` (`sha256: 9ee3849f8f74d4090f9af12a44cc772dc64f908764fdbf5d6360454a34fb9521`), merged `fdtoverlay` with `/tmp/dtbo_ferrari.dtb` -> `out/dist/cont49/t21i_merged.dtb` (`rc=0`, `sha256: d6cc64fc796194491d1ed1548f3b3f2c4301dcd5b3e3fcc5b83002313ee0c8e6`). Verified via `fdtget`:
+    - `/soc/display-subsystem-ml@ae00000 iommus` -> `150 10240 1026` (`<0x96 0x2800 0x402>`, sole owner in `t21i_merged.dtb`)
+    - `/soc/qcom,smmu_sde_unsec_cb iommus` -> `FDT_ERR_NOTFOUND`
+    - `/soc/usb-ml@a600000 iommus` -> `150 0 0`
+  - Packed `out/dist/cont49/vendor_boot-i.img` via `tools/mkvendorboot_dtb_inplace.py` (`sha256: 48588a9e28a1415120d853724795b1ebce1e954a0937a3461abf3379bfc8e12d`, `vendor_boot-i.abgleich.txt` `sha256: 6abcf08cce42cb976ca361d8d1d4a23a6fc281783de020c51cd421fd5a4ee45b`).
+- **Measurement ([`out/dist/cont49/flash-cont49.log`](../out/dist/cont49/flash-cont49.log), `sha256: bcdfc08faca3e79d0ff51e4e3bd93072b08707b92f07222a41683df382df912e`, `2026-12-09T11:57:25Z`):**
+  - Flashed **only** `boot_a` (`out/dist/cont42/boot.img`, `1.005 s`) + `vendor_boot_a` (`out/dist/cont49/vendor_boot-i.img`, `0.730 s`), `set_active a` (`0.032 s`), `reboot` (`0.051 s`, `12:57:26 CET`, host `journalctl -k`: `usb 1-1: USB disconnect, device number 10`).
+  - `t=5 s`, `t=27 s`, `t=39 s`: **No USB gadget** (`1d6b:0104` / `/dev/ttyACM0` absent) -> pre-USB panic (`< 6 s`), no hard hang.
+  - **`t=610 s` (`13:07:36 CET` / `12:07:36Z`):** **Autonomous `panic=600` return to ABL fastboot (`18d1:d00d`)** (`usb 1-1: new high-speed USB device number 11`, `SerialNumber: b45e5986`); post-return `current-slot: a`, `slot-retry-count:a: 7`.
+  - *(Note on `gt2fb` / `dmesg` / `pstore`: `dmesg` and `/sys/fs/pstore` could not be collected over USB because `1d6b:0104` never enumerated and `pstore` is cleared across `panic=600` resets per `cont42/pstore-c-avdd.txt`; capturing the `gt2fb` panel console directly requires an owner photograph of the panel before the `panic=600` reset.)*
+- **Kernel Idempotency Patch & Unflashed Rebuild (`507f5bc8c`, `out/dist/cont49/boot-idemp.img`):**
+  - Because **any** non-zero error return from `dpu_kms_hw_init()` ([`dpu_kms.c#L1181-L1289`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L1181-L1289)) triggers `_dpu_kms_hw_destroy()` at [`dpu_kms.c#L1289`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L1289) and then a second `_dpu_kms_hw_destroy()` via `dpu_kms_destroy()` ([`dpu_kms.c#L916`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L916)), any `DPU_ERROR` unwind crashes in `dpu_kms_global_obj_fini()` -> `drm_atomic_private_obj_fini()` before USB can boot and reveal the error in `dmesg`.
+  - Added an upstream-style idempotency guard in [`dpu_kms_global_obj_fini()`](../drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c#L403-L411) (commit `507f5bc8c`, checking `!dpu_kms->global_state.funcs && !dpu_kms->global_state.state` and clearing both to `NULL` after `drm_atomic_private_obj_fini()`).
+  - Rebuilt `out/arch/arm64/boot/Image` (`sha256: 52fa2c5b6fe779d6ce5b8d8029d43b547ffbd58f2b97e5baff640161df6ade9e`) and packed `out/dist/cont49/boot-idemp.img` (`sha256: e1e6b7f94fbbbfb1e93ab91ac5a16a115d765008c111067dc07d8801f13f5bf6`, verified via `unpack_bootimg`; **not flashed** in `cont49`). Root `out/dist/SHA256SUMS` remains `11/11 OK`.
+  - **Next step:** Flash `out/dist/cont49/boot-idemp.img` + `out/dist/cont49/vendor_boot-i.img` (or capture a `gt2fb` photo) so any `dpu_kms_hw_init()` failure unwinds cleanly without double-free panic and lets USB gadget `1d6b:0104` expose the exact `dmesg` error.
+
+
 
 
 
