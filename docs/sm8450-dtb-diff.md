@@ -1614,6 +1614,35 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   - Rebuilt `out/arch/arm64/boot/Image` (`sha256: 52fa2c5b6fe779d6ce5b8d8029d43b547ffbd58f2b97e5baff640161df6ade9e`) and packed `out/dist/cont49/boot-idemp.img` (`sha256: e1e6b7f94fbbbfb1e93ab91ac5a16a115d765008c111067dc07d8801f13f5bf6`, verified via `unpack_bootimg`; **not flashed** in `cont49`). Root `out/dist/SHA256SUMS` remains `11/11 OK`.
   - **Next step:** Flash `out/dist/cont49/boot-idemp.img` + `out/dist/cont49/vendor_boot-i.img` (or capture a `gt2fb` photo) so any `dpu_kms_hw_init()` failure unwinds cleanly without double-free panic and lets USB gadget `1d6b:0104` expose the exact `dmesg` error.
 
+## 45. `cont50` (Issue #13) — `boot-idemp.img` + `vendor_boot-i.img` Survives Unwind (`10+ min` Gadget Stable), Exposing `disp_cc_mdss_mdp_lut1_clk` (`62` vs `63`) Clock-ID Typo in `dmesg` (2026-12-09)
+
+- **Context & Flashed Pair (`RE547F` / `b45e5986`, slot `_a`):**
+  - Pre-flash check (`lsusb` Bus 001 Device 011 `18d1:d00d` serial `b45e5986`): `pgrep -a -x fastboot` empty, `current-slot: a`, `slot-retry-count:a: 7`.
+  - Flashed **only** `boot_a` + `vendor_boot_a`, `set_active a`, `reboot`:
+    - `boot_a`: `out/dist/cont49/boot-idemp.img` (`sha256: e1e6b7f94fbbbfb1e93ab91ac5a16a115d765008c111067dc07d8801f13f5bf6`, commit `507f5bc8c` with `dpu_kms_global_obj_fini()` idempotency guard, `GPIO_SHARED_PROXY=y`, cmdline `... panic_on_no_udc=1 oops=panic panic=600`, no `arm-smmu.disable_bypass=0`).
+    - `vendor_boot_a`: `out/dist/cont49/vendor_boot-i.img` (`sha256: 48588a9e28a1415120d853724795b1ebce1e954a0937a3461abf3379bfc8e12d`, unique IOMMU group 10).
+- **Measurement ([`out/dist/cont50/flash-cont50.log`](../out/dist/cont50/flash-cont50.log), `sha256: 90e7c8c0fa3092ee07e79bd4be9b6871d43cab18ee1e04f5228f79e5eb5f7f4b`; full `dmesg`: [`out/dist/cont50/dmesg-cont50.txt`](../out/dist/cont50/dmesg-cont50.txt), `1748` lines, `sha256: 8bdb0bd9d3203b319ac54229ec0fa65f3b5baf06a0792bf3040285ae24b39875`):**
+  - **`12:14:47Z` (`13:14:47 CET`, `t=0 s`):** `reboot` (`usb 1-1: USB disconnect, device number 11`).
+  - **`12:14:53Z` (`t=6.0 s`):** **USB gadget `1d6b:0104` + `/dev/ttyACM0` + `enx020000845002` enumerated** (`Bus 001 Device 012`, `rndis_host` + `cdc_acm`).
+  - **Live shell check (`t~41 s`):**
+    - `uname -a`: `Linux (none) 7.3.0-g507f5bc8cdd8 #5 SMP PREEMPT Wed Dec  9 13:11:14 CET 2026 aarch64 GNU/Linux`
+    - `/proc/uptime`: `41.41 330.34`; `/sys/fs/pstore`: empty (`total 0`).
+    - `/dev/dri`: `No such file or directory` (`/sys/class/drm` has only `version`) — `aperture_remove_all_conflicting_devices()` tore down `simpledrm`, then `msm_drm_bind()` failed cleanly and unwound without panicking.
+  - **10-minute stability (`t=618 s` / `13:25:05 CET`):** Gadget `1d6b:0104` remained alive with zero disconnects (`/proc/uptime = 614.06 4911.88`); **`panic=600` did NOT trigger**. Triggered `/sbin/reboot-bootloader 2` at `12:25:21Z` -> returned cleanly to ABL fastboot (`18d1:d00d`, `Bus 001 Device 013`, `current-slot: a`, `slot-retry-count:a: 7`).
+- **Exact `dmesg` Probe Results & Root Cause (`out/dist/cont50/dmesg-cont50.txt`):**
+  - `15000000.apps-smmu` (`arm-smmu`): **`0`** (`0.127850 s`, `preserved 0 boot mappings`); `a600000.usb-ml` in IOMMU group `8`, **`ae00000.display-subsystem-ml` alone in IOMMU group `10`** (`L627`), `soc:qcom,smmu_sde_sec_cb` in group `11`.
+  - `disp_cc-sm8450`: **`0`** (`0.118093 s`), `msm-mdss`: **`0`** (`0.508041 s`), `msm_dpu`: **`0`** (`0.590294 s`), `msm_dsi`: **`0`** (`0.604703 s`), `a600000.usb-ml` (`dwc3-qcom`): **`0`** (`0.637560 s`).
+  - `deferred probe pending`: only the 3 PMIC `temp-alarm@a00` nodes (`supplier vadc@3100 not ready`) — zero display or NOC deferrals.
+  - **Exact failing call in `dpu_kms_hw_init()` (verbatim from `dmesg-cont50.txt` `L1400-1563`):**
+    - `s6e3hc3_probe()` (`L1444`) called `devm_mipi_dsi_attach()` -> `msm_drm_bind()` -> `msm_drm_kms_init()` -> `dpu_kms_hw_init()+0x68/0xcd0` (`dpu_kms.c#L1162`: `pm_runtime_resume_and_get()`, **before** `_dpu_kms_mmu_init()` / `iommu_attach_device()` at `L1181` was ever reached).
+    - `dpu_runtime_resume()+0x40/0xd0` (`clk_bulk_enable()`) hit **`disp_cc_mdss_mdp_lut1_clk status stuck at 'off'`** (`WARNING: drivers/clk/qcom/clk-branch.c:88`, `L1400-1401`) -> **`Failed to enable clk 'lut': -16`** (`L1477`), `[dpu error]clock enable failed rc:-16` (`L1478`), `msm_dpu ae01000.display-controller: [drm:msm_drm_kms_init] *ERROR* kms hw init failed: -16` (`L1479`), `msm_dpu ae01000.display-controller: adev bind failed: -16` (`L1560`), `panel-samsung-s6e3hc3 ae94000.dsi.0: error -EBUSY: Failed to attach to DSI host` (`L1561`).
+    - Because of `507f5bc8c`, the second `_dpu_kms_hw_destroy()` during `msm_drm_kms_uninit()` (`L1515`, triggering a second harmless `clk-branch.c:88` warning at `L1480`) did **not** double-free `global_state`.
+  - **Root cause verified against headers & upstream `sm8450.dtsi`:**
+    - In [`include/dt-bindings/clock/qcom,sm8450-dispcc.h#L72-L73`](../include/dt-bindings/clock/qcom,sm8450-dispcc.h#L72-L73): `DISP_CC_MDSS_MDP_LUT1_CLK` = **`62`**, `DISP_CC_MDSS_MDP_LUT_CLK` = **`63`**.
+    - In [`arch/arm64/boot/dts/qcom/sm8450.dtsi#L3361`](../arch/arm64/boot/dts/qcom/sm8450.dtsi#L3361), `mdss_mdp` uses `DISP_CC_MDSS_MDP_LUT_CLK` (`63`), whereas all patched `t21*` DTS files (`out/dist/cont49/t21i_combined.dts#L18004`) carried `clocks = <0x23 28 0x23 29 0x25 1 0x25 62 0x25 60 0x25 75>;` — an off-by-one clock-ID typo (`62` instead of `63`) for `"lut"`. (All other `mdss`/`dpu`/`dsi0`/`phy0` clock IDs in `t21i_combined.dts` match `qcom,sm8450-dispcc.h` and `qcom,gcc-sm8450.h`.)
+  - **Next single variable:** Change `<0x25 62>` -> `<0x25 63>` on `/soc/display-subsystem-ml@ae00000/display-controller@ae01000` `"lut"` clock in `t21i_combined.dts` -> `vendor_boot-j.img` and pair with `out/dist/cont49/boot-idemp.img`.
+
+
 
 
 
