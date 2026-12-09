@@ -174,5 +174,20 @@ When launching `phoc` + `phosh` from systemd / seatd on Debian `trixie` (modeled
   - `CRC_LM` (`10/10` frames `0xff440ce0 0xe4337e44`), `CRC_ENCODER` (`10/10` frames `0x0f89626f`), `ui-native-screenshot.png` (`27K` PNG), zero DPU/DSI/IOMMU/underrun errors in `dmesg-native.txt`, stable > `215 s`.
 - **Remaining Gaps:** (1) touchscreen input driver/DT (`event0..2` remain PMIC/GPIO keys only), (2) Adreno 730 GPU DT/firmware (`a730_sqe.fw` / `kgsl` + `freedreno`), (3) repository package rename `#1` (`keel`/`deck`/`rudder`) and Omnipha APT repo publishing, (4) persistent `userdata` partition mount (`rw`) vs RAM loop (`debian.img` on `/dev/loop0`).
 
+---
+
+## 10. Verified `cont59` SSH Round-Trip & Live `scp` Userspace Iteration Loop (2026-12-09)
+
+- **SSH Round-Trip (`out/dist/cont59/ssh-roundtrip.txt`, uptime `369 s`–`409 s`, no reboot):**
+  - `ssh -i /home/gregor/.ssh/id_ed25519 root@172.16.42.1`:
+    - `uname -a`: `Linux debian-gt2pro 7.3.0-g53c791c8082c-dirty #8 SMP PREEMPT Wed Dec 9 17:56:41 CET 2026 aarch64 GNU/Linux`
+    - Write + read `/root/.cont59-probe`: `cont59-probe-ok`
+    - `cat /proc/partitions`: `7 0 2097152 loop0` (RAM loop; `userdata` not mounted — `mount | grep userdata` empty, root is `/debian.img (deleted) on / type ext4 (rw,relatime)`)
+- **Live Userspace Iteration Example (`out/dist/cont59/userspace-loop.txt`, `out/dist/cont59/ui-scale1.png`):**
+  1. Initial live stack: `phoc` (`PID 296`), `phosh` (`PID 314`), `phosh-osk-stevia` (`PID 317`) running with `/etc/phosh/phoc.ini` (`scale = 2`).
+  2. Pushed `scale = 1` `/etc/phosh/phoc.ini` over `scp` (`48` B) and restarted the compositor live via `/usr/local/bin/gt2pro-phoc-start`: `phoc` respawned cleanly (`PID 13307`, `phosh PID 13578`, `stevia PID 13590`), and `grim` captured `1x` scaled UI (`out/dist/cont59/ui-scale1.png`, `16K`).
+  3. Restored `scale = 2` via `scp` and restarted live (`phoc PID 16252`, `phosh PID 16640`, `stevia PID 16654`, `grim` `26K`) at uptime `409.18 s` — zero reflash, zero reboot.
+
+
 
 
