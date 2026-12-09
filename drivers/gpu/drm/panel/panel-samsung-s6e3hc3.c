@@ -349,6 +349,8 @@ static int s6e3hc3_probe(struct mipi_dsi_device *dsi)
 	ctx->dsc.bits_per_component = 10;
 	ctx->dsc.bits_per_pixel = 8 << 4;
 	ctx->dsc.block_pred_enable = true;
+	/* Match the panel's 0x9e PPS (byte 27 = 0x0e) so DPU uses the same RC params. */
+	ctx->dsc.first_line_bpg_offset = 14;
 
 	ret = devm_mipi_dsi_attach(dev, dsi);
 	if (ret < 0) {

@@ -133,3 +133,20 @@ When launching `phoc` + `phosh` from systemd / seatd on Debian `trixie` (modeled
   3. Enable touchscreen panel digitizer in DT (`event0..2` currently only PMIC keys/gpio-keys).
   4. Enable Adreno 730 GPU (`a730_sqe.fw` / `kgsl` DT + `freedreno` Mesa) for hardware GLES/dmabuf instead of `pixman`, and publish `omnipha/keel`, `omnipha/deck`, `omnipha/rudder` `.deb` packages.
 
+---
+
+## 8. Measured `phosh` + `squeekboard` Full UI Session & Right-Slice DSC/INTF Fixes (`cont57`, 2026-12-09)
+
+- **Kernel Fixes Applied (`out/dist/cont57/boot-debian-ui.img`, `sha256: 5499943c08acd23f7bbfbc22c4f4b691bcabe8ed993ee6d0c025d069b9cfaadf`):**
+  - Synchronized Samsung `S6E3HC3` panel `0x9e` PPS (`first_line_bpg_offset = 14`, `initial_dec_delay = 571`, `scale_increment_interval = 821`, `nfl_bpg_offset = 820`) with DPU `dce_0_0_enc` / `dce_0_1_enc` via `panel-samsung-s6e3hc3.c` + `dsi_host.c`.
+  - Cleared stale bootloader bits in `INTF_CONFIG2` (`dpu_hw_intf.c`: `0x00001001` instead of `0x00001111` with stale `DATA_HCTL_EN` / `BIT(8)`).
+  - Zero-initialized `crcs[CRTC_DUAL_MIXERS]` in `dpu_crtc_get_lm_crc()` (`dpu_crtc.c`).
+- **Updated UI Rootfs (`out/dist/debian-rootfs-ui-arm64.img`, `2,726,297,600` B, `sha256: 50c8cafb0ac7bbdc02abe09eb8ba13e76f0e8770f7df25b4f93ce7b232210825`):**
+  - Updated `/init` with a respawn loop around `/bin/sh`, `tmpfs` mount on `/dev/shm` (`mode=1777`), `/etc/machine-id` generation via `dbus-uuidgen`, `dbus-daemon --system --fork --nopidfile`, and `seatd -u root -g root` (also fixed in `/usr/local/bin/phoc`).
+  - Added `/usr/local/bin/gt2pro-phosh-child` and updated `/usr/local/bin/gt2pro-phoc-start` to run `phoc 0.46` (`WLR_RENDERER=pixman`, `/dev/dri/card1`) spawning `/usr/libexec/phosh` (`0.46.0-3+deb13u1`, `LIBGL_ALWAYS_SOFTWARE=1`, `GSK_RENDERER=cairo`) and `squeekboard` (`1.43.1-1`) as compatibility runtime for `keel`/`deck`/`rudder` until native `v0.59.0` `.deb`s (`keel#3`, `deck#3`, `rudder#3`) are published (`Host` lacks `wlroots-0.20` and Debian forky/sid GNOME 49 schemas on trixie).
+- **Live Device Verification (`b45e5986`, booted `16:39:03Z` / `17:39:03 CET`):**
+  - `phosh` (`PID 321`, `Phosh ready after 0.31s`) and `squeekboard` (`PID 324`) running inside `phoc` (`PID 304`) over `seatd` (`seat0`) on `card1-DSI-1` (`1080x2412@120Hz`); `out/dist/cont57/ui-screenshot.png` (`1080x2412` RGB, `29,254` B) captures the Phosh lockscreen.
+  - Hardware MISR/CRC on live UI: `lm` CRCs `0xf2e54134` (`lm_0`) and `0xb0bdca23` (`lm_1`), `encoder` (`INTF_1` post-DSC) CRC `0x817bb2f7` — all constant across `8/8` measured consecutive frames.
+- **Remaining Gaps for Interactive Native `deck`/`keel`/`rudder`:** (1) touchscreen input driver/DT (`event0..2` are still PMIC/GPIO keys only), (2) Adreno 730 GPU DT/firmware (`a730_sqe.fw` / `kgsl` + `freedreno`), and (3) `omnipha/keel`, `omnipha/deck`, `omnipha/rudder` `.deb` packages.
+
+
