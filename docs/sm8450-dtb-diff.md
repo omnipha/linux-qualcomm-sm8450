@@ -1690,10 +1690,21 @@ Nach Owner-Recovery in Bootloader-Fastboot (`Dev 074`, `18d1:d00d`, `slot-retry-
   - **PASS (>10 min stable, DRM `card1` + `s6e3hc3` `0`, zero `extvdd` timeout, zero `t=21 s` reset):** Run 2 (`deferred_probe_timeout=60`) is not needed. Avoiding the `rpmh_regulator_enable()` call on `pm8350b_l1` (`ldod1`) eliminated both the `-ETIMEDOUT` (which left a wedged active TCS / stack pointer in `17a00000.rsc`) and the `t=21 s` hard reset.
   - Display KMS path is ready for userspace compositor rendering + owner photo for Issue #13 acceptance.
 
+## 48. `cont53` (Issue #13) — Userspace DRM KMS Render on `card1-DSI-1` (`modetest` + Static `drm-kms-render`, >10 Min Post-Render Stable; Awaiting Owner Photo) (2026-12-09)
 
-
-
-
-
-
-
+- **Step 0 Tooling Choice (Option A — Minimal Initramfs DRM Tools):**
+  - Built a static `aarch64` DRM KMS test/pattern renderer (`drm-kms-render`, compiled with `aarch64-linux-gnu-gcc -static` against `arm64` kernel UAPI `drm/drm.h` & `drm/drm_mode.h`) and staged official `modetest` (`libdrm-tests:arm64` `2.4.134-3~ubuntu0.26.04.1` + `libdrm2:arm64` + `libc6:arm64` `2.43`) into the `boot-idemp.img` initramfs (`out/dist/cont53/initramfs-modetest.cpio.lz4`, `sha256: fa9691f8fd289fa376618ea10a8e52d06d8ce844d337622ec8b5e05e4846864a`).
+  - Repacked `out/dist/cont53/boot-modetest.img` (`sha256: b08963a79c7d2d3edc2ff81186f12234dec4231d4ca00c91646dfda2a993f590`) using the exact `boot-idemp.img` kernel (`20,760,584` B) and cmdline (`panic_on_no_udc=1 oops=panic panic=600`), with `/init` auto-launching `drm-kms-render --ppm /run/pstore/rendered-frame.ppm --hold` after USB gadget setup. `vendor_boot_a` remained untouched (`out/dist/cont52/vendor_boot-k.img`, `sha256: c42f90201540635b67402fe0e4f6b10fefa9b8708e8fb3fa4e0328b1f4fbba9c`).
+- **Flash & Hardware Measurement (`out/dist/cont53/flash-cont53.log`, `sha256: 5f9ae8337dbb51a5012296a2cb7bbac36e51f1ecfb3ab2b2527fc52359b14cb2`; `shell-render-capture.txt`, `sha256: c3e3e4af2e4bbfa3b7b6f33e9ec539168882a2570139721c954bad5544d0bbc3`; `dmesg-cont53.txt`, `sha256: fc7cd2aa67eba0436dc2256295e058c6d084fd3a12e02a6355fc0a204109051b`):**
+  - Pre-flight (`18d1:d00d` Dev 030 `b45e5986`, `pgrep -a -x fastboot` empty, `current-slot: a`, `slot-retry-count:a: 7`). Flashed **only** `boot_a` (`0.993 s`), `set_active a`, `reboot` (`13:34:44Z`).
+  - **Gadget enumeration & DRM/panel bring-up:** `/dev/ttyACM0` opened cleanly at **`t=6.57 s`**. `dpu_kms_hw_init()` (`0.647618 s`, `dpu hardware revision:0x80010000`), `Initialized msm 1.13.0 for ae01000.display-controller on minor 1` (`0.649527 s`), `fb0: msmdrmfb frame buffer device` (`1.020781 s`), `panel-samsung-s6e3hc3 ae94000.dsi.0` returned **`0`** (`1.020874 s`), and `initramfs: usb gadget bound OK` (`1.114924 s`) + `launching drm-kms-render on card1-DSI-1` (`1.127834 s`).
+  - **Official `modetest -M msm` verification:**
+    - `modetest -M msm -c`: `opened device MSM Snapdragon DRM on driver msm (version 1.13.0 at 0)`, connector `id=36`, encoder `35`, `connected`, `DSI-1`, `70x155 mm`, `#0 1080x2412 120.00 1080 1144 1152 1202 2412 2414 2416 2424 349638 flags: ; type: preferred, driver` (`DPMS=On`, `link-status=Good`).
+    - `modetest -M msm -p`: CRTC `id=91` (`1080x2412`, `GAMMA_LUT_SIZE=1024`), primary planes `43`, `49`, cursor plane `85` (`QCOM_COMPRESSED` + `LINEAR`).
+    - `modetest -M msm -s 36:1080x2412`: `setting mode 1080x2412-120.00Hz on connectors 36, crtc 91`, `modetest_rc=0`; during scanout `/sys/class/drm/card1-DSI-1/{status,enabled,modes}` reported `connected` / `enabled` / `1080x2412`.
+  - **Persistent `drm-kms-render` scanout & frame artifact:**
+    - `selected: conn=36 enc=35 crtc=91 mode=1080x2412@120`, `rendered_buffer: fb_id=96 1080x2412 pitch=4352 size=10498048 fnv1a_32=0x89275453`, `SETCRTC: OK (crtc=91 conn=36 fb=96)`, `DIRTYFB: rc=0 errno=0`.
+    - Saved PPM frame fetched via USB RNDIS (`http://172.16.42.1:8080/rendered-frame.ppm`): `out/dist/cont53/rendered-frame.ppm` (`7,814,897` B, `P6 1080x2412 255`, `sha256: 8895bb659f2991c9b422dd0bc4285a3abcc2ebb56fc1d753f6e3e8bf879722d1`).
+  - **>10-minute post-render stability:** Monitored `31` consecutive polls over **`629.9 s`** post-render (`/proc/uptime = 663.76 s` final) — all `31/31` polls reported `DSI=connected/enabled`, `ALIVE=1`, zero resets, zero USB disconnects. Returned cleanly via `/sbin/reboot-bootloader 2` to ABL fastboot (`18d1:d00d` Dev 032, `current-slot: a`, `slot-retry-count:a: 7`).
+- **Verdict & Next Step:**
+  - **PASS (userspace DRM KMS render verified on `card1-DSI-1` + >10 min stable).** Issue #13 remains **OPEN** awaiting an **owner photo** of the physical panel output (`fastboot -s b45e5986 reboot` boots `boot-modetest.img` and auto-renders the `1080x2412` test pattern in ~7 s).
