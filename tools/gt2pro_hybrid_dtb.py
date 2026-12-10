@@ -410,6 +410,23 @@ def patch_pinctrl(dts: str) -> str:
 \t\t\t\t\tfunction = "qup20";
 \t\t\t\t\tbias-disable;
 \t\t\t\t};
+\t\t\t};
+
+\t\t\tqup-i2c9-data-clk-ml-state {
+\t\t\t\tpins = "gpio32", "gpio33";
+\t\t\t\tfunction = "qup9";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x710>;
+\t\t\t};
+
+\t\t\tnfc-int-ml-state {
+\t\t\t\tpins = "gpio46";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tinput-enable;
+\t\t\t\tphandle = <0x712>;
 \t\t\t};"""
 
     def _tlmm(blk: str) -> str:
@@ -465,6 +482,16 @@ def patch_disable_stock_stubs(dts: str) -> str:
     dts = replace_node_body(
         dts,
         "/soc/qcom,qupv3_0_geni_se@9c0000",
+        lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/qcom,qupv3_1_geni_se@ac0000",
+        lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/qcom,gpi-dma@a00000",
         lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
     )
     for aud_stub in (
@@ -1073,6 +1100,63 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\tclocks = <0x23 0x64>;
 \t\t\t\tinterrupts = <0x00 0x260 0x04>;
 \t\t\t\tstatus = "okay";
+\t\t\t};
+\t\t};
+
+\t\tdma-controller-ml@a00000 {
+\t\t\tcompatible = "qcom,sm8450-gpi-dma", "qcom,sm6350-gpi-dma";
+\t\t\t#dma-cells = <3>;
+\t\t\treg = <0xa00000 0x60000>;
+\t\t\tinterrupts = <0x00 279 0x04 0x00 280 0x04 0x00 281 0x04 0x00 282 0x04 0x00 283 0x04 0x00 284 0x04 0x00 293 0x04 0x00 294 0x04 0x00 295 0x04 0x00 296 0x04 0x00 297 0x04 0x00 298 0x04>;
+\t\t\tdma-channels = <12>;
+\t\t\tdma-channel-mask = <0x7e>;
+\t\t\tiommus = <0x96 0x56 0x00>;
+\t\t\tdma-coherent;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x711>;
+\t\t};
+
+\t\tgeniqup-ml@ac0000 {
+\t\t\tcompatible = "qcom,geni-se-qup";
+\t\t\treg = <0xac0000 0x6000>;
+\t\t\tclock-names = "m-ahb", "s-ahb";
+\t\t\tclocks = <0x23 136 0x23 137>;
+\t\t\tiommus = <0x96 0x43 0x00>;
+\t\t\tdma-coherent;
+\t\t\tinterconnects = <0xc7 1 0x07 0xc7 4 0x07>;
+\t\t\tinterconnect-names = "qup-core";
+\t\t\t#address-cells = <0x01>;
+\t\t\t#size-cells = <0x01>;
+\t\t\tranges;
+\t\t\tstatus = "okay";
+
+\t\t\ti2c-ml@a84000 {
+\t\t\t\tcompatible = "qcom,geni-i2c";
+\t\t\t\treg = <0xa84000 0x4000>;
+\t\t\t\tclock-names = "se";
+\t\t\t\tclocks = <0x23 106>;
+\t\t\t\tpinctrl-names = "default";
+\t\t\t\tpinctrl-0 = <0x710>;
+\t\t\t\tinterrupts = <0x00 354 0x04>;
+\t\t\t\t#address-cells = <0x01>;
+\t\t\t\t#size-cells = <0x00>;
+\t\t\t\tinterconnects = <0xc7 1 0x07 0xc7 4 0x07 0xc8 2 0x07 0x9c 12 0x07>;
+\t\t\t\tinterconnect-names = "qup-core", "qup-config";
+\t\t\t\tdmas = <0x711 0 1 3 0x711 1 1 3>;
+\t\t\t\tdma-names = "tx", "rx";
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\tstatus = "okay";
+
+\t\t\t\tnfc@28 {
+\t\t\t\t\tcompatible = "nxp,nxp-nci-i2c";
+\t\t\t\t\treg = <0x28>;
+\t\t\t\t\tinterrupt-parent = <0x9e>;
+\t\t\t\t\tinterrupts = <46 1>;
+\t\t\t\t\tenable-gpios = <0x9e 34 0>;
+\t\t\t\t\tfirmware-gpios = <0x9e 45 0>;
+\t\t\t\t\tpinctrl-names = "default";
+\t\t\t\t\tpinctrl-0 = <0x712>;
+\t\t\t\t};
 \t\t\t};
 \t\t};
 
