@@ -235,8 +235,14 @@ def sha256_file(path: str) -> str | None:
 
 def capture_grim(out_path: str) -> dict[str, Any]:
     env = os.environ.copy()
-    env.setdefault("XDG_RUNTIME_DIR", "/run/user/0")
     env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    if "XDG_RUNTIME_DIR" not in env:
+        for candidate in ("/run/user/1000", "/run/user/0"):
+            if os.path.exists(os.path.join(candidate, env["WAYLAND_DISPLAY"])):
+                env["XDG_RUNTIME_DIR"] = candidate
+                break
+        else:
+            env["XDG_RUNTIME_DIR"] = "/run/user/0"
     sock = os.path.join(env["XDG_RUNTIME_DIR"], env["WAYLAND_DISPLAY"])
     if not os.path.exists(sock):
         return {"ok": False, "path": out_path, "error": f"wayland socket missing: {sock}"}

@@ -256,6 +256,7 @@ EOF
 [Unit]
 Description=realme GT 2 Pro Wi-Fi WCN6855 initialization
 After=gt2pro-early-setup.service systemd-modules-load.service
+Before=NetworkManager.service
 ConditionPathExists=/usr/local/sbin/gt2pro-wifi-init
 
 [Service]
@@ -271,31 +272,47 @@ EOF
 	ln -sf ../gt2pro-wifi-init.service \
 		"${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-wifi-init.service"
 
-	cat > "${ROOT}/etc/systemd/system/gt2pro-phoc.service" <<'EOF'
+	rm -f "${ROOT}/etc/systemd/system/graphical.target.wants/gt2pro-phoc.service"
+	ln -sf /dev/null "${ROOT}/etc/systemd/system/gt2pro-phoc.service"
+
+	cat > "${ROOT}/etc/systemd/system/gt2pro-deck.service" <<'EOF'
 [Unit]
-Description=realme GT 2 Pro Phoc/Phosh compositor
-After=seatd.service dbus.service gt2pro-early-setup.service
-ConditionKernelCommandLine=!no_phoc
-ConditionPathExists=/usr/local/bin/gt2pro-phoc-start
+Description=realme GT 2 Pro Keel/Deck compositor
+Requires=user-runtime-dir@0.service
+After=seatd.service dbus.service gt2pro-early-setup.service NetworkManager.service user-runtime-dir@0.service
+ConditionKernelCommandLine=!no_deck
+ConditionPathExists=/usr/local/bin/gt2pro-deck-start
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 KillMode=process
 ExecStartPre=/bin/sh -c 'w=0; while [ ! -S /run/seatd.sock ] && [ "$w" -lt 20 ]; do sleep 0.1; w=$((w + 1)); done'
-ExecStart=/usr/local/bin/gt2pro-phoc-start
+ExecStart=/usr/local/bin/gt2pro-deck-start
 
 [Install]
 WantedBy=graphical.target
 EOF
-	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-phoc.service"
-	ln -sf ../gt2pro-phoc.service \
-		"${ROOT}/etc/systemd/system/graphical.target.wants/gt2pro-phoc.service"
+	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-deck.service"
+	if [ -f "${ROOT}/usr/lib/systemd/system/deck.service" ] && [ -x "${ROOT}/usr/bin/gnome-session" ] && awk -F: '$3==1000{found=1} END{exit !found}' "${ROOT}/etc/passwd" 2>/dev/null; then
+		install -d -m 0755 "${ROOT}/etc/systemd/system/deck.service.d"
+		cat > "${ROOT}/etc/systemd/system/deck.service.d/10-gt2pro-deps.conf" <<'EOF'
+[Unit]
+After=seatd.service gt2pro-early-setup.service
+EOF
+		chmod 0644 "${ROOT}/etc/systemd/system/deck.service.d/10-gt2pro-deps.conf"
+		rm -f "${ROOT}/etc/systemd/system/graphical.target.wants/gt2pro-deck.service"
+		ln -sf /usr/lib/systemd/system/deck.service \
+			"${ROOT}/etc/systemd/system/graphical.target.wants/deck.service"
+	else
+		ln -sf ../gt2pro-deck.service \
+			"${ROOT}/etc/systemd/system/graphical.target.wants/gt2pro-deck.service"
+	fi
 
 	cat > "${ROOT}/etc/systemd/system/gt2pro-tap-capture.service" <<'EOF'
 [Unit]
 Description=realme GT 2 Pro touch tap capture helper
-After=gt2pro-phoc.service
+After=deck.service gt2pro-deck.service
 ConditionPathExists=/usr/local/bin/gt2pro-tap-capture-start
 
 [Service]
