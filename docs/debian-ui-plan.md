@@ -1,20 +1,22 @@
 # Debian Wayland Mobile UI Plan (`SM8450` / `realme GT 2 Pro`)
 
-This document defines the target Debian `trixie` (`arm64`) mobile UI stack (`phosh`/`phoc`/`squeekboard` compatibility path migrating to Omnipha's `deck`/`keel`/`rudder`), its kernel/DRM/GPU dependencies on `SM8450` (`Adreno 730` + Samsung DSI command-mode panel), and exact session launch configuration. **Status in `cont37`: planning only; no UI build or flash attempted.**
+This document defines the target Debian `trixie` (`arm64`) mobile UI stack (Omnipha `deck`/`keel`/`rudder`), its kernel/DRM/GPU dependencies on `SM8450` (`Adreno 730` + Samsung DSI command-mode panel), and exact session launch configuration. 
+
+**Naming:** the UI stack is `deck` (shell), `keel` (compositor), `rudder` (keyboard). Do not use `phosh`, `phoc`, `stevia`, `squeekboard` as product names. Upstream names appear only for upstream origin, kept ABI IDs (`mobi.phosh.*`, `sm.puri.OSK0`, `XDG_CURRENT_DESKTOP=Phosh:GNOME`), and historical measurements below taken with pre-rename builds of the same forks (`0.59.0`, deb names `phosh`/`phoc`/`phosh-osk-stevia`). Current deb names: `deck`, `keel`, `rudder` (`0.59.0-1omnipha7`).
 
 ---
 
-## 1. Omnipha UI Repositories vs Debian `trixie` Compatibility Stack
+## 1. Omnipha UI Repositories (`deck`, `keel`, `rudder`)
 
-Checked against `omnipha/deck`, `omnipha/keel`, `omnipha/rudder` on GitHub (`main` branch, 2026-12-08):
+Checked against `omnipha/deck`, `omnipha/keel`, `omnipha/rudder` on GitHub (`main` branch, 2026-12-10):
 
-| Component | Omnipha Fork | Upstream Base | Packaging Status in `omnipha` | Debian `trixie` (`arm64`) Compatibility Package |
-|---|---|---|---|---|
-| Mobile Shell | `omnipha/deck` (`69fee97`) | Phosh `v0.59.0` (`e8119d6`) | Upstream `debian/` dir present (`libphosh-0.45-0`), no published `.deb`/APT repo yet | **`phosh`** (available in Debian `trixie` `arm64`) |
-| Wayland Compositor | `omnipha/keel` (`2534f5d`) | Phoc `v0.59.0` (`e7f2a58`) | Upstream `debian/` dir present (`libwlroots-0.20-dev`), no published `.deb`/APT repo yet | **`phoc`** (available in Debian `trixie` `arm64`) |
-| On-Screen Keyboard | `omnipha/rudder` (`cf8f22a`) | Stevia `v0.59.0` (`b5981fc`) | Upstream `debian/` dir present (`phosh-osk-stevia`), not in Debian `trixie` yet | **`squeekboard`** (available in Debian `trixie` `arm64`, drop-in compatibility OSK until `rudder` `.deb`s exist) |
+| Component | Omnipha Fork | Upstream Origin | Package (`debian/`) |
+|---|---|---|---|
+| Mobile Shell | `omnipha/deck` (`06dc1b1`) | phosh `v0.59.0` | `deck`, `deck-common`, `deck-plugins`, `deck-mobile-tweaks`, `libdeck-0.45-0` (Provides/Replaces/Conflicts upstream names) |
+| Wayland Compositor | `omnipha/keel` (`ac00b88`) | phoc `v0.59.0` | `keel` |
+| On-Screen Keyboard | `omnipha/rudder` (`082f617`) | stevia `v0.59.0` | `rudder`, `rudder-common`, `rudder-uim` |
 
-**Migration path:** Bootstrap UI bring-up immediately with Debian `trixie`'s `phosh`, `phoc`, and `squeekboard` packages; once `deck`, `keel`, and `rudder` `.deb` packages are built and served from an Omnipha APT repo (following the `debian/` packaging already present in each fork), swap them in cleanly without changing session/KMS/seat architecture.
+**Rule:** install `deck`, `keel`, `rudder` only. Do not install Debian `phosh`, `phoc`, `squeekboard` (the forks `Conflicts` with them). Device measured 2026-12-10: still runs pre-rename builds of the forks (`phosh`/`phoc`/`phosh-osk-stevia` `0.59.0`); replacing them with the renamed `deck`/`keel`/`rudder` debs is open.
 
 ---
 
@@ -24,7 +26,7 @@ To upgrade the minimal headless rootfs (`ca-certificates`, `systemd-sysv`, `open
 
 ```sh
 mmdebstrap --mode=unshare --arch=arm64 --variant=minbase \
-  --include=ca-certificates,systemd-sysv,systemd-timesyncd,openssh-server,python3,sudo,dbus-user-session,seatd,phosh,phoc,squeekboard,gnome-session-bin,libgl1-mesa-dri,mesa-vulkan-drivers,libegl-mesa0,libgles2,libinput-bin,udev,kbd,fonts-dejavu-core,locales \
+  --include=ca-certificates,systemd-sysv,systemd-timesyncd,openssh-server,python3,sudo,dbus-user-session,seatd,deck,keel,rudder,gnome-session-bin,libgl1-mesa-dri,mesa-vulkan-drivers,libegl-mesa0,libgles2,libinput-bin,udev,kbd,fonts-dejavu-core,locales \
   trixie out/debian-rootfs/debian-ui-trixie-arm64.tar.xz http://deb.debian.org/debian
 ```
 

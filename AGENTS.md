@@ -38,3 +38,8 @@ Kernel source tree for the Qualcomm Snapdragon 8 Gen 1 platform (`SM8450`, Qualc
 
 - Develop directly on `main`. No long-lived branches.
 - A short-lived feature branch only for a larger, separate issue; merge it into `main` and delete it.
+
+## UI stack naming
+
+- The UI is Omnipha `deck` (shell), `keel` (compositor), `rudder` (on-screen keyboard); repos `omnipha/deck`, `omnipha/keel`, `omnipha/rudder`. Never call it Phosh/Phoc/Stevia/squeekboard in docs, issues or commits; never install Debian `phosh`/`phoc`/`squeekboard`.
+- Upstream names only for origin/credits and kept ABI IDs (`mobi.phosh.*`, `sm.puri.OSK0`).
