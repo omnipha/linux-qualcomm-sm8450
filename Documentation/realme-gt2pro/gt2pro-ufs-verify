@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Read-only UFS partition inventory and #28 persistent-rootfs / journald check.
+set -u
+
+echo "=== uname ==="
+uname -a
+
+echo "=== cmdline ==="
+cat /proc/cmdline
+
+echo "=== pid1 ==="
+cat /proc/1/comm 2>/dev/null || true
+
+echo "=== root mount ==="
+if command -v findmnt >/dev/null 2>&1; then
+	findmnt -no TARGET,SOURCE,FSTYPE,OPTIONS / 2>/dev/null || true
+else
+	grep ' / ' /proc/mounts || true
+fi
+
+echo "=== /proc/partitions ==="
+cat /proc/partitions
+
+echo "=== /dev/disk/by-partlabel ==="
+ls -la /dev/disk/by-partlabel 2>/dev/null || echo "MISSING /dev/disk/by-partlabel"
+
+if command -v sgdisk >/dev/null 2>&1; then
+	for blk in /dev/sda /dev/sde; do
+		if [ -b "${blk}" ]; then
+			echo "=== sgdisk -p ${blk} ==="
+			sgdisk -p "${blk}" 2>&1 || true
+		fi
+	done
+fi
+
+echo "=== /boot ==="
+ls -la /boot 2>/dev/null || true
+if [ -f /boot/SHA256SUMS ]; then
+	(cd /boot && sha256sum -c SHA256SUMS) || true
+fi
+
+echo "=== journald ==="
+if command -v systemctl >/dev/null 2>&1; then
+	systemctl is-active systemd-journald systemd-journal-flush 2>&1 || true
+fi
+ls -la /var/log/journal /var/log/journal/* 2>/dev/null || true
+if command -v journalctl >/dev/null 2>&1; then
+	journalctl --list-boots --no-pager 2>&1 || true
+fi

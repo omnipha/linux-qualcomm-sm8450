@@ -61,6 +61,8 @@ PY
 		"${mnt}/usr/local/sbin/gt2pro-kernel-update"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-live-dmesg" \
 		"${mnt}/usr/local/sbin/gt2pro-live-dmesg"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-ufs-verify" \
+		"${mnt}/usr/local/sbin/gt2pro-ufs-verify"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \
 		"${mnt}/usr/local/bin/gt2pro-tap-capture.py"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture-start" \
@@ -512,20 +514,50 @@ fi
 
 "${REPO_ROOT}/build-gt2pro.sh" "${EXTRA_ARGS[@]}" "$@"
 
+boot_payload_dir="${DIST_DIR}/boot-payload"
+mkdir -p "${boot_payload_dir}"
+cp -f "${DIST_DIR}/boot.img" "${boot_payload_dir}/boot.img"
+cp -f "${DIST_DIR}/vendor_boot.img" "${boot_payload_dir}/vendor_boot.img"
+cp -f "${DIST_DIR}/Image" "${boot_payload_dir}/Image"
+cp -f "${DIST_DIR}/initramfs.cpio.lz4" "${boot_payload_dir}/initramfs.cpio.lz4"
+cp -f "${DIST_DIR}/sm8450-realme-gt2pro.dtb" "${boot_payload_dir}/sm8450-realme-gt2pro.dtb"
+(
+	cd "${boot_payload_dir}"
+	sha256sum boot.img vendor_boot.img Image initramfs.cpio.lz4 sm8450-realme-gt2pro.dtb > SHA256SUMS
+	sha256sum -c SHA256SUMS >/dev/null
+)
+
 krel_file="${OUT_DIR}/include/config/kernel.release"
-if [ -r "${krel_file}" ] && [ -f "${ROOTFS_IMG}" ]; then
-	krel="$(cat "${krel_file}")"
-	mnt_mod="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-modtar.XXXXXX")"
-	if sudo mount -o loop,ro "${ROOTFS_IMG}" "${mnt_mod}" 2>/dev/null; then
-		if [ -d "${mnt_mod}/lib/modules/${krel}" ]; then
-			tar -C "${mnt_mod}/lib/modules" -czf "${DIST_DIR}/modules.tar.gz" "${krel}"
+if [ -f "${ROOTFS_IMG}" ]; then
+	mnt_sync="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-postsync.XXXXXX")"
+	trap 'sudo umount "'"${mnt_sync}"'" 2>/dev/null || true; rmdir "'"${mnt_sync}"'" 2>/dev/null || true' EXIT
+	sudo mount -o loop "${ROOTFS_IMG}" "${mnt_sync}"
+
+	sudo install -d -m 0755 "${mnt_sync}/boot"
+	for f in boot.img vendor_boot.img Image initramfs.cpio.lz4 sm8450-realme-gt2pro.dtb SHA256SUMS; do
+		sudo install -m 0644 "${boot_payload_dir}/${f}" "${mnt_sync}/boot/${f}"
+	done
+
+	if [ -r "${krel_file}" ]; then
+		krel="$(cat "${krel_file}")"
+		if [ -d "${mnt_sync}/lib/modules/${krel}" ]; then
+			tar -C "${mnt_sync}/lib/modules" -czf "${DIST_DIR}/modules.tar.gz" "${krel}"
 			if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
 				grep -v '  modules\.tar\.gz$' "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
 				(cd "${DIST_DIR}" && sha256sum modules.tar.gz >> SHA256SUMS.tmp)
 				mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
 			fi
 		fi
-		sudo umount "${mnt_mod}" 2>/dev/null || true
 	fi
-	rmdir "${mnt_mod}" 2>/dev/null || true
+
+	sync
+	sudo umount "${mnt_sync}"
+	rmdir "${mnt_sync}"
+	trap - EXIT
+
+	(
+		cd "$(dirname "${ROOTFS_IMG}")"
+		sha256sum "$(basename "${ROOTFS_IMG}")" > "$(basename "${ROOTFS_IMG}").sha256"
+		sha256sum -c "$(basename "${ROOTFS_IMG}").sha256" >/dev/null
+	)
 fi
