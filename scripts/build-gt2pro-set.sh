@@ -45,6 +45,11 @@ EOF
 		fi
 	fi
 
+	sudo install -d -m 0755 "${mnt}/usr/local/sbin"
+	if [ -f /lib/firmware/qcom/sm8450/SM8450-HDK-tplg.bin.zst ]; then
+		zstd -dc /lib/firmware/qcom/sm8450/SM8450-HDK-tplg.bin.zst | sudo tee "${mnt}/lib/firmware/qcom/sm8450/SM8450-HDK-tplg.bin" >/dev/null
+		sudo chmod 0644 "${mnt}/lib/firmware/qcom/sm8450/SM8450-HDK-tplg.bin"
+	fi
 	sudo tee "${mnt}/usr/local/sbin/gt2pro-adsp-power.py" >/dev/null <<'EOF'
 #!/usr/bin/env python3
 import fcntl
@@ -97,6 +102,15 @@ def main():
         time.sleep(0.5)
         subprocess.run(["ip", "addr", "replace", "172.16.42.1/24", "dev", "usb0"], check=False)
         subprocess.run(["ip", "link", "set", "usb0", "up"], check=False)
+        subprocess.run([
+            "modprobe", "-a",
+            "pinctrl_sm8450_lpass_lpi",
+            "q6prm", "q6prm_clocks",
+            "snd_q6apm", "q6apm_lpass_dais", "q6apm_dai",
+            "snd_soc_lpass_va_macro", "snd_soc_lpass_rx_macro", "snd_soc_lpass_tx_macro",
+            "soundwire_qcom", "snd_soc_wcd938x_sdw", "snd_soc_wcd938x",
+            "snd_soc_sc8280xp",
+        ], check=False)
         print("ADSP_POWER_READY")
     finally:
         if fd is not None:

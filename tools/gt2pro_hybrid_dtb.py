@@ -467,6 +467,17 @@ def patch_disable_stock_stubs(dts: str) -> str:
         "/soc/qcom,qupv3_0_geni_se@9c0000",
         lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
     )
+    for aud_stub in (
+        "/soc/spf_core_platform",
+        "/soc/qcom,msm-dai-cdc-dma",
+        "/soc/vote_lpass_core_hw",
+        "/soc/vote_lpass_audio_hw",
+    ):
+        dts = replace_node_body(
+            dts,
+            aud_stub,
+            lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+        )
     dts = replace_node_body(
         dts,
         "/soc/kgsl-smmu@3da0000",
@@ -1260,6 +1271,277 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t};
 """
     dts = insert_after_node(dts, "/soc/qmi-ts-sensors", "\n" + mdss_ml)
+
+    audio_soc_ml = """\t\tlpass_tlmm: pinctrl@3440000 {
+\t\t\tcompatible = "qcom,sm8450-lpass-lpi-pinctrl";
+\t\t\treg = <0x03440000 0x20000 0x034d0000 0x10000>;
+\t\t\tgpio-controller;
+\t\t\t#gpio-cells = <2>;
+\t\t\tgpio-ranges = <0x703 0 0 23>;
+\t\t\tclocks = <0x702 102 1 0x702 103 1>;
+\t\t\tclock-names = "core", "audio";
+\t\t\tphandle = <0x703>;
+
+\t\t\ttx_swr_active {
+\t\t\t\tphandle = <0x704>;
+\t\t\t\tclk-pins {
+\t\t\t\t\tpins = "gpio0";
+\t\t\t\t\tfunction = "swr_tx_clk";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tslew-rate = <1>;
+\t\t\t\t\tbias-disable;
+\t\t\t\t};
+\t\t\t\tdata-pins {
+\t\t\t\t\tpins = "gpio1", "gpio2", "gpio14";
+\t\t\t\t\tfunction = "swr_tx_data";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tslew-rate = <1>;
+\t\t\t\t\tbias-bus-hold;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\trx_swr_active {
+\t\t\t\tphandle = <0x705>;
+\t\t\t\tclk-pins {
+\t\t\t\t\tpins = "gpio3";
+\t\t\t\t\tfunction = "swr_rx_clk";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tslew-rate = <1>;
+\t\t\t\t\tbias-disable;
+\t\t\t\t};
+\t\t\t\tdata-pins {
+\t\t\t\t\tpins = "gpio4", "gpio5";
+\t\t\t\t\tfunction = "swr_rx_data";
+\t\t\t\t\tdrive-strength = <2>;
+\t\t\t\t\tslew-rate = <1>;
+\t\t\t\t\tbias-bus-hold;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tdmic01_default {
+\t\t\t\tphandle = <0x706>;
+\t\t\t\tclk-pins {
+\t\t\t\t\tpins = "gpio6";
+\t\t\t\t\tfunction = "dmic1_clk";
+\t\t\t\t\tdrive-strength = <8>;
+\t\t\t\t\toutput-high;
+\t\t\t\t};
+\t\t\t\tdata-pins {
+\t\t\t\t\tpins = "gpio7";
+\t\t\t\t\tfunction = "dmic1_data";
+\t\t\t\t\tdrive-strength = <8>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tdmic23_default {
+\t\t\t\tphandle = <0x707>;
+\t\t\t\tclk-pins {
+\t\t\t\t\tpins = "gpio8";
+\t\t\t\t\tfunction = "dmic2_clk";
+\t\t\t\t\tdrive-strength = <8>;
+\t\t\t\t\toutput-high;
+\t\t\t\t};
+\t\t\t\tdata-pins {
+\t\t\t\t\tpins = "gpio9";
+\t\t\t\t\tfunction = "dmic2_data";
+\t\t\t\t\tdrive-strength = <8>;
+\t\t\t\t};
+\t\t\t};
+\t\t};
+
+\t\tcodec@33f0000 {
+\t\t\tcompatible = "qcom,sm8450-lpass-va-macro";
+\t\t\treg = <0x033f0000 0x1000>;
+\t\t\tclocks = <0x702 57 1 0x702 102 1 0x702 103 1 0x702 70 1>;
+\t\t\tclock-names = "mclk", "macro", "dcodec", "npl";
+\t\t\t#clock-cells = <0>;
+\t\t\tclock-output-names = "fsgen";
+\t\t\t#sound-dai-cells = <1>;
+\t\t\tpinctrl-0 = <0x706 0x707>;
+\t\t\tpinctrl-names = "default";
+\t\t\tvdd-micb-supply = <0x600>;
+\t\t\tqcom,dmic-sample-rate = <600000>;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x70e>;
+\t\t};
+
+\t\tcodec@3200000 {
+\t\t\tcompatible = "qcom,sm8450-lpass-rx-macro";
+\t\t\treg = <0x03200000 0x1000>;
+\t\t\tclocks = <0x702 64 1 0x702 70 1 0x702 102 1 0x702 103 1 0x70e>;
+\t\t\tclock-names = "mclk", "npl", "macro", "dcodec", "fsgen";
+\t\t\t#clock-cells = <0>;
+\t\t\tclock-output-names = "mclk";
+\t\t\t#sound-dai-cells = <1>;
+\t\t\tphandle = <0x708>;
+\t\t};
+
+\t\tsoundwire@3210000 {
+\t\t\tcompatible = "qcom,soundwire-v1.7.0";
+\t\t\treg = <0x03210000 0x2000>;
+\t\t\tinterrupts = <0 155 4>;
+\t\t\tclocks = <0x708>;
+\t\t\tclock-names = "iface";
+\t\t\tlabel = "RX";
+\t\t\tqcom,din-ports = <0>;
+\t\t\tqcom,dout-ports = <6>;
+\t\t\tpinctrl-0 = <0x705>;
+\t\t\tpinctrl-names = "default";
+\t\t\tqcom,ports-sinterval = /bits/ 16 <0x03 0x3f 0x1f 0x07 0x00 0x18f>;
+\t\t\tqcom,ports-offset1 = /bits/ 8 <0x00 0x00 0x0b 0x01 0x00 0x00>;
+\t\t\tqcom,ports-offset2 = /bits/ 8 <0x00 0x00 0x0b 0x00 0x00 0x00>;
+\t\t\tqcom,ports-hstart = /bits/ 8 <0xff 0x03 0xff 0xff 0xff 0x08>;
+\t\t\tqcom,ports-hstop = /bits/ 8 <0xff 0x06 0xff 0xff 0xff 0x08>;
+\t\t\tqcom,ports-word-length = /bits/ 8 <0x01 0x07 0x04 0xff 0xff 0x0f>;
+\t\t\tqcom,ports-block-pack-mode = /bits/ 8 <0xff 0x00 0x01 0xff 0xff 0x00>;
+\t\t\tqcom,ports-block-group-count = /bits/ 8 <0xff 0xff 0xff 0xff 0x00 0x00>;
+\t\t\tqcom,ports-lane-control = /bits/ 8 <0x01 0x00 0x00 0x00 0x00 0x00>;
+\t\t\t#address-cells = <2>;
+\t\t\t#size-cells = <0>;
+\t\t\t#sound-dai-cells = <1>;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x709>;
+
+\t\t\tcodec@0,4 {
+\t\t\t\tcompatible = "sdw20217010d00";
+\t\t\t\treg = <0 4>;
+\t\t\t\tqcom,rx-port-mapping = <1 2 3 4 5>;
+\t\t\t\tphandle = <0x70a>;
+\t\t\t};
+\t\t};
+
+\t\tcodec@3220000 {
+\t\t\tcompatible = "qcom,sm8450-lpass-tx-macro";
+\t\t\treg = <0x03220000 0x1000>;
+\t\t\tclocks = <0x702 64 1 0x702 70 1 0x702 102 1 0x702 103 1 0x70e>;
+\t\t\tclock-names = "mclk", "npl", "macro", "dcodec", "fsgen";
+\t\t\t#clock-cells = <0>;
+\t\t\tclock-output-names = "mclk";
+\t\t\t#sound-dai-cells = <1>;
+\t\t\tphandle = <0x70b>;
+\t\t};
+
+\t\tsoundwire@33b0000 {
+\t\t\tcompatible = "qcom,soundwire-v1.7.0";
+\t\t\treg = <0x033b0000 0x2000>;
+\t\t\tinterrupts = <0 496 4 0 520 4>;
+\t\t\tinterrupt-names = "core", "wakeup";
+\t\t\tclocks = <0x70b>;
+\t\t\tclock-names = "iface";
+\t\t\tlabel = "TX";
+\t\t\tpinctrl-0 = <0x704>;
+\t\t\tpinctrl-names = "default";
+\t\t\tqcom,din-ports = <4>;
+\t\t\tqcom,dout-ports = <0>;
+\t\t\tqcom,ports-sinterval-low = /bits/ 8 <0x01 0x01 0x03 0x03>;
+\t\t\tqcom,ports-offset1 = /bits/ 8 <0x00 0x00 0x01 0x01>;
+\t\t\tqcom,ports-offset2 = /bits/ 8 <0x00 0x00 0x00 0x00>;
+\t\t\tqcom,ports-hstart = /bits/ 8 <0xff 0xff 0xff 0xff>;
+\t\t\tqcom,ports-hstop = /bits/ 8 <0xff 0xff 0xff 0xff>;
+\t\t\tqcom,ports-word-length = /bits/ 8 <0xff 0xff 0xff 0xff>;
+\t\t\tqcom,ports-block-pack-mode = /bits/ 8 <0xff 0xff 0xff 0xff>;
+\t\t\tqcom,ports-block-group-count = /bits/ 8 <0xff 0xff 0xff 0xff>;
+\t\t\tqcom,ports-lane-control = /bits/ 8 <0x01 0x02 0x00 0x00>;
+\t\t\t#address-cells = <2>;
+\t\t\t#size-cells = <0>;
+\t\t\t#sound-dai-cells = <1>;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x70c>;
+
+\t\t\tcodec@0,3 {
+\t\t\t\tcompatible = "sdw20217010d00";
+\t\t\t\treg = <0 3>;
+\t\t\t\tqcom,tx-port-mapping = <1 1 2 3>;
+\t\t\t\tphandle = <0x70d>;
+\t\t\t};
+\t\t};"""
+    dts = insert_after_node(dts, "/soc/display-subsystem-ml@ae00000", "\n" + audio_soc_ml)
+
+    audio_root_ml = """\taudio-codec {
+\t\tcompatible = "qcom,wcd9385-codec";
+\t\tpinctrl-names = "default";
+\t\tpinctrl-0 = <0x2fc>;
+\t\tqcom,micbias1-microvolt = <1800000>;
+\t\tqcom,micbias2-microvolt = <2700000>;
+\t\tqcom,micbias3-microvolt = <1800000>;
+\t\tqcom,micbias4-microvolt = <1800000>;
+\t\tqcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
+\t\tqcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+\t\tqcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+\t\tqcom,rx-device = <0x70a>;
+\t\tqcom,tx-device = <0x70d>;
+\t\treset-gpios = <0x9e 43 1>;
+\t\tvdd-buck-supply = <0x600>;
+\t\tvdd-rxtx-supply = <0x600>;
+\t\tvdd-io-supply = <0x600>;
+\t\tvdd-mic-bias-supply = <0x579>;
+\t\t#sound-dai-cells = <1>;
+\t\tphandle = <0x70f>;
+\t};
+
+\tsound {
+\t\tcompatible = "qcom,sm8450-sndcard";
+\t\tmodel = "SM8450-HDK";
+\t\taudio-routing = "IN1_HPHL", "HPHL_OUT",
+\t\t\t"IN2_HPHR", "HPHR_OUT",
+\t\t\t"AMIC1", "MIC BIAS1",
+\t\t\t"AMIC2", "MIC BIAS2",
+\t\t\t"AMIC3", "MIC BIAS3",
+\t\t\t"AMIC4", "MIC BIAS3",
+\t\t\t"AMIC5", "MIC BIAS4",
+\t\t\t"VA DMIC0", "MIC BIAS3",
+\t\t\t"VA DMIC1", "MIC BIAS3",
+\t\t\t"VA DMIC2", "MIC BIAS1",
+\t\t\t"VA DMIC3", "MIC BIAS1",
+\t\t\t"TX DMIC0", "MIC BIAS3",
+\t\t\t"TX DMIC1", "MIC BIAS3",
+\t\t\t"TX DMIC2", "MIC BIAS1",
+\t\t\t"TX DMIC3", "MIC BIAS1",
+\t\t\t"TX SWR_INPUT0", "ADC1_OUTPUT",
+\t\t\t"TX SWR_INPUT1", "ADC2_OUTPUT",
+\t\t\t"TX SWR_INPUT0", "ADC3_OUTPUT",
+\t\t\t"TX SWR_INPUT1", "ADC4_OUTPUT";
+
+\t\twcd-playback-dai-link {
+\t\t\tlink-name = "WCD Playback";
+\t\t\tcpu {
+\t\t\t\tsound-dai = <0x701 113>;
+\t\t\t};
+\t\t\tcodec {
+\t\t\t\tsound-dai = <0x70f 0 0x709 0 0x708 0>;
+\t\t\t};
+\t\t\tplatform {
+\t\t\t\tsound-dai = <0x700>;
+\t\t\t};
+\t\t};
+
+\t\twcd-capture-dai-link {
+\t\t\tlink-name = "WCD Capture";
+\t\t\tcpu {
+\t\t\t\tsound-dai = <0x701 120>;
+\t\t\t};
+\t\t\tcodec {
+\t\t\t\tsound-dai = <0x70f 1 0x70c 0 0x70b 0>;
+\t\t\t};
+\t\t\tplatform {
+\t\t\t\tsound-dai = <0x700>;
+\t\t\t};
+\t\t};
+
+\t\tva-dai-link {
+\t\t\tlink-name = "VA Capture";
+\t\t\tcpu {
+\t\t\t\tsound-dai = <0x701 110>;
+\t\t\t};
+\t\t\tcodec {
+\t\t\t\tsound-dai = <0x70e 0>;
+\t\t\t};
+\t\t\tplatform {
+\t\t\t\tsound-dai = <0x700>;
+\t\t\t};
+\t\t};
+\t};"""
+    dts = insert_after_node(dts, "/soc", "\n" + audio_root_ml)
     return dts
 
 
@@ -1303,6 +1585,46 @@ def patch_remoteprocs(dts: str) -> str:
 
 \t\t\t\t\tq6prm {
 \t\t\t\t\t\tphandle = <0x56c>;
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\tgpr {
+\t\t\t\t\tcompatible = "qcom,gpr";
+\t\t\t\t\tqcom,glink-channels = "adsp_apps";
+\t\t\t\t\tqcom,domain = <2>;
+\t\t\t\t\tqcom,intents = <512 20>;
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tq6apm: service@1 {
+\t\t\t\t\t\tcompatible = "qcom,q6apm";
+\t\t\t\t\t\treg = <1>;
+\t\t\t\t\t\t#sound-dai-cells = <0>;
+\t\t\t\t\t\tqcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+\t\t\t\t\t\tphandle = <0x700>;
+
+\t\t\t\t\t\tdais {
+\t\t\t\t\t\t\tcompatible = "qcom,q6apm-dais";
+\t\t\t\t\t\t\tiommus = <0x96 0x1801 0x0>;
+\t\t\t\t\t\t};
+
+\t\t\t\t\t\tbedais {
+\t\t\t\t\t\t\tcompatible = "qcom,q6apm-lpass-dais";
+\t\t\t\t\t\t\t#sound-dai-cells = <1>;
+\t\t\t\t\t\t\tphandle = <0x701>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+
+\t\t\t\t\tq6prm: service@2 {
+\t\t\t\t\t\tcompatible = "qcom,q6prm";
+\t\t\t\t\t\treg = <2>;
+\t\t\t\t\t\tqcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+
+\t\t\t\t\t\tclock-controller {
+\t\t\t\t\t\t\tcompatible = "qcom,q6prm-lpass-clocks";
+\t\t\t\t\t\t\t#clock-cells = <2>;
+\t\t\t\t\t\t\tphandle = <0x702>;
+\t\t\t\t\t\t};
 \t\t\t\t\t};
 \t\t\t\t};
 \t\t\t};
