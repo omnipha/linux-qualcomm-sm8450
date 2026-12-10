@@ -803,6 +803,7 @@
 		vana1-supply = <&pm8010i_l5>;
 		vdig-supply = <&pm8010i_l1>;
 		reset-gpios = <&tlmm 120 GPIO_ACTIVE_LOW>;
+		lens-focus = <&imx766_vcm>;
 
 		rotation = <90>;
 		orientation = <1>;
@@ -822,6 +823,13 @@
 		reg = <0x50>;
 		vcc-supply = <&pm8350c_l2>;
 		read-only;
+	};
+
+	imx766_vcm: camera-lens@c {
+		compatible = "asahi-kasei,ak7377";
+		reg = <0x0c>;
+		vdd-supply = <&pm8010i_l6>;
+		vio-supply = <&pm8350c_l2>;
 	};
 };
 

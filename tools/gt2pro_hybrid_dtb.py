@@ -1420,6 +1420,7 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\tvana1-supply = <0x72f>;
 \t\t\t\t\tvdig-supply = <0x72b>;
 \t\t\t\t\treset-gpios = <0x9e 120 1>;
+\t\t\t\t\tlens-focus = <0x73a>;
 \t\t\t\t\trotation = <90>;
 \t\t\t\t\torientation = <1>;
 
@@ -1439,6 +1440,14 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\treg = <0x50>;
 \t\t\t\t\tvcc-supply = <0x729>;
 \t\t\t\t\tread-only;
+\t\t\t\t};
+
+\t\t\t\tcamera-lens@c {
+\t\t\t\t\tcompatible = "asahi-kasei,ak7377";
+\t\t\t\t\treg = <0x0c>;
+\t\t\t\t\tvdd-supply = <0x730>;
+\t\t\t\t\tvio-supply = <0x729>;
+\t\t\t\t\tphandle = <0x73a>;
 \t\t\t\t};
 \t\t\t};
 
