@@ -66,9 +66,28 @@ static const u32 s5kjn1_mbus_formats[] = {
 	MEDIA_BUS_FMT_SBGGR10_1X10,	MEDIA_BUS_FMT_SGBRG10_1X10,
 };
 
+enum s5kjn1_mclk_idx {
+	S5KJN1_MCLK_24MHZ,
+	S5KJN1_MCLK_19_2MHZ,
+	S5KJN1_NUM_MCLKS,
+};
+
+static const unsigned long s5kjn1_supported_mclks[S5KJN1_NUM_MCLKS] = {
+	[S5KJN1_MCLK_24MHZ] = S5KJN1_MCLK_FREQ_24MHZ,
+	[S5KJN1_MCLK_19_2MHZ] = S5KJN1_MCLK_FREQ_19_2MHZ,
+};
+
 struct s5kjn1_reg_list {
 	const struct cci_reg_sequence *regs;
 	unsigned int num_regs;
+};
+
+struct s5kjn1_pll_cfg {
+	u16 exck_freq;
+	u16 vt_pre_pll_div;
+	u16 vt_pll_mpy;
+	u16 op_pre_pll_div;
+	u16 op_pll_mpy;
 };
 
 struct s5kjn1_mode {
@@ -80,6 +99,7 @@ struct s5kjn1_mode {
 	u32 exposure_margin;		/* Exposure margin */
 
 	const struct s5kjn1_reg_list reg_list;	/* Sensor register setting */
+	struct s5kjn1_pll_cfg pll[S5KJN1_NUM_MCLKS];
 };
 
 static const char * const s5kjn1_test_pattern_menu[] = {
@@ -94,7 +114,7 @@ struct s5kjn1 {
 	struct device *dev;
 	struct regmap *regmap;
 	struct clk *mclk;
-	unsigned long mclk_freq;
+	enum s5kjn1_mclk_idx mclk_idx;
 	struct gpio_desc *reset_gpio;
 	struct regulator *afvdd;	/* Autofocus actuator power */
 	struct regulator *vdda;		/* Analog power */
@@ -406,20 +426,6 @@ static const struct cci_reg_sequence s5kjn1_4080x3072_30fps_mode[] = {
 	{ CCI_REG16(0x0114), 0x0301 },
 	{ CCI_REG16(0x0116), 0x3000 },
 
-	/* Clock settings */
-	{ CCI_REG16(0x0136), 0x1800 },
-	{ CCI_REG16(0x013e), 0x0000 },
-	{ CCI_REG16(0x0300), 0x0006 },
-	{ CCI_REG16(0x0302), 0x0001 },
-	{ CCI_REG16(0x0304), 0x0004 },
-	{ CCI_REG16(0x0306), 0x008c },
-	{ CCI_REG16(0x0308), 0x0008 },
-	{ CCI_REG16(0x030a), 0x0001 },
-	{ CCI_REG16(0x030c), 0x0000 },
-	{ CCI_REG16(0x030e), 0x0004 },
-	{ CCI_REG16(0x0310), 0x0092 },
-	{ CCI_REG16(0x0312), 0x0000 },
-
 	{ CCI_REG16(0x080e), 0x0000 },
 	{ S5KJN1_REG_VTS,    0x10c0 },
 	{ S5KJN1_REG_HTS,    0x1100 },
@@ -690,20 +696,6 @@ static const struct cci_reg_sequence s5kjn1_8160x6144_10fps_mode[] = {
 	{ CCI_REG16(0x0114), 0x0300 },
 	{ CCI_REG16(0x0116), 0x3000 },
 
-	/* Clock settings */
-	{ CCI_REG16(0x0136), 0x1800 },
-	{ CCI_REG16(0x013e), 0x0000 },
-	{ CCI_REG16(0x0300), 0x0006 },
-	{ CCI_REG16(0x0302), 0x0001 },
-	{ CCI_REG16(0x0304), 0x0004 },
-	{ CCI_REG16(0x0306), 0x008c },
-	{ CCI_REG16(0x0308), 0x0008 },
-	{ CCI_REG16(0x030a), 0x0001 },
-	{ CCI_REG16(0x030c), 0x0000 },
-	{ CCI_REG16(0x030e), 0x0004 },
-	{ CCI_REG16(0x0310), 0x0074 },
-	{ CCI_REG16(0x0312), 0x0000 },
-
 	{ CCI_REG16(0x080e), 0x0000 },
 	{ S5KJN1_REG_VTS,    0x1900 },
 	{ S5KJN1_REG_HTS,    0x21f0 },
@@ -728,6 +720,22 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
 			.regs = s5kjn1_4080x3072_30fps_mode,
 			.num_regs = ARRAY_SIZE(s5kjn1_4080x3072_30fps_mode),
 		},
+		.pll = {
+			[S5KJN1_MCLK_24MHZ] = {
+				.exck_freq = 0x1800,
+				.vt_pre_pll_div = 0x0004,
+				.vt_pll_mpy = 0x008c,
+				.op_pre_pll_div = 0x0004,
+				.op_pll_mpy = 0x0092,
+			},
+			[S5KJN1_MCLK_19_2MHZ] = {
+				.exck_freq = 0x1333,
+				.vt_pre_pll_div = 0x0004,
+				.vt_pll_mpy = 0x00af,
+				.op_pre_pll_div = 0x0008,
+				.op_pll_mpy = 0x016d,
+			},
+		},
 	},
 	{
 		.width = 8160,
@@ -739,6 +747,22 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
 		.reg_list = {
 			.regs = s5kjn1_8160x6144_10fps_mode,
 			.num_regs = ARRAY_SIZE(s5kjn1_8160x6144_10fps_mode),
+		},
+		.pll = {
+			[S5KJN1_MCLK_24MHZ] = {
+				.exck_freq = 0x1800,
+				.vt_pre_pll_div = 0x0004,
+				.vt_pll_mpy = 0x008c,
+				.op_pre_pll_div = 0x0004,
+				.op_pll_mpy = 0x0074,
+			},
+			[S5KJN1_MCLK_19_2MHZ] = {
+				.exck_freq = 0x1333,
+				.vt_pre_pll_div = 0x0004,
+				.vt_pll_mpy = 0x00af,
+				.op_pre_pll_div = 0x0004,
+				.op_pll_mpy = 0x0091,
+			},
 		},
 	},
 };
@@ -891,6 +915,28 @@ error_free_hdlr:
 	return ret;
 }
 
+static int s5kjn1_write_pll_regs(struct s5kjn1 *s5kjn1)
+{
+	const struct s5kjn1_pll_cfg *pll = &s5kjn1->mode->pll[s5kjn1->mclk_idx];
+	const struct cci_reg_sequence pll_regs[] = {
+		{ CCI_REG16(0x0136), pll->exck_freq },
+		{ CCI_REG16(0x013e), 0x0000 },
+		{ CCI_REG16(0x0300), 0x0006 },
+		{ CCI_REG16(0x0302), 0x0001 },
+		{ CCI_REG16(0x0304), pll->vt_pre_pll_div },
+		{ CCI_REG16(0x0306), pll->vt_pll_mpy },
+		{ CCI_REG16(0x0308), 0x0008 },
+		{ CCI_REG16(0x030a), 0x0001 },
+		{ CCI_REG16(0x030c), 0x0000 },
+		{ CCI_REG16(0x030e), pll->op_pre_pll_div },
+		{ CCI_REG16(0x0310), pll->op_pll_mpy },
+		{ CCI_REG16(0x0312), 0x0000 },
+	};
+
+	return cci_multi_reg_write(s5kjn1->regmap, pll_regs,
+				   ARRAY_SIZE(pll_regs), NULL);
+}
+
 static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *state, u32 pad,
 				 u64 streams_mask)
@@ -928,11 +974,13 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
 			    ARRAY_SIZE(init_array_setting), &ret);
 	cci_multi_reg_write(s5kjn1->regmap, reg_list->regs,
 			    reg_list->num_regs, &ret);
+	if (!ret)
+		ret = s5kjn1_write_pll_regs(s5kjn1);
 	if (ret)
 		goto error;
-	if (s5kjn1->mclk_freq == S5KJN1_MCLK_FREQ_19_2MHZ)
+	if (s5kjn1->mclk_idx == S5KJN1_MCLK_19_2MHZ)
 		dev_warn_once(s5kjn1->dev,
-			      "19.2 MHz MCLK uses 24 MHz PLL register tables; streaming timings unverified\n");
+			      "19.2 MHz MCLK PLL register settings are unverified on hardware\n");
 
 	ret = __v4l2_ctrl_handler_setup(s5kjn1->sd.ctrl_handler);
 
@@ -1296,6 +1344,7 @@ static int s5kjn1_probe(struct i2c_client *client)
 {
 	struct s5kjn1 *s5kjn1;
 	unsigned long freq;
+	unsigned int i;
 	int ret;
 
 	s5kjn1 = devm_kzalloc(&client->dev, sizeof(*s5kjn1), GFP_KERNEL);
@@ -1316,11 +1365,16 @@ static int s5kjn1_probe(struct i2c_client *client)
 				     "failed to get MCLK clock\n");
 
 	freq = clk_get_rate(s5kjn1->mclk);
-	if (freq != S5KJN1_MCLK_FREQ_24MHZ && freq != S5KJN1_MCLK_FREQ_19_2MHZ)
+	for (i = 0; i < ARRAY_SIZE(s5kjn1_supported_mclks); i++) {
+		if (freq == s5kjn1_supported_mclks[i]) {
+			s5kjn1->mclk_idx = i;
+			break;
+		}
+	}
+	if (i == ARRAY_SIZE(s5kjn1_supported_mclks))
 		return dev_err_probe(s5kjn1->dev, -EINVAL,
 				     "MCLK clock frequency %lu is not supported\n",
 				     freq);
-	s5kjn1->mclk_freq = freq;
 
 	ret = s5kjn1_check_hwcfg(s5kjn1);
 	if (ret)
