@@ -1458,7 +1458,7 @@ def patch_add_mainline_nodes(dts: str) -> str:
 
 \t\t\t\t\tport {
 \t\t\t\t\t\tendpoint {
-\t\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\t\tdata-lanes = <0 1 2 3>;
 \t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <700000000>;
 \t\t\t\t\t\t\tremote-endpoint = <0x733>;
 \t\t\t\t\t\t\tphandle = <0x737>;
@@ -1504,7 +1504,7 @@ def patch_add_mainline_nodes(dts: str) -> str:
 
 \t\t\t\t\tport {
 \t\t\t\t\t\tendpoint {
-\t\t\t\t\t\t\tdata-lanes = <1>;
+\t\t\t\t\t\t\tdata-lanes = <0>;
 \t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <336000000>;
 \t\t\t\t\t\t\tremote-endpoint = <0x735>;
 \t\t\t\t\t\t\tphandle = <0x738>;
@@ -1536,7 +1536,7 @@ def patch_add_mainline_nodes(dts: str) -> str:
 
 \t\t\t\t\tport {
 \t\t\t\t\t\tendpoint {
-\t\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\t\tdata-lanes = <0 1 2 3>;
 \t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <334400000 643200000 444800000>;
 \t\t\t\t\t\t\tremote-endpoint = <0x734>;
 \t\t\t\t\t\t\tphandle = <0x739>;
@@ -1590,8 +1590,8 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\treg = <3>;
 
 \t\t\t\t\tendpoint {
-\t\t\t\t\t\tclock-lanes = <0>;
-\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\tclock-lanes = <4>;
+\t\t\t\t\t\tdata-lanes = <0 1 2 3>;
 \t\t\t\t\t\tremote-endpoint = <0x737>;
 \t\t\t\t\t\tphandle = <0x733>;
 \t\t\t\t\t};
@@ -1601,8 +1601,8 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\treg = <4>;
 
 \t\t\t\t\tendpoint {
-\t\t\t\t\t\tclock-lanes = <0>;
-\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\tclock-lanes = <4>;
+\t\t\t\t\t\tdata-lanes = <0 1 2 3>;
 \t\t\t\t\t\tremote-endpoint = <0x739>;
 \t\t\t\t\t\tphandle = <0x734>;
 \t\t\t\t\t};
@@ -1612,8 +1612,8 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\treg = <5>;
 
 \t\t\t\t\tendpoint {
-\t\t\t\t\t\tclock-lanes = <0>;
-\t\t\t\t\t\tdata-lanes = <1>;
+\t\t\t\t\t\tclock-lanes = <4>;
+\t\t\t\t\t\tdata-lanes = <0>;
 \t\t\t\t\t\tremote-endpoint = <0x738>;
 \t\t\t\t\t\tphandle = <0x735>;
 \t\t\t\t\t};

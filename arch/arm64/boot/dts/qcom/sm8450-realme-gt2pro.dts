@@ -758,24 +758,24 @@
 
 		port@3 {
 			camss_csiphy3_ep: endpoint {
-				clock-lanes = <0>;
-				data-lanes = <1 2 3 4>;
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&s5kjn1_ep>;
 			};
 		};
 
 		port@4 {
 			camss_csiphy4_ep: endpoint {
-				clock-lanes = <0>;
-				data-lanes = <1 2 3 4>;
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
 				remote-endpoint = <&imx615_ep>;
 			};
 		};
 
 		port@5 {
 			camss_csiphy5_ep: endpoint {
-				clock-lanes = <0>;
-				data-lanes = <1>;
+				clock-lanes = <4>;
+				data-lanes = <0>;
 				remote-endpoint = <&gc02m1b_ep>;
 			};
 		};
@@ -840,7 +840,7 @@
 
 		port {
 			s5kjn1_ep: endpoint {
-				data-lanes = <1 2 3 4>;
+				data-lanes = <0 1 2 3>;
 				link-frequencies = /bits/ 64 <700000000>;
 				remote-endpoint = <&camss_csiphy3_ep>;
 			};
@@ -873,7 +873,7 @@
 
 		port {
 			gc02m1b_ep: endpoint {
-				data-lanes = <1>;
+				data-lanes = <0>;
 				link-frequencies = /bits/ 64 <336000000>;
 				remote-endpoint = <&camss_csiphy5_ep>;
 			};
@@ -903,7 +903,7 @@
 
 		port {
 			imx615_ep: endpoint {
-				data-lanes = <1 2 3 4>;
+				data-lanes = <0 1 2 3>;
 				link-frequencies = /bits/ 64 <334400000 643200000 444800000>;
 				remote-endpoint = <&camss_csiphy4_ep>;
 			};
