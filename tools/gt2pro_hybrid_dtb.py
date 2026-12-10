@@ -188,6 +188,7 @@ def patch_chosen_and_reserved(dts: str, bootargs: str) -> str:
 \t\t\trecord-size = <0x40000>;
 \t\t\tconsole-size = <0x40000>;
 \t\t\tpmsg-size = <0x200000>;
+\t\t\tecc-size = <16>;
 \t\t\tno-map;
 \t\t\tphandle = <0x26d>;
 \t\t};
