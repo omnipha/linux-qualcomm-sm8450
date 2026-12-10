@@ -25,6 +25,11 @@ case "${1:-}" in
 			cat "${tmp_res}" > /etc/resolv.conf 2>/dev/null || true
 			rm -f "${tmp_res}"
 		fi
+		if [ "${1:-}" = "bound" ] && command -v systemctl >/dev/null 2>&1; then
+			if systemctl is-enabled systemd-timesyncd >/dev/null 2>&1; then
+				systemctl try-restart --no-block systemd-timesyncd >/dev/null 2>&1 || true
+			fi
+		fi
 		;;
 esac
 exit 0
