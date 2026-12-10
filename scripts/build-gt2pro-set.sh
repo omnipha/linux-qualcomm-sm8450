@@ -21,15 +21,6 @@ sync_rootfs_helpers() {
 
 	sudo mount -o loop "${img}" "${mnt}"
 
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-bt-init" \
-		"${mnt}/usr/local/sbin/gt2pro-bt-init"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-wifi-init" \
-		"${mnt}/usr/local/sbin/gt2pro-wifi-init"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-udhcpc-hook" \
-		"${mnt}/usr/local/sbin/gt2pro-udhcpc-hook"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-wifi-connect" \
-		"${mnt}/usr/local/bin/gt2pro-wifi-connect"
-
 	if command -v nmcli >/dev/null 2>&1; then
 		python3 - "${mnt}/etc/wpa_supplicant/gt2pro-mindstorms.conf" <<'PY' || true
 import hashlib, os, subprocess, sys
@@ -55,23 +46,6 @@ if r.returncode == 0 and (8 <= len(psk) <= 63 or (len(psk) == 64 and all(c in "0
     subprocess.run(["sudo", "chmod", "0600", out_path], check=True)
 PY
 	fi
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-reboot-fastboot" \
-		"${mnt}/usr/local/sbin/gt2pro-reboot-fastboot"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-kernel-update" \
-		"${mnt}/usr/local/sbin/gt2pro-kernel-update"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-live-dmesg" \
-		"${mnt}/usr/local/sbin/gt2pro-live-dmesg"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-ufs-verify" \
-		"${mnt}/usr/local/sbin/gt2pro-ufs-verify"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \
-		"${mnt}/usr/local/bin/gt2pro-tap-capture.py"
-	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture-start" \
-		"${mnt}/usr/local/bin/gt2pro-tap-capture-start"
-
-	sudo mkdir -p "${mnt}/etc/modules-load.d"
-	printf 'pci-pwrctrl-pwrseq\nath11k_pci\nhci_uart\n' | sudo tee "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf" >/dev/null
-	sudo chmod 0644 "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf"
-
 	if [ -d "${mnt}/usr/share/glib-2.0/schemas" ]; then
 		if [ -f "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override" ]; then
 			sudo python3 - "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override" <<'PY'
@@ -325,173 +299,9 @@ PY
 		sudo chmod 0444 "${mnt}/etc/machine-id"
 	fi
 
-	sudo install -d -m 0755 "${mnt}/etc/systemd/journald.conf.d"
-	sudo mkdir -p "${mnt}/var/log/journal"
-	sudo tee "${mnt}/etc/systemd/journald.conf.d/99-gt2pro-persistent.conf" >/dev/null <<'EOF'
-[Journal]
-Storage=persistent
-Compress=yes
-SystemMaxUse=128M
-EOF
-	sudo chmod 0644 "${mnt}/etc/systemd/journald.conf.d/99-gt2pro-persistent.conf"
-	journal_gid="$(awk -F: '$1=="systemd-journal"{print $3; exit}' "${mnt}/etc/group" 2>/dev/null || true)"
-	if [ -n "${journal_gid}" ]; then
-		sudo chown "0:${journal_gid}" "${mnt}/var/log/journal"
-	fi
-	sudo chmod 2755 "${mnt}/var/log/journal"
-
-	sudo tee "${mnt}/usr/local/sbin/gt2pro-early-setup" >/dev/null <<'EOF'
-#!/bin/sh
-set -eu
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /run/user/0 /run/pstore /run/dbus /run/sshd
-chmod 0700 /run/user/0
-chmod 0755 /run/sshd
-if [ ! -s /etc/machine-id ] && command -v dbus-uuidgen >/dev/null 2>&1; then
-	dbus-uuidgen > /etc/machine-id 2>/dev/null || true
-fi
-if [ -d /opt/wifi-debs ] && ! command -v iw >/dev/null 2>&1; then
-	dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
-fi
-if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
-	depmod -a >/run/depmod.log 2>&1 || true
-fi
-if [ -d /sys/class/net/usb0 ]; then
-	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
-	ip link set usb0 up 2>/dev/null || true
-fi
-echo "DEBIAN-ROOTFS-PID1-START" > /dev/kmsg 2>/dev/null || true
-EOF
-	sudo chmod 0755 "${mnt}/usr/local/sbin/gt2pro-early-setup"
-
-	if [ -d "${mnt}/etc/systemd/system" ]; then
-		sudo install -d -m 0755 "${mnt}/etc/systemd/system/multi-user.target.wants" \
-			"${mnt}/etc/systemd/system/graphical.target.wants"
-		# Avoid interactive console prompt blocking boot if machine-id was regenerated.
-		sudo ln -sf /dev/null "${mnt}/etc/systemd/system/systemd-firstboot.service"
-
-		sudo tee "${mnt}/etc/systemd/system/gt2pro-early-setup.service" >/dev/null <<'EOF'
-[Unit]
-Description=realme GT 2 Pro early rootfs setup
-After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/gt2pro-early-setup
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-early-setup.service"
-		sudo ln -sf ../gt2pro-early-setup.service \
-			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-early-setup.service"
-
-		sudo tee "${mnt}/etc/systemd/system/gt2pro-live-dmesg.service" >/dev/null <<'EOF'
-[Unit]
-Description=realme GT 2 Pro live dmesg pstore stream
-After=gt2pro-early-setup.service
-ConditionPathExists=/usr/local/sbin/gt2pro-live-dmesg
-
-[Service]
-Type=simple
-ExecStart=/usr/local/sbin/gt2pro-live-dmesg
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-live-dmesg.service"
-		sudo ln -sf ../gt2pro-live-dmesg.service \
-			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-live-dmesg.service"
-
-		sudo tee "${mnt}/etc/systemd/system/gt2pro-bt-init.service" >/dev/null <<'EOF'
-[Unit]
-Description=realme GT 2 Pro Bluetooth WCN6855 initialization
-After=gt2pro-early-setup.service systemd-modules-load.service
-ConditionPathExists=/usr/local/sbin/gt2pro-bt-init
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=/usr/local/sbin/gt2pro-bt-init
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-bt-init.service"
-		sudo ln -sf ../gt2pro-bt-init.service \
-			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-bt-init.service"
-
-		sudo tee "${mnt}/etc/systemd/system/gt2pro-wifi-init.service" >/dev/null <<'EOF'
-[Unit]
-Description=realme GT 2 Pro Wi-Fi WCN6855 initialization
-After=gt2pro-early-setup.service systemd-modules-load.service
-ConditionPathExists=/usr/local/sbin/gt2pro-wifi-init
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-KillMode=process
-ExecStart=/usr/local/sbin/gt2pro-wifi-init
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-wifi-init.service"
-		sudo ln -sf ../gt2pro-wifi-init.service \
-			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-wifi-init.service"
-
-		sudo tee "${mnt}/etc/systemd/system/gt2pro-phoc.service" >/dev/null <<'EOF'
-[Unit]
-Description=realme GT 2 Pro Phoc/Phosh compositor
-After=seatd.service dbus.service gt2pro-early-setup.service
-ConditionKernelCommandLine=!no_phoc
-ConditionPathExists=/usr/local/bin/gt2pro-phoc-start
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-KillMode=process
-ExecStartPre=/bin/sh -c 'w=0; while [ ! -S /run/seatd.sock ] && [ "$w" -lt 20 ]; do sleep 0.1; w=$((w + 1)); done'
-ExecStart=/usr/local/bin/gt2pro-phoc-start
-
-[Install]
-WantedBy=graphical.target
-EOF
-		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-phoc.service"
-		sudo ln -sf ../gt2pro-phoc.service \
-			"${mnt}/etc/systemd/system/graphical.target.wants/gt2pro-phoc.service"
-
-		sudo tee "${mnt}/etc/systemd/system/gt2pro-tap-capture.service" >/dev/null <<'EOF'
-[Unit]
-Description=realme GT 2 Pro touch tap capture helper
-After=gt2pro-phoc.service
-ConditionPathExists=/usr/local/bin/gt2pro-tap-capture-start
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-KillMode=process
-ExecStart=/usr/local/bin/gt2pro-tap-capture-start
-
-[Install]
-WantedBy=graphical.target
-EOF
-		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-tap-capture.service"
-		sudo ln -sf ../gt2pro-tap-capture.service \
-			"${mnt}/etc/systemd/system/graphical.target.wants/gt2pro-tap-capture.service"
-	fi
-
-	sudo mkdir -p "${mnt}/etc/ssh/sshd_config.d"
-	sudo tee "${mnt}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf" >/dev/null <<'EOF'
-ListenAddress 0.0.0.0
-PermitRootLogin prohibit-password
-PasswordAuthentication no
-PubkeyAuthentication yes
-EOF
-	sudo chmod 0644 "${mnt}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf"
+	sudo "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-rootfs-sync" \
+		--root "${mnt}" \
+		--src "${REPO_ROOT}/Documentation/realme-gt2pro"
 
 	sync
 	sudo umount "${mnt}"
@@ -526,6 +336,32 @@ cp -f "${DIST_DIR}/sm8450-realme-gt2pro.dtb" "${boot_payload_dir}/sm8450-realme-
 	sha256sum boot.img vendor_boot.img Image initramfs.cpio.lz4 sm8450-realme-gt2pro.dtb > SHA256SUMS
 	sha256sum -c SHA256SUMS >/dev/null
 )
+
+rootfs_sync_stage="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-rootfs-sync-pkg.XXXXXX")"
+for f in \
+	gt2pro-bt-init \
+	gt2pro-wifi-init \
+	gt2pro-udhcpc-hook \
+	gt2pro-wifi-connect \
+	gt2pro-reboot-fastboot \
+	gt2pro-kernel-update \
+	gt2pro-live-dmesg \
+	gt2pro-ufs-verify \
+	gt2pro-rootfs-sync \
+	gt2pro-tap-capture.py \
+	gt2pro-tap-capture-start; do
+	if [ -f "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" ]; then
+		install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" "${rootfs_sync_stage}/${f}"
+	fi
+done
+tar -C "${rootfs_sync_stage}" --sort=name --owner=0 --group=0 --numeric-owner \
+	-cf - . | gzip -n -9 > "${DIST_DIR}/rootfs-sync.tar.gz"
+rm -rf "${rootfs_sync_stage}"
+if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+	grep -v '  rootfs-sync\.tar\.gz$' "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
+	(cd "${DIST_DIR}" && sha256sum rootfs-sync.tar.gz >> SHA256SUMS.tmp)
+	mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
+fi
 
 krel_file="${OUT_DIR}/include/config/kernel.release"
 if [ -f "${ROOTFS_IMG}" ]; then

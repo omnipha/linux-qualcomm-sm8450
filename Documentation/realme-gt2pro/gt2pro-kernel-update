@@ -22,6 +22,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -46,25 +48,52 @@ def is_url(src: str) -> bool:
     return urllib.parse.urlparse(src).scheme in ("http", "https")
 
 
+def sibling_source(ref: str, filename: str) -> str:
+    if is_url(ref):
+        return urllib.parse.urljoin(ref, filename)
+    return os.path.join(os.path.dirname(os.path.abspath(ref)), filename)
+
+
+def validate_tar_gz(path: str, required_member: str | None = None) -> None:
+    with tarfile.open(path, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+            raise ValueError(f"{path}: empty tar archive")
+        if required_member is not None:
+            names = {os.path.normpath(m.name) for m in members}
+            if required_member not in names:
+                raise ValueError(f"{path}: missing required entry '{required_member}'")
+
+
 def fetch_to_file(src: str, dst: str) -> str:
     """Copy or HTTP-fetch src into dst and return lowercase SHA-256 hex digest."""
-    h = hashlib.sha256()
     if is_url(src):
-        with urllib.request.urlopen(src, timeout=30) as resp, open(dst, "wb") as out:
-            while True:
-                buf = resp.read(CHUNK_SIZE)
-                if not buf:
-                    break
-                out.write(buf)
-                h.update(buf)
-    else:
-        with open(src, "rb") as inp, open(dst, "wb") as out:
-            while True:
-                buf = inp.read(CHUNK_SIZE)
-                if not buf:
-                    break
-                out.write(buf)
-                h.update(buf)
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            h = hashlib.sha256()
+            try:
+                with urllib.request.urlopen(src, timeout=120) as resp, open(dst, "wb") as out:
+                    while True:
+                        buf = resp.read(65536)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        h.update(buf)
+                return h.hexdigest()
+            except (TimeoutError, urllib.error.URLError) as exc:
+                last_exc = exc
+                if attempt == 2:
+                    raise
+        assert last_exc is not None
+        raise last_exc
+    h = hashlib.sha256()
+    with open(src, "rb") as inp, open(dst, "wb") as out:
+        while True:
+            buf = inp.read(CHUNK_SIZE)
+            if not buf:
+                break
+            out.write(buf)
+            h.update(buf)
     return h.hexdigest()
 
 
@@ -259,7 +288,13 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--boot", help="Path or HTTP(S) URL to boot.img (v4)")
     p.add_argument("--vendor-boot", help="Path or HTTP(S) URL to vendor_boot.img (v4)")
-    p.add_argument("--modules-tar", help="Optional path or HTTP(S) URL to modules.tar.gz for /lib/modules")
+    p.add_argument("--modules-tar", help="Optional path or HTTP(S) URL to modules.tar.gz (auto-resolved from SHA256SUMS when omitted)")
+    p.add_argument("--no-modules", action="store_true",
+                   help="Skip automatic modules.tar.gz fetch/install (e.g. for vendor_boot-only updates)")
+    p.add_argument("--rootfs-sync", help="Optional path or HTTP(S) URL to rootfs-sync.tar.gz (auto-resolved from SHA256SUMS when present)")
+    p.add_argument("--rootfs-sync-sha256", help="Expected SHA-256 hex digest of rootfs-sync.tar.gz")
+    p.add_argument("--no-rootfs-sync", action="store_true",
+                   help="Skip syncing gt2pro-* helpers and systemd units during OTA")
     p.add_argument("--sha256sums", help="Path or HTTP(S) URL to SHA256SUMS manifest")
     p.add_argument("--boot-sha256", help="Expected SHA-256 hex digest of boot.img")
     p.add_argument("--vendor-boot-sha256", help="Expected SHA-256 hex digest of vendor_boot.img")
@@ -331,14 +366,45 @@ def main() -> int:
             print(f"[VERIFIED] {part} -> {dev} ({part_cap}B): image={img_sz}B sha256={got}")
             targets.append((part, dev, staged, got, img_sz, part_cap))
 
+        modules_src = args.modules_tar
+        if not modules_src and not args.no_modules:
+            if "modules.tar.gz" in sums:
+                ref = args.sha256sums or args.boot or args.vendor_boot
+                modules_src = sibling_source(ref, "modules.tar.gz")
+                print(f"[AUTO]     modules.tar.gz -> {modules_src}")
+            elif args.modules_sha256 and args.boot:
+                modules_src = sibling_source(args.boot, "modules.tar.gz")
+                print(f"[AUTO]     modules.tar.gz -> {modules_src}")
+            elif args.boot:
+                raise ValueError(
+                    "modules.tar.gz missing from SHA256SUMS (pass --modules-tar, --modules-sha256, or --no-modules)"
+                )
+
         modules_staged = None
-        if args.modules_tar:
-            exp = expected_hash(args.modules_sha256, args.modules_tar, "modules.tar.gz", sums)
+        if modules_src:
+            exp = expected_hash(args.modules_sha256, modules_src, "modules.tar.gz", sums)
             modules_staged = os.path.join(args.work_dir, "modules.tar.gz")
-            got = fetch_to_file(args.modules_tar, modules_staged)
+            got = fetch_to_file(modules_src, modules_staged)
             if got != exp:
                 raise RuntimeError(f"modules.tar.gz SHA-256 mismatch: expected {exp}, got {got}")
+            validate_tar_gz(modules_staged)
             print(f"[VERIFIED] modules.tar.gz -> sha256={got}")
+
+        rootfs_sync_src = args.rootfs_sync
+        if not rootfs_sync_src and not args.no_rootfs_sync and "rootfs-sync.tar.gz" in sums:
+            ref = args.sha256sums or args.boot or args.vendor_boot
+            rootfs_sync_src = sibling_source(ref, "rootfs-sync.tar.gz")
+            print(f"[AUTO]     rootfs-sync.tar.gz -> {rootfs_sync_src}")
+
+        rootfs_sync_staged = None
+        if rootfs_sync_src:
+            exp = expected_hash(args.rootfs_sync_sha256, rootfs_sync_src, "rootfs-sync.tar.gz", sums)
+            rootfs_sync_staged = os.path.join(args.work_dir, "rootfs-sync.tar.gz")
+            got = fetch_to_file(rootfs_sync_src, rootfs_sync_staged)
+            if got != exp:
+                raise RuntimeError(f"rootfs-sync.tar.gz SHA-256 mismatch: expected {exp}, got {got}")
+            validate_tar_gz(rootfs_sync_staged, required_member="gt2pro-rootfs-sync")
+            print(f"[VERIFIED] rootfs-sync.tar.gz -> sha256={got}")
 
         if args.dry_run:
             print("OTA_DRY_RUN_OK")
@@ -391,8 +457,20 @@ def main() -> int:
                     subprocess.run(["depmod", "-a", kv], check=False)
             print(f"[MODULES]  installed into /lib/modules ({', '.join(sorted(kvers))})")
 
+        if not args.no_rootfs_sync and os.access("/etc/systemd/system", os.W_OK):
+            if rootfs_sync_staged:
+                sync_dir = os.path.join(args.work_dir, "rootfs-sync")
+                os.makedirs(sync_dir, exist_ok=True)
+                subprocess.run(["tar", "-C", sync_dir, "-xzf", rootfs_sync_staged], check=True)
+                sync_bin = os.path.join(sync_dir, "gt2pro-rootfs-sync")
+                subprocess.run([sync_bin, "--root", "/", "--src", sync_dir], check=True)
+                print(f"[ROOTFS]   synced helpers, systemd units, and configs from rootfs-sync.tar.gz")
+            elif os.path.exists("/usr/local/sbin/gt2pro-rootfs-sync"):
+                subprocess.run(["/usr/local/sbin/gt2pro-rootfs-sync", "--root", "/"], check=True)
+                print("[ROOTFS]   synced systemd units and configs via /usr/local/sbin/gt2pro-rootfs-sync")
+
         os.sync()
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     finally:
