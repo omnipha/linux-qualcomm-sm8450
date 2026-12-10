@@ -311,82 +311,176 @@ PY
 		sudo chmod 0755 "${mnt}/usr/local/bin/gt2pro-phosh-child"
 	fi
 
-	sudo tee "${mnt}/init" >/dev/null <<'EOF'
+	# Boot systemd (/sbin/init -> /lib/systemd/systemd) instead of a /bin/sh /init loop.
+	sudo rm -f "${mnt}/init"
+
+	if [ ! -s "${mnt}/etc/machine-id" ]; then
+		if command -v dbus-uuidgen >/dev/null 2>&1; then
+			dbus-uuidgen | sudo tee "${mnt}/etc/machine-id" >/dev/null
+		else
+			tr -d '-' < /proc/sys/kernel/random/uuid | sudo tee "${mnt}/etc/machine-id" >/dev/null
+		fi
+		sudo chmod 0444 "${mnt}/etc/machine-id"
+	fi
+
+	sudo install -d -m 0755 "${mnt}/etc/systemd/journald.conf.d"
+	sudo mkdir -p "${mnt}/var/log/journal"
+	sudo tee "${mnt}/etc/systemd/journald.conf.d/99-gt2pro-persistent.conf" >/dev/null <<'EOF'
+[Journal]
+Storage=persistent
+Compress=yes
+SystemMaxUse=128M
+EOF
+	sudo chmod 0644 "${mnt}/etc/systemd/journald.conf.d/99-gt2pro-persistent.conf"
+	journal_gid="$(awk -F: '$1=="systemd-journal"{print $3; exit}' "${mnt}/etc/group" 2>/dev/null || true)"
+	if [ -n "${journal_gid}" ]; then
+		sudo chown "0:${journal_gid}" "${mnt}/var/log/journal"
+	fi
+	sudo chmod 2755 "${mnt}/var/log/journal"
+
+	sudo tee "${mnt}/usr/local/sbin/gt2pro-early-setup" >/dev/null <<'EOF'
 #!/bin/sh
+set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-/bin/mount -t proc proc /proc 2>/dev/null || true
-/bin/mount -t sysfs sysfs /sys 2>/dev/null || true
-/bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-/bin/mkdir -p /dev/pts /dev/shm /run/user/0 /run/pstore /run/dbus /run/sshd
-/bin/chmod 0700 /run/user/0
-/bin/chmod 0755 /run/sshd
-/bin/mount -t devpts devpts /dev/pts 2>/dev/null || true
-/bin/mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true
-if [ -r /etc/hostname ] && command -v hostname >/dev/null 2>&1; then
-    hostname -F /etc/hostname 2>/dev/null || true
-fi
+mkdir -p /run/user/0 /run/pstore /run/dbus /run/sshd
+chmod 0700 /run/user/0
+chmod 0755 /run/sshd
 if [ ! -s /etc/machine-id ] && command -v dbus-uuidgen >/dev/null 2>&1; then
-    dbus-uuidgen > /etc/machine-id 2>/dev/null || true
+	dbus-uuidgen > /etc/machine-id 2>/dev/null || true
 fi
-echo "DEBIAN-ROOTFS-PID1-START" > /dev/kmsg
-echo "=== debian rootfs pid1 ==="
-echo "hostname: $(cat /etc/hostname 2>/dev/null)"
-/bin/cat /etc/os-release 2>/dev/null || true
-/bin/ip addr 2>/dev/null | grep -E "^[0-9]|inet" | head -20 || true
 if [ -d /opt/wifi-debs ] && ! command -v iw >/dev/null 2>&1; then
-    dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
+	dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
 fi
 if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
-    depmod -a >/run/depmod.log 2>&1 || true
+	depmod -a >/run/depmod.log 2>&1 || true
 fi
-if [ -x /lib/systemd/systemd-udevd ]; then
-    /lib/systemd/systemd-udevd --daemon >/run/udevd.log 2>&1 || true
-    udevadm trigger --subsystem-match=block --subsystem-match=drm --subsystem-match=input --subsystem-match=pci --subsystem-match=serial --subsystem-match=platform --subsystem-match=spmi --subsystem-match=i2c >/dev/null 2>&1 || true
-    udevadm settle --timeout=3 >/dev/null 2>&1 || true
+if [ -d /sys/class/net/usb0 ]; then
+	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+	ip link set usb0 up 2>/dev/null || true
 fi
-for mod in pci-pwrctrl-pwrseq ath11k_pci hci_uart; do
-    modprobe "${mod}" >/dev/null 2>&1 || true
-done
-if [ -x /usr/local/sbin/gt2pro-live-dmesg ]; then
-    /usr/local/sbin/gt2pro-live-dmesg >/run/live-dmesg-svc.log 2>&1 &
-fi
-if [ -x /usr/local/sbin/gt2pro-bt-init ]; then
-    /usr/local/sbin/gt2pro-bt-init &
-fi
-if [ -x /usr/local/sbin/gt2pro-wifi-init ]; then
-    /usr/local/sbin/gt2pro-wifi-init &
-fi
-if [ -x /usr/bin/dbus-daemon ]; then
-    /usr/bin/dbus-daemon --system --fork --nopidfile >/run/dbus-system.log 2>&1 || true
-fi
-if [ -x /usr/sbin/sshd ]; then
-    if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
-        ssh-keygen -A >/run/ssh-keygen.log 2>&1 || true
-    fi
-    /usr/sbin/sshd -E /run/sshd.log || true
-fi
-if command -v seatd >/dev/null 2>&1; then
-    seatd -u root -g root >/run/seatd.log 2>&1 &
-    w=0
-    while [ ! -S /run/seatd.sock ] && [ "$w" -lt 20 ]; do
-        sleep 0.1
-        w=$((w + 1))
-    done
-fi
-if [ -x /usr/local/bin/gt2pro-phoc-start ] && ! grep -q "no_phoc" /proc/cmdline 2>/dev/null; then
-    /usr/local/bin/gt2pro-phoc-start >/run/phoc-start.log 2>&1 || true
-fi
-if [ -x /usr/local/bin/gt2pro-tap-capture-start ]; then
-    /usr/local/bin/gt2pro-tap-capture-start >/run/tap-capture-start.log 2>&1 || true
-fi
-echo "=== shell ready ==="
-while true; do
-    /bin/sh
-    sleep 1
-done
+echo "DEBIAN-ROOTFS-PID1-START" > /dev/kmsg 2>/dev/null || true
 EOF
-	sudo chmod 0755 "${mnt}/init"
+	sudo chmod 0755 "${mnt}/usr/local/sbin/gt2pro-early-setup"
+
+	if [ -d "${mnt}/etc/systemd/system" ]; then
+		sudo install -d -m 0755 "${mnt}/etc/systemd/system/multi-user.target.wants" \
+			"${mnt}/etc/systemd/system/graphical.target.wants"
+		# Avoid interactive console prompt blocking boot if machine-id was regenerated.
+		sudo ln -sf /dev/null "${mnt}/etc/systemd/system/systemd-firstboot.service"
+
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-early-setup.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro early rootfs setup
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gt2pro-early-setup
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-early-setup.service"
+		sudo ln -sf ../gt2pro-early-setup.service \
+			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-early-setup.service"
+
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-live-dmesg.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro live dmesg pstore stream
+After=gt2pro-early-setup.service
+ConditionPathExists=/usr/local/sbin/gt2pro-live-dmesg
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/gt2pro-live-dmesg
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-live-dmesg.service"
+		sudo ln -sf ../gt2pro-live-dmesg.service \
+			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-live-dmesg.service"
+
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-bt-init.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro Bluetooth WCN6855 initialization
+After=gt2pro-early-setup.service systemd-modules-load.service
+ConditionPathExists=/usr/local/sbin/gt2pro-bt-init
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gt2pro-bt-init
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-bt-init.service"
+		sudo ln -sf ../gt2pro-bt-init.service \
+			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-bt-init.service"
+
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-wifi-init.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro Wi-Fi WCN6855 initialization
+After=gt2pro-early-setup.service systemd-modules-load.service
+ConditionPathExists=/usr/local/sbin/gt2pro-wifi-init
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStart=/usr/local/sbin/gt2pro-wifi-init
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-wifi-init.service"
+		sudo ln -sf ../gt2pro-wifi-init.service \
+			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-wifi-init.service"
+
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-phoc.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro Phoc/Phosh compositor
+After=seatd.service dbus.service gt2pro-early-setup.service
+ConditionKernelCommandLine=!no_phoc
+ConditionPathExists=/usr/local/bin/gt2pro-phoc-start
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStartPre=/bin/sh -c 'w=0; while [ ! -S /run/seatd.sock ] && [ "$w" -lt 20 ]; do sleep 0.1; w=$((w + 1)); done'
+ExecStart=/usr/local/bin/gt2pro-phoc-start
+
+[Install]
+WantedBy=graphical.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-phoc.service"
+		sudo ln -sf ../gt2pro-phoc.service \
+			"${mnt}/etc/systemd/system/graphical.target.wants/gt2pro-phoc.service"
+
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-tap-capture.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro touch tap capture helper
+After=gt2pro-phoc.service
+ConditionPathExists=/usr/local/bin/gt2pro-tap-capture-start
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStart=/usr/local/bin/gt2pro-tap-capture-start
+
+[Install]
+WantedBy=graphical.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-tap-capture.service"
+		sudo ln -sf ../gt2pro-tap-capture.service \
+			"${mnt}/etc/systemd/system/graphical.target.wants/gt2pro-tap-capture.service"
+	fi
 
 	sudo mkdir -p "${mnt}/etc/ssh/sshd_config.d"
 	sudo tee "${mnt}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf" >/dev/null <<'EOF'

@@ -599,13 +599,13 @@ done
 
 switch_to_mnt() {
 	target_init=""
-	if [ -x /mnt/init ]; then
-		target_init="/init"
-	elif [ -x /mnt/sbin/init ]; then
+	if [ -x /mnt/sbin/init ]; then
 		target_init="/sbin/init"
+	elif [ -x /mnt/init ]; then
+		target_init="/init"
 	fi
 	if [ -z "${target_init}" ]; then
-		log_msg "initramfs: /mnt mounted but neither /mnt/init nor /mnt/sbin/init is executable"
+		log_msg "initramfs: /mnt mounted but neither /mnt/sbin/init nor /mnt/init is executable"
 		return 1
 	fi
 	rm -f /run/.pre_switch_root
@@ -616,7 +616,9 @@ switch_to_mnt() {
 	mount --move /proc /mnt/proc 2>/dev/null || true
 	mount --move /sys /mnt/sys 2>/dev/null || true
 	mount --move /dev /mnt/dev 2>/dev/null || true
-	if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/kmsg ]; then
+	if [ "${target_init}" = "/sbin/init" ]; then
+		exec switch_root /mnt "${target_init}" || true
+	elif [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/kmsg ]; then
 		exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/kmsg 2>&1 || true
 	elif [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
 		exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
