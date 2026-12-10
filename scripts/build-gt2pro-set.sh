@@ -10,7 +10,7 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
 DIST_DIR="${DIST_DIR:-${OUT_DIR}/dist}"
 ROOTFS_IMG="${ROOTFS_IMG:-${DIST_DIR}/debian-rootfs-ui-arm64.img}"
 DEBIAN_URL="${DEBIAN_URL:-http://172.16.42.2:8081/$(basename "${ROOTFS_IMG}")}"
-DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender debian_url=${DEBIAN_URL}"
+DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=${DEBIAN_URL}"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 sync_rootfs_helpers() {
@@ -67,7 +67,7 @@ PY
 		"${mnt}/usr/local/bin/gt2pro-tap-capture-start"
 
 	sudo mkdir -p "${mnt}/etc/modules-load.d"
-	printf 'ath11k_pci\nhci_uart\n' | sudo tee "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf" >/dev/null
+	printf 'pci-pwrctrl-pwrseq\nath11k_pci\nhci_uart\n' | sudo tee "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf" >/dev/null
 	sudo chmod 0644 "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 
 	if [ -d "${mnt}/usr/share/glib-2.0/schemas" ]; then
@@ -412,4 +412,22 @@ if [ -f "${ROOTFS_IMG}" ]; then
 	EXTRA_ARGS+=(--rootfs-img "${ROOTFS_IMG}")
 fi
 
-exec "${REPO_ROOT}/build-gt2pro.sh" "${EXTRA_ARGS[@]}" "$@"
+"${REPO_ROOT}/build-gt2pro.sh" "${EXTRA_ARGS[@]}" "$@"
+
+krel_file="${OUT_DIR}/include/config/kernel.release"
+if [ -r "${krel_file}" ] && [ -f "${ROOTFS_IMG}" ]; then
+	krel="$(cat "${krel_file}")"
+	mnt_mod="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-modtar.XXXXXX")"
+	if sudo mount -o loop,ro "${ROOTFS_IMG}" "${mnt_mod}" 2>/dev/null; then
+		if [ -d "${mnt_mod}/lib/modules/${krel}" ]; then
+			tar -C "${mnt_mod}/lib/modules" -czf "${DIST_DIR}/modules.tar.gz" "${krel}"
+			if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+				grep -v '  modules\.tar\.gz$' "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
+				(cd "${DIST_DIR}" && sha256sum modules.tar.gz >> SHA256SUMS.tmp)
+				mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
+			fi
+		fi
+		sudo umount "${mnt_mod}" 2>/dev/null || true
+	fi
+	rmdir "${mnt_mod}" 2>/dev/null || true
+fi

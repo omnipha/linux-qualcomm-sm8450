@@ -583,13 +583,98 @@ while [ ! -c /dev/ttyGS0 ] && [ "${waited}" -lt 5 ]; do
 	waited=$((waited + 1))
 done
 
-# Optional Debian rootfs network RAM boot via gadget Ethernet (debian_url=http://172.16.42.2:8081/...).
+# Parse root=..., rootfstype=..., rootwait, and fallback debian_url=... from /proc/cmdline.
+root_spec=""
+root_fstype="ext4"
+root_wait=0
 debian_url=""
 for arg in $(cat /proc/cmdline 2>/dev/null || true); do
 	case "${arg}" in
+		root=*) root_spec="${arg#root=}" ;;
+		rootfstype=*) root_fstype="${arg#rootfstype=}" ;;
+		rootwait) root_wait=1 ;;
 		debian_url=*) debian_url="${arg#debian_url=}" ;;
 	esac
 done
+
+switch_to_mnt() {
+	target_init=""
+	if [ -x /mnt/init ]; then
+		target_init="/init"
+	elif [ -x /mnt/sbin/init ]; then
+		target_init="/sbin/init"
+	fi
+	if [ -z "${target_init}" ]; then
+		log_msg "initramfs: /mnt mounted but neither /mnt/init nor /mnt/sbin/init is executable"
+		return 1
+	fi
+	rm -f /run/.pre_switch_root
+	log_msg "initramfs: switching root to /mnt ${target_init}"
+	dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
+	mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run
+	mount --move /run /mnt/run 2>/dev/null || true
+	mount --move /proc /mnt/proc 2>/dev/null || true
+	mount --move /sys /mnt/sys 2>/dev/null || true
+	mount --move /dev /mnt/dev 2>/dev/null || true
+	if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/kmsg ]; then
+		exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/kmsg 2>&1 || true
+	elif [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
+		exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
+	elif [ -c /mnt/dev/tty0 ]; then
+		exec switch_root /mnt "${target_init}" </mnt/dev/tty0 >/mnt/dev/tty0 2>&1 || true
+	else
+		exec switch_root /mnt "${target_init}" || true
+	fi
+	mount --move /mnt/run /run 2>/dev/null || true
+	mount --move /mnt/proc /proc 2>/dev/null || true
+	mount --move /mnt/sys /sys 2>/dev/null || true
+	mount --move /mnt/dev /dev 2>/dev/null || true
+	return 1
+}
+
+if [ -n "${root_spec}" ]; then
+	log_msg "initramfs: mounting persistent root ${root_spec} (${root_fstype})"
+	mkdir -p /mnt
+	root_tries=10
+	[ "${root_wait}" -eq 1 ] && root_tries=30
+	r_i=0
+	root_dev=""
+	while [ "${r_i}" -lt "${root_tries}" ]; do
+		case "${root_spec}" in
+			PARTLABEL=*)
+				lbl="${root_spec#PARTLABEL=}"
+				for uev in /sys/class/block/*/uevent; do
+					[ -r "${uev}" ] || continue
+					if grep -qx "PARTNAME=${lbl}" "${uev}" 2>/dev/null; then
+						cand="/dev/${uev#/sys/class/block/}"
+						cand="${cand%/uevent}"
+						if [ -b "${cand}" ]; then
+							root_dev="${cand}"
+							break
+						fi
+					fi
+				done
+				;;
+			/dev/*)
+				[ -b "${root_spec}" ] && root_dev="${root_spec}"
+				;;
+		esac
+		[ -n "${root_dev}" ] && break
+		usleep 500000 2>/dev/null || sleep 1
+		r_i=$((r_i + 1))
+	done
+	if [ -n "${root_dev}" ]; then
+		if mount -t "${root_fstype}" -o rw "${root_dev}" /mnt 2>/run/pstore/root-mount.log; then
+			log_msg "initramfs: mounted ${root_dev} rw"
+			switch_to_mnt || log_msg "initramfs: switch_to_mnt failed on ${root_dev}"
+			umount /mnt 2>/dev/null || true
+		else
+			log_msg "initramfs: failed mounting ${root_dev}: $(cat /run/pstore/root-mount.log 2>/dev/null || true)"
+		fi
+	else
+		log_msg "initramfs: root ${root_spec} not found, trying fallback"
+	fi
+fi
 
 if [ -n "${debian_url}" ]; then
 	log_msg "initramfs: fetching Debian rootfs from ${debian_url}"
@@ -619,45 +704,8 @@ if [ -n "${debian_url}" ]; then
 		fi
 
 		if [ "${mnt_ok}" -eq 1 ]; then
-			target_init=""
-			if [ -x /mnt/init ]; then
-				target_init="/init"
-			elif [ -x /mnt/sbin/init ]; then
-				target_init="/sbin/init"
-			fi
-
-			if [ -n "${target_init}" ]; then
-				rm -f /run/.pre_switch_root
-				log_msg "initramfs: switching root to Debian /mnt ${target_init}"
-				dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
-				mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run
-				mount --move /run /mnt/run 2>/dev/null || true
-				mount --move /proc /mnt/proc 2>/dev/null || true
-				mount --move /sys /mnt/sys 2>/dev/null || true
-				mount --move /dev /mnt/dev 2>/dev/null || true
-				if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/kmsg ]; then
-					exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/kmsg 2>&1 || true
-				elif [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
-					exec switch_root /mnt "${target_init}" </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
-				elif [ -c /mnt/dev/tty0 ]; then
-					exec switch_root /mnt "${target_init}" </mnt/dev/tty0 >/mnt/dev/tty0 2>&1 || true
-				else
-					exec switch_root /mnt "${target_init}" || true
-				fi
-				log_msg "initramfs: switch_root failed; trying chroot /mnt /sbin/init"
-				if [ -c /mnt/dev/ttyGS0 ] && [ -c /mnt/dev/tty0 ]; then
-					exec chroot /mnt /bin/sh -c 'exec /sbin/init' </mnt/dev/ttyGS0 >/mnt/dev/tty0 2>&1 || true
-				else
-					exec chroot /mnt /bin/sh -c 'exec /sbin/init' || true
-				fi
-				mount --move /mnt/run /run 2>/dev/null || true
-				mount --move /mnt/proc /proc 2>/dev/null || true
-				mount --move /mnt/sys /sys 2>/dev/null || true
-				mount --move /mnt/dev /dev 2>/dev/null || true
-				log_msg "initramfs: chroot /sbin/init failed"
-			else
-				log_msg "initramfs: /mnt mounted but neither /mnt/init nor /mnt/sbin/init is executable"
-			fi
+			switch_to_mnt || log_msg "initramfs: switch_to_mnt failed on loopback"
+			umount /mnt 2>/dev/null || true
 		else
 			log_msg "initramfs: failed to mount /debian.img: $(cat /run/pstore/debian-mount.log 2>/dev/null || true)"
 		fi

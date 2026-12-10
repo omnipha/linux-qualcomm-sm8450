@@ -223,19 +223,55 @@ def flash_partition_verified(src_path: str, dev_path: str, expected_sha: str, si
         )
 
 
+def extract_boot_v4_parts(path: str, out_dir: str) -> list[str]:
+    written: list[str] = []
+    with open(path, "rb") as f:
+        hdr = f.read(1584)
+        k_sz, r_sz, _os, _hsz, _r0, _r1, _r2, _r3, _ver = struct.unpack("<9I", hdr[8:44])
+        f.seek(4096)
+        img = f.read(k_sz)
+        f.seek(4096 + align_up(k_sz))
+        ram = f.read(r_sz)
+    for name, blob in (("Image", img), ("initramfs.cpio.lz4", ram)):
+        if blob:
+            p = os.path.join(out_dir, name)
+            open(p, "wb").write(blob)
+            written.append(name)
+    return written
+
+
+def extract_vendor_boot_v4_dtb(path: str, out_dir: str) -> str | None:
+    with open(path, "rb") as f:
+        hdr = f.read(VENDOR_BOOT_V4.size)
+        fields = VENDOR_BOOT_V4.unpack(hdr)
+        page_size, vramdisk_sz, dtb_sz = fields[2], fields[5], fields[10]
+        dtb_off = align_up(VENDOR_BOOT_V4.size, page_size) + align_up(vramdisk_sz, page_size)
+        f.seek(dtb_off)
+        dtb = f.read(dtb_sz)
+    if dtb:
+        name = "sm8450-realme-gt2pro.dtb"
+        open(os.path.join(out_dir, name), "wb").write(dtb)
+        return name
+    return None
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--boot", help="Path or HTTP(S) URL to boot.img (v4)")
     p.add_argument("--vendor-boot", help="Path or HTTP(S) URL to vendor_boot.img (v4)")
+    p.add_argument("--modules-tar", help="Optional path or HTTP(S) URL to modules.tar.gz for /lib/modules")
     p.add_argument("--sha256sums", help="Path or HTTP(S) URL to SHA256SUMS manifest")
     p.add_argument("--boot-sha256", help="Expected SHA-256 hex digest of boot.img")
     p.add_argument("--vendor-boot-sha256", help="Expected SHA-256 hex digest of vendor_boot.img")
+    p.add_argument("--modules-sha256", help="Expected SHA-256 hex digest of modules.tar.gz")
     p.add_argument("--slot", default=active_slot_from_cmdline(), choices=["a", "b"],
                    help="Target slot (default: active slot from cmdline)")
     p.add_argument("--allow-slot-b", action="store_true",
                    help="Allow writing slot b (blocked by default; mb009 slot b is unbootable:yes mixed A15)")
-    p.add_argument("--backup-dir", default="/run/gt2pro-ota-backup",
-                   help="Directory for pre-flash partition backup (default: /run/gt2pro-ota-backup)")
+    p.add_argument("--backup-dir", default=None,
+                   help="Directory for pre-flash partition backup (default: /boot/backup if writable, else /run/gt2pro-ota-backup)")
+    p.add_argument("--boot-dir", default="/boot",
+                   help="Persistent /boot directory to update with Image, initramfs, DTB, and images (default: /boot)")
     p.add_argument("--work-dir", default="/run/gt2pro-ota-work",
                    help="Temporary staging directory (default: /run/gt2pro-ota-work)")
     p.add_argument("--dry-run", action="store_true",
@@ -295,18 +331,65 @@ def main() -> int:
             print(f"[VERIFIED] {part} -> {dev} ({part_cap}B): image={img_sz}B sha256={got}")
             targets.append((part, dev, staged, got, img_sz, part_cap))
 
+        modules_staged = None
+        if args.modules_tar:
+            exp = expected_hash(args.modules_sha256, args.modules_tar, "modules.tar.gz", sums)
+            modules_staged = os.path.join(args.work_dir, "modules.tar.gz")
+            got = fetch_to_file(args.modules_tar, modules_staged)
+            if got != exp:
+                raise RuntimeError(f"modules.tar.gz SHA-256 mismatch: expected {exp}, got {got}")
+            print(f"[VERIFIED] modules.tar.gz -> sha256={got}")
+
         if args.dry_run:
             print("OTA_DRY_RUN_OK")
             return 0
 
+        backup_dir = args.backup_dir
+        if not backup_dir:
+            if os.path.isdir(args.boot_dir) and os.access(args.boot_dir, os.W_OK):
+                backup_dir = os.path.join(args.boot_dir, "backup")
+            else:
+                backup_dir = "/run/gt2pro-ota-backup"
+
         for part, dev, _staged, _got, img_sz, part_cap in targets:
             bkp_sz = min(part_cap, max(img_sz, 32 * 1024 * 1024))
-            bkp_sha = backup_partition(dev, part, args.backup_dir, bkp_sz)
-            print(f"[BACKUP]   {part} ({bkp_sz}B) -> {args.backup_dir}/{part}.img sha256={bkp_sha}")
+            bkp_sha = backup_partition(dev, part, backup_dir, bkp_sz)
+            print(f"[BACKUP]   {part} ({bkp_sz}B) -> {backup_dir}/{part}.img sha256={bkp_sha}")
 
         for part, dev, staged, got, img_sz, _part_cap in targets:
             flash_partition_verified(staged, dev, got, img_sz)
             print(f"[FLASHED]  {part} ({dev}) verified readback sha256={got}")
+
+        if os.path.isdir(args.boot_dir) and os.access(args.boot_dir, os.W_OK):
+            boot_files: list[str] = []
+            for part, _dev, staged, _got, _sz, _cap in targets:
+                if part.startswith("boot_"):
+                    shutil.copy2(staged, os.path.join(args.boot_dir, "boot.img"))
+                    boot_files.append("boot.img")
+                    boot_files.extend(extract_boot_v4_parts(staged, args.boot_dir))
+                elif part.startswith("vendor_boot_"):
+                    shutil.copy2(staged, os.path.join(args.boot_dir, "vendor_boot.img"))
+                    boot_files.append("vendor_boot.img")
+                    dtb_name = extract_vendor_boot_v4_dtb(staged, args.boot_dir)
+                    if dtb_name:
+                        boot_files.append(dtb_name)
+            sums_out = []
+            for fname in sorted(set(os.listdir(args.boot_dir))):
+                fpath = os.path.join(args.boot_dir, fname)
+                if os.path.isfile(fpath) and fname != "SHA256SUMS":
+                    h = hashlib.sha256(open(fpath, "rb").read()).hexdigest()
+                    sums_out.append(f"{h}  {fname}\n")
+            if sums_out:
+                open(os.path.join(args.boot_dir, "SHA256SUMS"), "w", encoding="utf-8").writelines(sums_out)
+            print(f"[BOOT_DIR] updated {args.boot_dir}: {', '.join(boot_files)}")
+
+        if modules_staged and os.path.isdir("/lib/modules") and os.access("/lib/modules", os.W_OK):
+            subprocess.run(["tar", "-C", "/lib/modules", "-xzf", modules_staged], check=True)
+            kvers = [d for d in os.listdir("/lib/modules") if os.path.isdir(os.path.join("/lib/modules", d))]
+            if os.path.exists("/usr/sbin/depmod") or shutil.which("depmod"):
+                for kv in kvers:
+                    subprocess.run(["depmod", "-a", kv], check=False)
+            print(f"[MODULES]  installed into /lib/modules ({', '.join(sorted(kvers))})")
 
         os.sync()
     except (OSError, RuntimeError, ValueError) as exc:
