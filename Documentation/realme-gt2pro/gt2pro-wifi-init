@@ -24,6 +24,7 @@ done
 
 rfkill unblock wifi >>"${LOG}" 2>&1 || true
 ip link set "${iface}" up >>"${LOG}" 2>&1 || true
+iw dev "${iface}" set power_save off >>"${LOG}" 2>&1 || true
 
 i=0
 while [ "$i" -lt 6 ]; do

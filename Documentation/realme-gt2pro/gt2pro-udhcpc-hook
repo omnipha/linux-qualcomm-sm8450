@@ -9,9 +9,11 @@ case "${1:-}" in
 	bound|renew)
 		ip addr flush dev "${interface}" scope global 2>/dev/null || true
 		ip addr add "${ip}/${mask}" dev "${interface}"
+		iw dev "${interface}" set power_save off 2>/dev/null || true
 		if [ -n "${router:-}" ]; then
 			for r in ${router}; do
 				ip route replace default via "${r}" dev "${interface}" metric 600 2>/dev/null || true
+				ping -c 1 -W 2 -I "${interface}" "${r}" >/dev/null 2>&1 || true
 			done
 		fi
 		if [ -n "${dns:-}" ]; then
