@@ -5054,23 +5054,16 @@ static int camss_parse_endpoint_node(struct device *dev,
 	if (ret)
 		return ret;
 
-	/*
-	 * Most SoCs support both D-PHY and C-PHY standards, but currently only
-	 * D-PHY streaming is implemented in the driver. Allow C-PHY endpoints
-	 * to be parsed so sensor subdevices can still bind at probe time.
-	 */
 	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY &&
 	    vep.bus_type != V4L2_MBUS_CSI2_CPHY) {
 		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
 		return -EINVAL;
 	}
-	if (vep.bus_type == V4L2_MBUS_CSI2_CPHY)
-		dev_warn(dev, "CSI2 C-PHY streaming on port %u is not yet supported\n",
-			 vep.base.port);
 
 	csd->interface.csiphy_id = vep.base.port;
 
 	mipi_csi2 = &vep.bus.mipi_csi2;
+	lncfg->is_cphy = (vep.bus_type == V4L2_MBUS_CSI2_CPHY);
 	lncfg->clk.pos = mipi_csi2->clock_lane;
 	lncfg->clk.pol = mipi_csi2->lane_polarities[0];
 	lncfg->num_data = mipi_csi2->num_data_lanes;
