@@ -5,10 +5,10 @@ Measured status for the `realme GT 2 Pro` test unit (`mb009`, `RMX3300` CN hardw
 ## Verified Baseline
 
 - **Date measured:** `2026-12-10`
-- **Repository commit:** `39b208262` (`omnipha/linux-qualcomm-sm8450`, `main`)
-- **Running kernel:** `7.3.0-g39b208262cee #1 SMP PREEMPT Sun Dec 06 10:52:05 UTC 2026 aarch64` (Clang 21.1.8 / LLD 21.1.8)
+- **Repository commit:** `312611530` (`omnipha/linux-qualcomm-sm8450`, `main`)
+- **Running kernel:** `7.3.0-g312611530206 #1 SMP PREEMPT Sun Dec 06 10:52:05 UTC 2026 aarch64` (Clang 21.1.8 / LLD 21.1.8)
 - **Flashed images (slot `a`, verified readback SHA-256):**
-  - `boot_a` (`out/dist/boot.img`, `24,162,304` B): `afd8964d106c5d9ca0e40ea8e8b1941a4bceaabd1b14182613b08fcf7a29799c`
+  - `boot_a` (`out/dist/boot.img`, `24,162,304` B): `56760d0a6bb0256827c6aaa1bb6626e37ec902a985dd8685ebb2911f79955952`
   - `vendor_boot_a` (`out/dist/vendor_boot.img`, `14,602,240` B): `378647f7465f9eb3edcbec54519f23676dcc7b2eb16a56362d65bc48f785ae3e`
 - **Userspace (`PARTLABEL=linux` on `/dev/sda15`, `207.8G` `ext4`):**
   - `Debian GNU/Linux forky/sid` (`aarch64`), `0` failed systemd units (`systemctl --failed`).
@@ -17,7 +17,7 @@ Measured status for the `realme GT 2 Pro` test unit (`mb009`, `RMX3300` CN hardw
     - `keel` `0.59.0-1omnipha7` (`/usr/bin/keel`)
     - `rudder` `0.59.0-1omnipha8` (`/usr/bin/rudder --allow-replacement`, `omnipha/rudder` `673aff6`)
 
-## Subsystem Matrix (`mb009`, `7.3.0-g39b208262cee`)
+## Subsystem Matrix (`mb009`, `7.3.0-g312611530206`)
 
 | Subsystem | Status | Observed Evidence on `mb009` |
 |---|---|---|
@@ -27,7 +27,7 @@ Measured status for the `realme GT 2 Pro` test unit (`mb009`, `RMX3300` CN hardw
 | GPU (`3d00000.gpu` / Adreno 730) | Working | `renderD128` active; `3d6a000.gmu` loads `qcom/a730_sqe.fw` and `qcom/gmu_gen70000.bin` (`GMU v4.0.5`) after rootfs mount |
 | Touchscreen & Keys | Working | `event0` (`pmic_pwrkey`), `event1` (`pmic_resin`), `event2` (`Synaptics TCM Oncell Touchscreen`), `event3` (`gpio-keys`), `event4` (`qcom-hv-haptics`) |
 | WLAN (`ath11k_pci` / WCN6855) | Working | `gt2pro-wifi-init.service` active; `wlp1s0` up with deterministic MAC provisioning |
-| Bluetooth (`hci_uart` / WCN6855) | Working (HFP/RFCOMM absent) | `gt2pro-bt-init.service` active; `hci0` `UP RUNNING` (`HCI 5.3`); `bluetoothd` logs `RFCOMM` `Protocol not supported (93)` |
+| Bluetooth (`hci_uart` / WCN6855, RFCOMM/BNEP/HIDP) | Working | `gt2pro-bt-init.service` active; `hci0` `UP RUNNING` (`HCI 5.3`, `Class 0x6c0000`); `rfcomm`, `bnep`, `hidp`, `uhid` modules active; `rfcomm listen` succeeds; `bluetoothd` logs 0 protocol 93/BNEP errors |
 | Flash LEDs & Battery (`qcom-battmgr`) | Working | `/sys/class/leds/{amber:flash,white:flash}` and `qcom-battmgr-{bat,usb,wls}` present |
 | Cameras (`camcc-sm8450`, `i2c-qcom-cci`, `qcom-camss`, `at24`, `ak7375`) | Partial (sensors, EEPROMs, AK7377 VCM working; BU63169 OIS blocked) | `/dev/media0`, `/dev/video0..16`, `/dev/v4l-subdev0..32`; sensors `imx766 7-0010` (`msm_csiphy1`), `s5kjn1 8-0010` (`msm_csiphy3`), `gc02m1 9-0037` (`msm_csiphy5`), `imx615 10-0010` (`msm_csiphy4`), EEPROMs `at24 7-0050` (`24c128`), `8-0050` (`24c256`), `9-0052` (`24c64`), `10-0054` (`24c64`), and rear main VCM `ak7375 7-000c` (`asahi-kasei,ak7377`, `/dev/v4l-subdev32`, `focus_absolute 0..4095`, `pm8010i_l6` `2.8V`, I²C readback `0x1230` at `291`) probe `0` |
 
