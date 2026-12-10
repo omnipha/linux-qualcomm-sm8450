@@ -442,6 +442,8 @@ def patch_interconnects(dts: str) -> str:
         ("/soc/interconnect@16c0000", "qcom,sm8450-pcie-anoc"),
         ("/soc/interconnect@1740000", "qcom,sm8450-mmss-noc"),
         ("/soc/interconnect@19100000", "qcom,sm8450-gem-noc"),
+        ("/soc/interconnect@320C0000", "qcom,sm8450-nsp-noc"),
+        ("/soc/interconnect@3c40000", "qcom,sm8450-lpass-ag-noc"),
     ]
     for path, compat in nocs:
         def _upd(blk: str, c=compat) -> str:
@@ -1316,12 +1318,13 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tclock-names = "xo";
 \t\t\tpower-domains = <0x572 0 0x572 10>;
 \t\t\tpower-domain-names = "cx", "mxc";
+\t\t\tinterconnects = <0x49 0x01 0x00 0x43 0x01 0x00>;
 \t\t\tmemory-region = <0x48>;
 \t\t\tqcom,qmp = <0x41>;
 \t\t\tqcom,smem-states = <0x4b 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/cdsp.mdt";
-\t\t\tstatus = "disabled";
+\t\t\tstatus = "okay";
 \t\t\tphandle = <0xa5>;
 
 \t\t\tglink-edge {
