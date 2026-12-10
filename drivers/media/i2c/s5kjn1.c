@@ -730,10 +730,10 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
 			},
 			[S5KJN1_MCLK_19_2MHZ] = {
 				.exck_freq = 0x1333,
-				.vt_pre_pll_div = 0x0004,
-				.vt_pll_mpy = 0x00af,
-				.op_pre_pll_div = 0x0008,
-				.op_pll_mpy = 0x016d,
+				.vt_pre_pll_div = 0x0003,
+				.vt_pll_mpy = 0x0083,
+				.op_pre_pll_div = 0x0003,
+				.op_pll_mpy = 0x0089,
 			},
 		},
 	},
@@ -758,10 +758,10 @@ static const struct s5kjn1_mode s5kjn1_supported_modes[] = {
 			},
 			[S5KJN1_MCLK_19_2MHZ] = {
 				.exck_freq = 0x1333,
-				.vt_pre_pll_div = 0x0004,
-				.vt_pll_mpy = 0x00af,
-				.op_pre_pll_div = 0x0004,
-				.op_pll_mpy = 0x0091,
+				.vt_pre_pll_div = 0x0003,
+				.vt_pll_mpy = 0x0083,
+				.op_pre_pll_div = 0x0003,
+				.op_pll_mpy = 0x006d,
 			},
 		},
 	},
@@ -978,9 +978,6 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
 		ret = s5kjn1_write_pll_regs(s5kjn1);
 	if (ret)
 		goto error;
-	if (s5kjn1->mclk_idx == S5KJN1_MCLK_19_2MHZ)
-		dev_warn_once(s5kjn1->dev,
-			      "19.2 MHz MCLK PLL register settings are unverified on hardware\n");
 
 	ret = __v4l2_ctrl_handler_setup(s5kjn1->sd.ctrl_handler);
 
