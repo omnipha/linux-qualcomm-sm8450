@@ -1666,6 +1666,59 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t};"""
     dts = replace_node(dts, "/soc/remoteproc-cdsp@32300000", cdsp_ml)
 
+    slpi_ml = """\t\tremoteproc-slpi@02400000 {
+\t\t\tcompatible = "qcom,sm8450-slpi-pas";
+\t\t\treg = <0x2400000 0x4000>;
+\t\t\tinterrupts-extended = <0x3d 0x09 0x01 0x4d 0x00 0x01 0x4d 0x01 0x01 0x4d 0x02 0x01 0x4d 0x03 0x01>;
+\t\t\tinterrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+\t\t\tclocks = <0x1f 0x00>;
+\t\t\tclock-names = "xo";
+\t\t\tpower-domains = <0x572 4 0x572 5>;
+\t\t\tpower-domain-names = "lcx", "lmx";
+\t\t\tmemory-region = <0x4c>;
+\t\t\tqcom,qmp = <0x41>;
+\t\t\tqcom,smem-states = <0x4e 0x00>;
+\t\t\tqcom,smem-state-names = "stop";
+\t\t\tfirmware-name = "qcom/sm8450/slpi.mdt";
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x51>;
+
+\t\t\tglink-edge {
+\t\t\t\tinterrupts-extended = <0x47 0x04 0x00 0x01>;
+\t\t\t\tmboxes = <0x47 0x04 0x00>;
+\t\t\t\tlabel = "slpi";
+\t\t\t\tqcom,remote-pid = <0x03>;
+
+\t\t\t\tfastrpc {
+\t\t\t\t\tcompatible = "qcom,fastrpc";
+\t\t\t\t\tqcom,glink-channels = "fastrpcglink-apps-dsp";
+\t\t\t\t\tlabel = "sdsp";
+\t\t\t\t\tqcom,non-secure-domain;
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tcompute-cb@1 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <1>;
+\t\t\t\t\t\tiommus = <0x96 0x0541 0x0>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@2 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <2>;
+\t\t\t\t\t\tiommus = <0x96 0x0542 0x0>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@3 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <3>;
+\t\t\t\t\t\tiommus = <0x96 0x0543 0x0>;
+\t\t\t\t\t};
+\t\t\t\t};
+\t\t\t};
+\t\t};"""
+    dts = replace_node(dts, "/soc/remoteproc-slpi@02400000", slpi_ml)
+
     pmic_glink_ml = """\t\tqcom,pmic_glink {
 \t\t\tcompatible = "qcom,sm8450-pmic-glink", "qcom,pmic-glink";
 \t\t\t#address-cells = <1>;

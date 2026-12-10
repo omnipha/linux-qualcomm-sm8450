@@ -109,7 +109,7 @@ def main():
             "snd_q6apm", "q6apm_lpass_dais", "q6apm_dai",
             "snd_soc_lpass_va_macro", "snd_soc_lpass_rx_macro", "snd_soc_lpass_tx_macro",
             "soundwire_qcom", "snd_soc_wcd938x_sdw", "snd_soc_wcd938x",
-            "snd_soc_sc8280xp",
+            "snd_soc_sc8280xp", "fastrpc",
         ], check=False)
         print("ADSP_POWER_READY")
     finally:
