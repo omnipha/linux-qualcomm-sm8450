@@ -1294,6 +1294,15 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\tlabel = "lpass";
 \t\t\t\tqcom,remote-pid = <0x02>;
 \t\t\t\tphandle = <0x312>;
+
+\t\t\t\tqcom,gpr {
+\t\t\t\t\tstatus = "disabled";
+\t\t\t\t\tphandle = <0x56b>;
+
+\t\t\t\t\tq6prm {
+\t\t\t\t\t\tphandle = <0x56c>;
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};"""
     dts = replace_node(dts, "/soc/remoteproc-adsp@03000000", adsp_ml)
@@ -1320,6 +1329,14 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\tmboxes = <0x47 0x06 0x00>;
 \t\t\t\tlabel = "cdsp";
 \t\t\t\tqcom,remote-pid = <0x05>;
+
+\t\t\t\tqcom,msm_cdsprm_rpmsg {
+\t\t\t\t\tstatus = "disabled";
+
+\t\t\t\t\tqcom,msm_cdsp_rm {
+\t\t\t\t\t\tphandle = <0x313>;
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};"""
     dts = replace_node(dts, "/soc/remoteproc-cdsp@32300000", cdsp_ml)
