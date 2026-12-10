@@ -15,6 +15,7 @@
 #include <media/v4l2-fwnode.h>
 
 #define S5KJN1_LINK_FREQ_700MHZ		(700ULL * HZ_PER_MHZ)
+#define S5KJN1_MCLK_FREQ_19_2MHZ	(19200 * HZ_PER_KHZ)
 #define S5KJN1_MCLK_FREQ_24MHZ		(24 * HZ_PER_MHZ)
 #define S5KJN1_DATA_LANES		4
 
@@ -93,6 +94,7 @@ struct s5kjn1 {
 	struct device *dev;
 	struct regmap *regmap;
 	struct clk *mclk;
+	unsigned long mclk_freq;
 	struct gpio_desc *reset_gpio;
 	struct regulator *afvdd;	/* Autofocus actuator power */
 	struct regulator *vdda;		/* Analog power */
@@ -928,6 +930,9 @@ static int s5kjn1_enable_streams(struct v4l2_subdev *sd,
 			    reg_list->num_regs, &ret);
 	if (ret)
 		goto error;
+	if (s5kjn1->mclk_freq == S5KJN1_MCLK_FREQ_19_2MHZ)
+		dev_warn_once(s5kjn1->dev,
+			      "19.2 MHz MCLK uses 24 MHz PLL register tables; streaming timings unverified\n");
 
 	ret = __v4l2_ctrl_handler_setup(s5kjn1->sd.ctrl_handler);
 
@@ -1311,10 +1316,11 @@ static int s5kjn1_probe(struct i2c_client *client)
 				     "failed to get MCLK clock\n");
 
 	freq = clk_get_rate(s5kjn1->mclk);
-	if (freq != S5KJN1_MCLK_FREQ_24MHZ)
+	if (freq != S5KJN1_MCLK_FREQ_24MHZ && freq != S5KJN1_MCLK_FREQ_19_2MHZ)
 		return dev_err_probe(s5kjn1->dev, -EINVAL,
 				     "MCLK clock frequency %lu is not supported\n",
 				     freq);
+	s5kjn1->mclk_freq = freq;
 
 	ret = s5kjn1_check_hwcfg(s5kjn1);
 	if (ret)
