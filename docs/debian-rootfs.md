@@ -26,6 +26,7 @@ Minimum bring-up package selection on Debian `trixie` (`arm64`, `minbase` varian
 - `ca-certificates`
 - `openssh-server`
 - `systemd-networkd` (alternatively `systemd-sysv` provides `systemd` PID 1 + `systemd-networkd`)
+- `systemd-timesyncd`
 - `python3`
 - `sudo`
 
@@ -49,6 +50,7 @@ python3 -m debian_rootfs \
   --variant minbase \
   --package ca-certificates \
   --package systemd-sysv \
+  --package systemd-timesyncd \
   --package openssh-server \
   --package python3 \
   --package sudo \
@@ -62,7 +64,7 @@ Produces both a rootfs directory/tarball and a raw `ext4` image without mounting
 ```sh
 mkdir -p out/debian-rootfs/staging out/debian-rootfs/root
 mmdebstrap --mode=unshare --arch=arm64 --variant=minbase \
-  --include=ca-certificates,systemd-sysv,openssh-server,python3,sudo \
+  --include=ca-certificates,systemd-sysv,systemd-timesyncd,openssh-server,python3,sudo \
   --customize-hook='chroot "$1" mkdir -p /etc/systemd/network && printf "[Match]\nName=usb0\n\n[Network]\nAddress=172.16.42.1/24\n" > "$1/etc/systemd/network/10-usb0.network" && chroot "$1" systemctl enable systemd-networkd ssh' \
   trixie out/debian-rootfs/debian-rootfs-trixie-arm64.tar.xz http://deb.debian.org/debian
 

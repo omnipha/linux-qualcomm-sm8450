@@ -24,7 +24,7 @@ To upgrade the minimal headless rootfs (`ca-certificates`, `systemd-sysv`, `open
 
 ```sh
 mmdebstrap --mode=unshare --arch=arm64 --variant=minbase \
-  --include=ca-certificates,systemd-sysv,openssh-server,python3,sudo,dbus-user-session,seatd,phosh,phoc,squeekboard,gnome-session-bin,libgl1-mesa-dri,mesa-vulkan-drivers,libegl-mesa0,libgles2,libinput-bin,udev,kbd,fonts-dejavu-core,locales \
+  --include=ca-certificates,systemd-sysv,systemd-timesyncd,openssh-server,python3,sudo,dbus-user-session,seatd,phosh,phoc,squeekboard,gnome-session-bin,libgl1-mesa-dri,mesa-vulkan-drivers,libegl-mesa0,libgles2,libinput-bin,udev,kbd,fonts-dejavu-core,locales \
   trixie out/debian-rootfs/debian-ui-trixie-arm64.tar.xz http://deb.debian.org/debian
 ```
 
