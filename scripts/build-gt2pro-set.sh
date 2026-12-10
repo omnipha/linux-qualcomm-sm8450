@@ -45,6 +45,90 @@ EOF
 		fi
 	fi
 
+	sudo tee "${mnt}/usr/local/sbin/gt2pro-adsp-power.py" >/dev/null <<'EOF'
+#!/usr/bin/env python3
+import fcntl
+import os
+import struct
+import subprocess
+import time
+
+WDT_PATH = "/dev/watchdog0"
+WDIOC_SETTIMEOUT = 0xC0045706
+
+
+def wr(path, val):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(val)
+
+
+def main():
+    if os.path.exists("/sys/class/remoteproc/remoteproc0/state"):
+        with open("/sys/class/remoteproc/remoteproc0/state", encoding="utf-8") as f:
+            if f.read().strip() == "running":
+                return
+
+    subprocess.run(["modprobe", "gunyah_wdt"], check=False)
+    fd = None
+    if os.path.exists(WDT_PATH):
+        fd = os.open(WDT_PATH, os.O_RDWR)
+        t = bytearray(struct.pack("i", 32))
+        fcntl.ioctl(fd, WDIOC_SETTIMEOUT, t)
+
+    try:
+        subprocess.run(["modprobe", "qcom_battmgr"], check=False)
+        subprocess.run(["modprobe", "qcom_q6v5_pas"], check=False)
+
+        # Let ADSP charger_pd + PM8350B APSD finish before resetting HS USB PHY.
+        time.sleep(7.0)
+        if fd is not None:
+            os.write(fd, b"\x00")
+
+        wr("/sys/bus/platform/drivers/dwc3-qcom/unbind", "a600000.usb-ml")
+        wr("/sys/bus/platform/drivers/qcom-snps-hs-femto-v2-phy/unbind", "88e3000.phy-ml")
+        time.sleep(0.5)
+        wr("/sys/bus/platform/drivers/qcom-snps-hs-femto-v2-phy/bind", "88e3000.phy-ml")
+        time.sleep(0.5)
+        if not os.path.exists("/sys/bus/platform/drivers/dwc3-qcom/a600000.usb-ml"):
+            try:
+                wr("/sys/bus/platform/drivers/dwc3-qcom/bind", "a600000.usb-ml")
+            except OSError:
+                pass
+        time.sleep(0.5)
+        subprocess.run(["ip", "addr", "replace", "172.16.42.1/24", "dev", "usb0"], check=False)
+        subprocess.run(["ip", "link", "set", "usb0", "up"], check=False)
+        print("ADSP_POWER_READY")
+    finally:
+        if fd is not None:
+            os.write(fd, b"V")
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    main()
+EOF
+	sudo chmod 0755 "${mnt}/usr/local/sbin/gt2pro-adsp-power.py"
+
+	if [ -d "${mnt}/etc/systemd/system" ]; then
+		sudo tee "${mnt}/etc/systemd/system/gt2pro-adsp-power.service" >/dev/null <<'EOF'
+[Unit]
+Description=realme GT 2 Pro ADSP and PMIC GLINK power supply bring-up
+After=network.target ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gt2pro-adsp-power.py
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-adsp-power.service"
+		sudo mkdir -p "${mnt}/etc/systemd/system/multi-user.target.wants"
+		sudo ln -sf /etc/systemd/system/gt2pro-adsp-power.service \
+			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-adsp-power.service"
+	fi
+
 	if [ -d "${OUT_DIR}/firmware/qcom/sm8450" ]; then
 		sudo mkdir -p "${mnt}/lib/firmware/qcom/sm8450"
 		sudo cp -a "${OUT_DIR}/firmware/qcom/sm8450/." "${mnt}/lib/firmware/qcom/sm8450/"
@@ -114,6 +198,9 @@ if [ -x /usr/local/bin/gt2pro-phoc-start ] && ! grep -q "no_phoc" /proc/cmdline 
 fi
 if [ -x /usr/local/bin/gt2pro-tap-capture-start ]; then
     /usr/local/bin/gt2pro-tap-capture-start >/run/tap-capture-start.log 2>&1 || true
+fi
+if [ -x /usr/local/sbin/gt2pro-adsp-power.py ] && ! grep -q "no_adsp" /proc/cmdline 2>/dev/null; then
+    /usr/local/sbin/gt2pro-adsp-power.py >/run/adsp-power.log 2>&1 &
 fi
 echo "=== shell ready ==="
 while true; do

@@ -1321,7 +1321,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x4b 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/cdsp.mdt";
-\t\t\tstatus = "okay";
+\t\t\tstatus = "disabled";
 \t\t\tphandle = <0xa5>;
 
 \t\t\tglink-edge {
@@ -1340,6 +1340,40 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t};
 \t\t};"""
     dts = replace_node(dts, "/soc/remoteproc-cdsp@32300000", cdsp_ml)
+
+    pmic_glink_ml = """\t\tqcom,pmic_glink {
+\t\t\tcompatible = "qcom,sm8450-pmic-glink", "qcom,pmic-glink";
+\t\t\t#address-cells = <1>;
+\t\t\t#size-cells = <0>;
+
+\t\t\tconnector@0 {
+\t\t\t\tcompatible = "usb-c-connector";
+\t\t\t\treg = <0>;
+\t\t\t\tpower-role = "dual";
+\t\t\t\tdata-role = "dual";
+\t\t\t};
+\t\t};
+
+\t\tqcom,pmic_glink_legacy_stubs {
+\t\t\tstatus = "disabled";
+
+\t\t\tqcom,battery_charger {
+\t\t\t\tstatus = "disabled";
+\t\t\t\tphandle = <0x317>;
+\t\t\t};
+
+\t\t\tqcom,ucsi {
+\t\t\t\tstatus = "disabled";
+\t\t\t\tphandle = <0x318>;
+\t\t\t};
+
+\t\t\tqcom,altmode {
+\t\t\t\tstatus = "disabled";
+\t\t\t\t#altmode-cells = <0x01>;
+\t\t\t\tphandle = <0x319>;
+\t\t\t};
+\t\t};"""
+    dts = replace_node(dts, "/soc/qcom,pmic_glink", pmic_glink_ml)
 
     def _disable(blk: str) -> str:
         return set_prop(blk, "status", '\t\t\tstatus = "disabled";')
@@ -1375,6 +1409,16 @@ def patch_symbols(dts: str) -> str:
                 blk,
                 count=1,
             )
+        blk = blk.replace(
+            '"/soc/qcom,pmic_glink/qcom,battery_charger"',
+            '"/soc/qcom,pmic_glink_legacy_stubs/qcom,battery_charger"',
+        ).replace(
+            '"/soc/qcom,pmic_glink/qcom,ucsi"',
+            '"/soc/qcom,pmic_glink_legacy_stubs/qcom,ucsi"',
+        ).replace(
+            '"/soc/qcom,pmic_glink/qcom,altmode"',
+            '"/soc/qcom,pmic_glink_legacy_stubs/qcom,altmode"',
+        )
         return blk
 
     return replace_node_body(dts, "/__symbols__", _syms)
