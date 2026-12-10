@@ -3,7 +3,7 @@
 This document describes how to build the baseline kernel and device tree from `omnipha_sm8450_defconfig` and how the device owner packages and flashes/boots them via bootloader `fastboot` on an unlocked realme GT 2 Pro (`RMX3300` CN / `RMX3301` global, device `RE547F`).
 
 > [!NOTE]
-> This is a bring-up baseline only. No boot test or hardware measurement has been run from this kernel tree yet; only the build and device-tree compilation are verified here. The owner performs all flashing on the target unit.
+> Boot, USB gadget, display, GPU, touch, WLAN, BT, UFS OTA, and camera sensor bring-up are now measured on `mb009` (`RMX3300` / `RE547F`); see [STATUS.md](STATUS.md) for current verified results and remaining gaps. The owner / operator performs flashing on the target unit within the slot-`a` allowlist.
 
 ## 1. Prerequisites
 

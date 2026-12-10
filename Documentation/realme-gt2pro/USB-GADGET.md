@@ -3,7 +3,7 @@
 This document describes the USB-C composite gadget path (`ttyGS0` serial console + `usb0` Ethernet over RNDIS/ECM) for initial bring-up on the realme GT 2 Pro (`RMX3300` / `RMX3301`, device `RE547F`).
 
 > [!NOTE]
-> The kernel configuration, device tree, and initramfs scripts below are prepared and build-verified in source, but have **not yet been booted or measured on hardware**.
+> The USB-C composite gadget path (`ttyGS0` + `usb0` `172.16.42.1/24` + SSH) is verified live on `mb009` (`RMX3300` / `RE547F`); see [STATUS.md](STATUS.md) for current measured hardware status.
 
 ## 1. End-to-End Kernel and Device-Tree Wiring
 

@@ -16,7 +16,7 @@ Checked against `omnipha/deck`, `omnipha/keel`, `omnipha/rudder` on GitHub (`mai
 | Wayland Compositor | `omnipha/keel` (`ac00b88`) | phoc `v0.59.0` | `keel` |
 | On-Screen Keyboard | `omnipha/rudder` (`082f617`) | stevia `v0.59.0` | `rudder`, `rudder-common`, `rudder-uim` |
 
-**Rule:** install `deck`, `keel`, `rudder` only. Do not install Debian `phosh`, `phoc`, `squeekboard` (the forks `Conflicts` with them). Device measured 2026-12-10: still runs pre-rename builds of the forks (`phosh`/`phoc`/`phosh-osk-stevia` `0.59.0`); replacing them with the renamed `deck`/`keel`/`rudder` debs is open.
+**Rule:** install `deck`, `keel`, `rudder` only. Do not install Debian `phosh`, `phoc`, `squeekboard` (the forks `Conflicts` with them). Device (`mb009`) measured `2026-12-10` on `7.3.0-g8b48ba391f77`: runs `deck` `0.59.0-1omnipha8`, `keel` `0.59.0-1omnipha7`, and `rudder` `0.59.0-1omnipha8` (`673aff6`) under `deck.service` as `user` (`uid 1000`); historical sections `§6`–`§10` below keep the original package names observed during earlier pre-rename test runs.
 
 ---
 
