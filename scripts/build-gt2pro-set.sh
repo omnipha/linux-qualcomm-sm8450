@@ -157,6 +157,14 @@ def wr(path, val):
 
 
 def main():
+    if not any(
+        os.path.exists(f"/proc/device-tree/soc/{node}/status")
+        and open(f"/proc/device-tree/soc/{node}/status", "rb").read().rstrip(b"\x00") == b"okay"
+        for node in ("remoteproc-adsp@03000000", "remoteproc-cdsp@32300000", "remoteproc-slpi@02400000")
+    ):
+        print("ADSP_REMOTEPROC_DISABLED")
+        return
+
     if os.path.exists("/sys/class/remoteproc/remoteproc0/state"):
         with open("/sys/class/remoteproc/remoteproc0/state", encoding="utf-8") as f:
             if f.read().strip() == "running":
@@ -230,8 +238,7 @@ WantedBy=multi-user.target
 EOF
 		sudo chmod 0644 "${mnt}/etc/systemd/system/gt2pro-adsp-power.service"
 		sudo mkdir -p "${mnt}/etc/systemd/system/multi-user.target.wants"
-		sudo ln -sf /etc/systemd/system/gt2pro-adsp-power.service \
-			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-adsp-power.service"
+		sudo rm -f "${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-adsp-power.service"
 	fi
 
 	if [ -d "${OUT_DIR}/firmware/qcom" ]; then
@@ -372,9 +379,6 @@ if [ -x /usr/local/bin/gt2pro-phoc-start ] && ! grep -q "no_phoc" /proc/cmdline 
 fi
 if [ -x /usr/local/bin/gt2pro-tap-capture-start ]; then
     /usr/local/bin/gt2pro-tap-capture-start >/run/tap-capture-start.log 2>&1 || true
-fi
-if [ -x /usr/local/sbin/gt2pro-adsp-power.py ] && ! grep -q "no_adsp" /proc/cmdline 2>/dev/null; then
-    /usr/local/sbin/gt2pro-adsp-power.py >/run/adsp-power.log 2>&1 &
 fi
 echo "=== shell ready ==="
 while true; do

@@ -1817,7 +1817,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x46 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/adsp.mdt";
-\t\t\tstatus = "okay";
+\t\t\tstatus = "disabled";
 \t\t\tphandle = <0xa9>;
 
 \t\t\tglink-edge {
@@ -1894,7 +1894,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x4b 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/cdsp.mdt";
-\t\t\tstatus = "okay";
+\t\t\tstatus = "disabled";
 \t\t\tphandle = <0xa5>;
 
 \t\t\tglink-edge {
@@ -1928,7 +1928,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x4e 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/slpi.mdt";
-\t\t\tstatus = "okay";
+\t\t\tstatus = "disabled";
 \t\t\tphandle = <0x51>;
 
 \t\t\tglink-edge {

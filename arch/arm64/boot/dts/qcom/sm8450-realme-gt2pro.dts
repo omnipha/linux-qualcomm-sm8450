@@ -920,12 +920,12 @@
 
 &remoteproc_adsp {
 	firmware-name = "qcom/sm8450/adsp.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &remoteproc_cdsp {
 	firmware-name = "qcom/sm8450/cdsp.mdt";
-	status = "okay";
+	status = "disabled";
 };
 
 &uart7 {

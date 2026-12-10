@@ -26,7 +26,7 @@ Kernel source tree for the Qualcomm Snapdragon 8 Gen 1 platform (`SM8450`, Qualc
 ## Device access
 
 - The realme GT 2 Pro test unit runs Android 12 with USB debugging; adb is authorized to the VMWARE007 host.
-- No flashing and no reboot without an approved recovery path; fastboot is reachable, so recovery via `fastboot flash boot` exists.
+- Flashing `boot`/`vendor_boot` (slot a) and rebooting are free; recovery via `fastboot flash boot` exists.
 
 ## Contributing
 
