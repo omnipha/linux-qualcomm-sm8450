@@ -645,10 +645,10 @@ static int gs_open(struct tty_struct *tty, struct file *file)
 	}
 
 	/* already open?  Great. */
+	tty->driver_data = port;
 	if (port->port.count++)
 		goto exit_unlock_port;
 
-	tty->driver_data = port;
 	port->port.tty = tty;
 
 	/* if connected, start the I/O stream */
@@ -690,10 +690,29 @@ static int gs_close_flush_done(struct gs_port *p)
 	return cond;
 }
 
+static void gs_finish_close(struct gs_port *port, struct gserial *gser)
+{
+	/* Iff we're disconnected, there can be no I/O in flight so it's
+	 * ok to free the circular buffer; else just scrub it.  And don't
+	 * let the push async work fire again until we're re-opened.
+	 */
+	if (gser == NULL)
+		kfifo_free(&port->port_write_buf);
+	else
+		kfifo_reset(&port->port_write_buf);
+
+	port->start_delayed = false;
+	port->port.count = 0;
+	port->port.tty = NULL;
+}
+
 static void gs_close(struct tty_struct *tty, struct file *file)
 {
 	struct gs_port *port = tty->driver_data;
 	struct gserial	*gser;
+
+	if (!port || tty_hung_up_p(file))
+		return;
 
 	spin_lock_irq(&port->port_lock);
 
@@ -712,34 +731,44 @@ raced_with_open:
 	if (gser && !port->suspended && gser->disconnect)
 		gser->disconnect(gser);
 
-	/* wait for circular write buffer to drain, disconnect, or at
-	 * most GS_CLOSE_TIMEOUT seconds; then discard the rest
+	/* wait for circular write buffer to drain while making progress,
+	 * on disconnect, or at most GS_CLOSE_TIMEOUT seconds; then discard
+	 * the rest. Do not block O_NONBLOCK opens (such as /dev/console).
 	 */
-	if (kfifo_len(&port->port_write_buf) > 0 && gser) {
-		spin_unlock_irq(&port->port_lock);
-		wait_event_interruptible_timeout(port->drain_wait,
-					gs_close_flush_done(port),
-					GS_CLOSE_TIMEOUT * HZ);
-		spin_lock_irq(&port->port_lock);
+	if (!(file && (file->f_flags & O_NONBLOCK)) &&
+	    kfifo_len(&port->port_write_buf) > 0 && gser) {
+		unsigned long deadline = jiffies + GS_CLOSE_TIMEOUT * HZ;
+		unsigned int prev_len = kfifo_len(&port->port_write_buf);
 
-		if (port->port.count != 1)
-			goto raced_with_open;
+		while (time_before(jiffies, deadline)) {
+			unsigned long step = min_t(unsigned long,
+						   msecs_to_jiffies(250),
+						   deadline - jiffies);
+			unsigned int cur_len;
 
-		gser = port->port_usb;
+			spin_unlock_irq(&port->port_lock);
+			wait_event_interruptible_timeout(port->drain_wait,
+						gs_close_flush_done(port),
+						step);
+			spin_lock_irq(&port->port_lock);
+
+			if (port->port.count != 1)
+				goto raced_with_open;
+
+			gser = port->port_usb;
+			cur_len = kfifo_len(&port->port_write_buf);
+			if (!gser || !cur_len || signal_pending(current))
+				break;
+
+			/* Stop waiting if the USB host is not draining TX. */
+			if (cur_len >= prev_len)
+				break;
+
+			prev_len = cur_len;
+		}
 	}
 
-	/* Iff we're disconnected, there can be no I/O in flight so it's
-	 * ok to free the circular buffer; else just scrub it.  And don't
-	 * let the push async work fire again until we're re-opened.
-	 */
-	if (gser == NULL)
-		kfifo_free(&port->port_write_buf);
-	else
-		kfifo_reset(&port->port_write_buf);
-
-	port->start_delayed = false;
-	port->port.count = 0;
-	port->port.tty = NULL;
+	gs_finish_close(port, gser);
 
 	pr_debug("gs_close: ttyGS%d (%p,%p) done!\n",
 			port->port_num, tty, file);
@@ -747,6 +776,32 @@ raced_with_open:
 	wake_up(&port->close_wait);
 exit:
 	spin_unlock_irq(&port->port_lock);
+}
+
+static void gs_hangup(struct tty_struct *tty)
+{
+	struct gs_port *port = tty->driver_data;
+	struct gserial *gser;
+	unsigned long flags;
+
+	if (!port)
+		return;
+
+	spin_lock_irqsave(&port->port_lock, flags);
+	if (port->port.count <= 0) {
+		spin_unlock_irqrestore(&port->port_lock, flags);
+		return;
+	}
+
+	gser = port->port_usb;
+	if (gser && !port->suspended && gser->disconnect)
+		gser->disconnect(gser);
+
+	gs_finish_close(port, gser);
+
+	wake_up_interruptible(&port->drain_wait);
+	wake_up(&port->close_wait);
+	spin_unlock_irqrestore(&port->port_lock, flags);
 }
 
 static ssize_t gs_write(struct tty_struct *tty, const u8 *buf, size_t count)
@@ -911,6 +966,7 @@ static int gs_get_icount(struct tty_struct *tty,
 static const struct tty_operations gs_tty_ops = {
 	.open =			gs_open,
 	.close =		gs_close,
+	.hangup =		gs_hangup,
 	.write =		gs_write,
 	.put_char =		gs_put_char,
 	.flush_chars =		gs_flush_chars,
