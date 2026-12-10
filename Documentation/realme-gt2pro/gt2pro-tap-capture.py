@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-3-Clause
-"""Self-recording evdev + Phosh/Phoc tap capture daemon for realme GT 2 Pro.
+"""Self-recording evdev + Deck/Keel tap capture daemon for realme GT 2 Pro.
 
 Reads /dev/input/event* (Synaptics TCM Oncell Touchscreen) WITHOUT EVIOCGRAB so
-phoc/libinput continues to receive all events undisturbed. Logs every raw evdev
+keel/libinput continues to receive all events undisturbed. Logs every raw evdev
 event to human-readable (.log) and JSON-lines (.jsonl) transcripts, maps
 subpixel ABS_MT coordinates onto the 1080x2412 panel, captures grim
-screenshots before/after touch bursts, reads Phosh/Phoc D-Bus state and log
+screenshots before/after touch bursts, reads Deck/Keel D-Bus state and log
 deltas, and records IRQ 140 (synaptics_tcm_report) increments.
 """
 
@@ -41,8 +41,8 @@ BASELINE_PNG = os.environ.get("GT2PRO_BASELINE_PNG", "/root/cont63-baseline.png"
 AFTER_PNG = os.environ.get("GT2PRO_AFTER_PNG", "/root/cont63-after-tap.png")
 PID_FILE = os.environ.get("GT2PRO_TAP_PID", "/run/gt2pro-tap-capture.pid")
 
-PHOC_LOG = "/run/phoc.log"
-PHOSH_LOG = "/run/phosh.log"
+KEEL_LOG = "/run/keel.log"
+DECK_LOG = "/run/deck.log"
 
 INPUT_EVENT = struct.Struct("<qqHHi")
 
@@ -91,7 +91,7 @@ ABS_MT_POSITION_Y = 0x36
 ABS_MT_TRACKING_ID = 0x39
 BTN_TOUCH = 0x14A
 
-PHOC_DEBUG_DOMAINS = [
+KEEL_DEBUG_DOMAINS = [
     "phoc-seat",
     "phoc-input",
     "phoc-gesture",
@@ -99,7 +99,7 @@ PHOC_DEBUG_DOMAINS = [
     "phoc-gesture-drag",
     "phoc-gesture-swipe",
 ]
-PHOSH_DEBUG_DOMAINS = [
+DECK_DEBUG_DOMAINS = [
     "phosh-lockscreen",
     "phosh-lockscreen-manager",
     "phosh-lockscreen-unlocker",
@@ -188,14 +188,14 @@ def read_touch_irq() -> dict[str, Any]:
     return {"irq": None, "total": None, "per_cpu": [], "raw": None}
 
 
-def find_phosh_dbus_addr() -> tuple[int | None, str | None]:
+def find_deck_dbus_addr() -> tuple[int | None, str | None]:
     for entry in sorted(os.listdir("/proc")):
         if not entry.isdigit():
             continue
         try:
             with open(f"/proc/{entry}/comm", "r", encoding="utf-8", errors="replace") as f:
                 comm = f.read().strip()
-            if comm != "phosh":
+            if comm != "deck":
                 continue
             with open(f"/proc/{entry}/environ", "rb") as f:
                 env_bytes = f.read()
@@ -253,7 +253,7 @@ def capture_grim(out_path: str) -> dict[str, Any]:
     }
 
 
-def query_phosh_dbus(dbus_addr: str | None) -> dict[str, Any]:
+def query_deck_dbus(dbus_addr: str | None) -> dict[str, Any]:
     if not dbus_addr:
         return {"available": False}
     env = os.environ.copy()
@@ -301,15 +301,15 @@ def enable_debug_domains(dbus_addr: str | None) -> dict[str, Any]:
         return {"ok": False, "reason": "no dbus_addr"}
     env = os.environ.copy()
     env["DBUS_SESSION_BUS_ADDRESS"] = dbus_addr
-    phoc_arg = "<[" + ", ".join(f"'{d}'" for d in PHOC_DEBUG_DOMAINS) + "]>"
-    phosh_arg = "<[" + ", ".join(f"'{d}'" for d in PHOSH_DEBUG_DOMAINS) + "]>"
+    keel_arg = "<[" + ", ".join(f"'{d}'" for d in KEEL_DEBUG_DOMAINS) + "]>"
+    deck_arg = "<[" + ", ".join(f"'{d}'" for d in DECK_DEBUG_DOMAINS) + "]>"
     rc1, _, err1 = run_cmd(
         [
             "gdbus", "call", "--session",
             "--dest", "mobi.phosh.Phoc.DebugControl",
             "--object-path", "/mobi/phosh/Phoc/DebugControl",
             "--method", "org.freedesktop.DBus.Properties.Set",
-            "mobi.phosh.Phoc.DebugControl", "LogDomains", phoc_arg,
+            "mobi.phosh.Phoc.DebugControl", "LogDomains", keel_arg,
         ],
         env=env,
     )
@@ -319,16 +319,16 @@ def enable_debug_domains(dbus_addr: str | None) -> dict[str, Any]:
             "--dest", "mobi.phosh.Shell.DebugControl",
             "--object-path", "/mobi/phosh/Shell/DebugControl",
             "--method", "org.freedesktop.DBus.Properties.Set",
-            "mobi.phosh.Shell.DebugControl", "LogDomains", phosh_arg,
+            "mobi.phosh.Shell.DebugControl", "LogDomains", deck_arg,
         ],
         env=env,
     )
     return {
         "ok": rc1 == 0 and rc2 == 0,
-        "phoc_rc": rc1,
-        "phoc_err": err1,
-        "phosh_rc": rc2,
-        "phosh_err": err2,
+        "keel_rc": rc1,
+        "keel_err": err1,
+        "deck_rc": rc2,
+        "deck_err": err2,
     }
 
 
@@ -375,12 +375,12 @@ class TapCaptureDaemon:
         self.last_irq_total: int | None = None
         self.baseline_png_sha256: str | None = None
 
-        self.phoc_tail = LogTailer(PHOC_LOG)
-        self.phosh_tail = LogTailer(PHOSH_LOG)
+        self.keel_tail = LogTailer(KEEL_LOG)
+        self.deck_tail = LogTailer(DECK_LOG)
 
         self.dbus_proc: subprocess.Popen[str] | None = None
         self.dbus_addr: str | None = None
-        self.phosh_pid: int | None = None
+        self.deck_pid: int | None = None
 
         self.burst_seq = 0
         self.active_burst: dict[str, Any] | None = None
@@ -402,17 +402,17 @@ class TapCaptureDaemon:
         return round(raw_y * self.y_scale, 2)
 
     def refresh_compositor_hooks(self, take_baseline: bool = False) -> None:
-        pid, addr = find_phosh_dbus_addr()
-        if addr and (addr != self.dbus_addr or pid != self.phosh_pid):
-            self.phosh_pid = pid
+        pid, addr = find_deck_dbus_addr()
+        if addr and (addr != self.dbus_addr or pid != self.deck_pid):
+            self.deck_pid = pid
             self.dbus_addr = addr
             dbg = enable_debug_domains(addr)
             self.write_record(
-                f"[{utc_now_iso()}] COMPOSITOR phosh_pid={pid} dbus={addr} debug_domains={dbg}",
+                f"[{utc_now_iso()}] COMPOSITOR deck_pid={pid} dbus={addr} debug_domains={dbg}",
                 {
                     "kind": "compositor_attach",
                     "ts_iso": utc_now_iso(),
-                    "phosh_pid": pid,
+                    "deck_pid": pid,
                     "dbus_addr": addr,
                     "debug_domains": dbg,
                 },
@@ -423,7 +423,7 @@ class TapCaptureDaemon:
             shot = capture_grim(BASELINE_PNG)
             if shot.get("ok"):
                 self.baseline_png_sha256 = shot.get("sha256")
-            dbus_state = query_phosh_dbus(self.dbus_addr)
+            dbus_state = query_deck_dbus(self.dbus_addr)
             irq = read_touch_irq()
             self.baseline_irq_total = irq["total"]
             self.last_irq_total = irq["total"]
@@ -532,9 +532,9 @@ class TapCaptureDaemon:
             and shot.get("sha256") != self.baseline_png_sha256
         )
 
-        dbus_state = query_phosh_dbus(self.dbus_addr)
-        phoc_lines = self.phoc_tail.read_new_lines()
-        phosh_lines = self.phosh_tail.read_new_lines()
+        dbus_state = query_deck_dbus(self.dbus_addr)
+        keel_lines = self.keel_tail.read_new_lines()
+        deck_lines = self.deck_tail.read_new_lines()
 
         xs = burst["xs"]
         ys = burst["ys"]
@@ -563,8 +563,8 @@ class TapCaptureDaemon:
             "after_grim": shot,
             "screen_changed": screen_changed,
             "dbus": dbus_state,
-            "phoc_log_new": phoc_lines[-30:],
-            "phosh_log_new": phosh_lines[-30:],
+            "keel_log_new": keel_lines[-30:],
+            "deck_log_new": deck_lines[-30:],
         }
 
         coord_str = (
@@ -577,14 +577,14 @@ class TapCaptureDaemon:
                 f"syn={burst['syn_report_count']} {coord_str} "
                 f"irq_total={irq['total']} (delta_prev={irq_delta_prev}, delta_base={irq_delta_base}) "
                 f"screen_changed={screen_changed} after_sha={shot.get('sha256')} "
-                f"dbus={dbus_state} phoc_new={len(phoc_lines)} phosh_new={len(phosh_lines)}"
+                f"dbus={dbus_state} keel_new={len(keel_lines)} deck_new={len(deck_lines)}"
             ),
             summary,
         )
-        for line in phoc_lines[-15:]:
-            self.write_record(f"  [phoc.log] {line}", None)
-        for line in phosh_lines[-15:]:
-            self.write_record(f"  [phosh.log] {line}", None)
+        for line in keel_lines[-15:]:
+            self.write_record(f"  [keel.log] {line}", None)
+        for line in deck_lines[-15:]:
+            self.write_record(f"  [deck.log] {line}", None)
 
     def handle_event(self, ev_sec: int, ev_usec: int, ev_type: int, ev_code: int, ev_value: int) -> None:
         ts_iso = utc_now_iso()

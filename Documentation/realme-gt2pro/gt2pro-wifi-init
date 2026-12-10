@@ -79,7 +79,7 @@ while [ "$i" -lt 6 ]; do
 	i=$((i + 1))
 done
 
-if [ -f "${CONF}" ] && [ -x "${DHCP_HOOK}" ]; then
+if ! systemctl is-enabled NetworkManager >/dev/null 2>&1 && [ -f "${CONF}" ] && [ -x "${DHCP_HOOK}" ]; then
 	mkdir -p "${CTRL_DIR}"
 	pkill -f "wpa_supplicant.*-i[[:space:]]*${iface}" >/dev/null 2>&1 || true
 	rm -f "${CTRL_DIR}/${iface}"

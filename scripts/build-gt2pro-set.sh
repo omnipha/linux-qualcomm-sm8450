@@ -224,8 +224,8 @@ EOF
 		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom"
 	fi
 
-	if [ -f "${mnt}/usr/local/bin/phoc" ]; then
-		sudo python3 - "${mnt}/usr/local/bin/phoc" <<'PY'
+	if [ -f "${mnt}/usr/local/bin/keel" ]; then
+		sudo python3 - "${mnt}/usr/local/bin/keel" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p, "r", encoding="utf-8").read()
@@ -258,11 +258,11 @@ fi"""
 if old in s:
     open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
 PY
-		sudo chmod 0755 "${mnt}/usr/local/bin/phoc"
+		sudo chmod 0755 "${mnt}/usr/local/bin/keel"
 	fi
 
-	if [ -f "${mnt}/usr/local/bin/gt2pro-phosh-child" ]; then
-		sudo python3 - "${mnt}/usr/local/bin/gt2pro-phosh-child" <<'PY'
+	if [ -f "${mnt}/usr/local/bin/gt2pro-deck-child" ]; then
+		sudo python3 - "${mnt}/usr/local/bin/gt2pro-deck-child" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p, "r", encoding="utf-8").read()
@@ -278,13 +278,13 @@ lock_block = """if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
     gsettings set mobi.phosh.shell.lockscreen require-unlock false 2>/dev/null || true
 fi
-if [ -x /usr/libexec/phosh ]; then"""
+if [ -x /usr/libexec/deck ]; then"""
 if "gsettings set org.gnome.desktop.screensaver lock-enabled false" not in s:
-    s = s.replace("if [ -x /usr/libexec/phosh ]; then", lock_block, 1)
-s = s.replace("exec /usr/libexec/phosh >/run/phosh.log 2>&1", "exec /usr/libexec/phosh --unlocked >/run/phosh.log 2>&1")
+    s = s.replace("if [ -x /usr/libexec/deck ]; then", lock_block, 1)
+s = s.replace("exec /usr/libexec/deck >/run/deck.log 2>&1", "exec /usr/libexec/deck --unlocked >/run/deck.log 2>&1")
 open(p, "w", encoding="utf-8").write(s)
 PY
-		sudo chmod 0755 "${mnt}/usr/local/bin/gt2pro-phosh-child"
+		sudo chmod 0755 "${mnt}/usr/local/bin/gt2pro-deck-child"
 	fi
 
 	# Boot systemd (/sbin/init -> /lib/systemd/systemd) instead of a /bin/sh /init loop.
