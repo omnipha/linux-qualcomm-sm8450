@@ -25,8 +25,36 @@ sync_rootfs_helpers() {
 		"${mnt}/usr/local/sbin/gt2pro-bt-init"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-wifi-init" \
 		"${mnt}/usr/local/sbin/gt2pro-wifi-init"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-udhcpc-hook" \
+		"${mnt}/usr/local/sbin/gt2pro-udhcpc-hook"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-wifi-connect" \
 		"${mnt}/usr/local/bin/gt2pro-wifi-connect"
+
+	if command -v nmcli >/dev/null 2>&1; then
+		python3 - "${mnt}/etc/wpa_supplicant/gt2pro-mindstorms.conf" <<'PY' || true
+import hashlib, os, subprocess, sys
+
+out_path = sys.argv[1]
+r = subprocess.run(
+    ["sudo", "nmcli", "-s", "-g", "802-11-wireless-security.psk", "connection", "show", "netplan-wlan0-MINDSTORMS"],
+    capture_output=True, text=True, check=False,
+)
+psk = r.stdout.rstrip("\r\n")
+if r.returncode == 0 and (8 <= len(psk) <= 63 or (len(psk) == 64 and all(c in "0123456789abcdefABCDEF" for c in psk))):
+    pmk = psk.lower() if len(psk) == 64 else hashlib.pbkdf2_hmac("sha1", psk.encode("utf-8"), b"MINDSTORMS", 4096, 32).hex()
+    cfg = (
+        "ctrl_interface=/run/wpa_supplicant\n"
+        "update_config=0\n\n"
+        "network={\n"
+        "\tssid=\"MINDSTORMS\"\n"
+        f"\tpsk={pmk}\n"
+        "}\n"
+    )
+    subprocess.run(["sudo", "mkdir", "-p", os.path.dirname(out_path)], check=True)
+    subprocess.run(["sudo", "tee", out_path], input=cfg, text=True, stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["sudo", "chmod", "0600", out_path], check=True)
+PY
+	fi
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-reboot-fastboot" \
 		"${mnt}/usr/local/sbin/gt2pro-reboot-fastboot"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \

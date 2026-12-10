@@ -1,8 +1,11 @@
 #!/bin/sh
-# Bring up WCN6855 WLAN (wlp1s0) and run an initial AP scan on boot.
+# Bring up WCN6855 WLAN (wlp1s0), scan APs, and auto-connect to provisioned profile on boot.
 set -u
 
 LOG=/run/wifi-scan.log
+CONF=/etc/wpa_supplicant/gt2pro-mindstorms.conf
+CTRL_DIR=/run/wpa_supplicant
+DHCP_HOOK=/usr/local/sbin/gt2pro-udhcpc-hook
 : > "${LOG}"
 
 iface=""
@@ -27,7 +30,7 @@ while [ "$i" -lt 6 ]; do
 	if out="$(iw dev "${iface}" scan 2>&1)"; then
 		printf '%s\n' "${out}" > "${LOG}"
 		if printf '%s\n' "${out}" | grep -q "^BSS "; then
-			exit 0
+			break
 		fi
 	else
 		printf '%s\n' "${out}" >> "${LOG}"
@@ -35,4 +38,21 @@ while [ "$i" -lt 6 ]; do
 	sleep 1
 	i=$((i + 1))
 done
+
+if [ -f "${CONF}" ] && [ -x "${DHCP_HOOK}" ]; then
+	mkdir -p "${CTRL_DIR}"
+	pkill -f "wpa_supplicant.*-i[[:space:]]*${iface}" >/dev/null 2>&1 || true
+	rm -f "${CTRL_DIR}/${iface}"
+	wpa_supplicant -B -i "${iface}" -c "${CONF}" >/run/wpa_supplicant-"${iface}".log 2>&1 || true
+
+	i=0
+	while [ "$i" -lt 50 ]; do
+		if wpa_cli -p "${CTRL_DIR}" -i "${iface}" status 2>/dev/null | grep -q "^wpa_state=COMPLETED$"; then
+			busybox udhcpc -i "${iface}" -n -q -t 8 -s "${DHCP_HOOK}" >>/run/wifi-connect.log 2>&1 || true
+			break
+		fi
+		sleep 0.5
+		i=$((i + 1))
+	done
+fi
 exit 0

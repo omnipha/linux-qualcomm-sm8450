@@ -24,7 +24,7 @@ fi
 
 conf="/run/wpa_supplicant-${iface}.conf"
 ctrl_dir="/run/wpa_supplicant"
-udhcpc_hook="/run/udhcpc-${iface}.sh"
+udhcpc_hook="/usr/local/sbin/gt2pro-udhcpc-hook"
 
 umask 077
 mkdir -p "${ctrl_dir}"
@@ -37,7 +37,7 @@ update_config=0
 EOF
 
 if [ -n "${psk}" ]; then
-	wpa_passphrase "${ssid}" "${psk}" >> "${conf}"
+	printf '%s\n' "${psk}" | wpa_passphrase "${ssid}" | grep -v '^[[:space:]]*#psk=' >> "${conf}"
 else
 	python3 - "${ssid}" "${conf}" <<'PY'
 import sys
@@ -71,36 +71,6 @@ if [ "${connected}" -ne 1 ]; then
 	wpa_cli -p "${ctrl_dir}" -i "${iface}" status >&2 || true
 	exit 1
 fi
-
-cat > "${udhcpc_hook}" <<'EOF'
-#!/bin/sh
-set -u
-case "${1:-}" in
-	deconfig)
-		ip addr flush dev "${interface}" scope global 2>/dev/null || true
-		;;
-	bound|renew)
-		ip addr flush dev "${interface}" scope global 2>/dev/null || true
-		ip addr add "${ip}/${mask}" dev "${interface}"
-		if [ -n "${router:-}" ]; then
-			for r in ${router}; do
-				ip route replace default via "${r}" dev "${interface}" metric 600 2>/dev/null || true
-			done
-		fi
-		if [ -n "${dns:-}" ]; then
-			tmp_res="/run/resolv.conf.wifi.$$"
-			: > "${tmp_res}"
-			for d in ${dns}; do
-				echo "nameserver ${d}" >> "${tmp_res}"
-			done
-			cat "${tmp_res}" > /etc/resolv.conf 2>/dev/null || true
-			rm -f "${tmp_res}"
-		fi
-		;;
-esac
-exit 0
-EOF
-chmod 0755 "${udhcpc_hook}"
 
 busybox udhcpc -i "${iface}" -n -q -t 8 -s "${udhcpc_hook}"
 ip -br addr show "${iface}"
