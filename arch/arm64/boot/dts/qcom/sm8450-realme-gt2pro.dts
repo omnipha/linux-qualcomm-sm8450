@@ -764,6 +764,14 @@
 			};
 		};
 
+		port@4 {
+			camss_csiphy4_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&imx615_ep>;
+			};
+		};
+
 		port@5 {
 			camss_csiphy5_ep: endpoint {
 				clock-lanes = <0>;
@@ -868,6 +876,36 @@
 				data-lanes = <1>;
 				link-frequencies = /bits/ 64 <336000000>;
 				remote-endpoint = <&camss_csiphy5_ep>;
+			};
+		};
+	};
+};
+
+&cci1_i2c1 {
+	camera@10 {
+		compatible = "sony,imx615";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk4_active>;
+
+		vio-supply = <&pm8350c_l2>;
+		vana-supply = <&pm8010i_l7>;
+		vdig-supply = <&pm8010i_l2>;
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
+
+		rotation = <270>;
+		orientation = <0>;
+
+		port {
+			imx615_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <334400000 643200000 444800000>;
+				remote-endpoint = <&camss_csiphy4_ep>;
 			};
 		};
 	};
@@ -1116,6 +1154,13 @@
 
 	cam_mclk3_active: cam-mclk3-active-state {
 		pins = "gpio103";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_mclk4_active: cam-mclk4-active-state {
+		pins = "gpio104";
 		function = "cam_mclk";
 		drive-strength = <6>;
 		bias-disable;

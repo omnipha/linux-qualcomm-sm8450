@@ -544,6 +544,14 @@ def patch_pinctrl(dts: str) -> str:
 \t\t\t\tdrive-strength = <6>;
 \t\t\t\tbias-disable;
 \t\t\t\tphandle = <0x727>;
+\t\t\t};
+
+\t\t\tcam-mclk4-ml-state {
+\t\t\t\tpins = "gpio104";
+\t\t\t\tfunction = "cam_mclk";
+\t\t\t\tdrive-strength = <6>;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x728>;
 \t\t\t};"""
 
     def _tlmm(blk: str) -> str:
@@ -1510,6 +1518,31 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\tclock-frequency = <400000>;
 \t\t\t\t#address-cells = <1>;
 \t\t\t\t#size-cells = <0>;
+
+\t\t\t\tcamera@10 {
+\t\t\t\t\tcompatible = "sony,imx615";
+\t\t\t\t\treg = <0x10>;
+\t\t\t\t\tclocks = <0x26 84>;
+\t\t\t\t\tassigned-clocks = <0x26 84>;
+\t\t\t\t\tassigned-clock-rates = <19200000>;
+\t\t\t\t\tpinctrl-names = "default";
+\t\t\t\t\tpinctrl-0 = <0x728>;
+\t\t\t\t\tvio-supply = <0x729>;
+\t\t\t\t\tvana-supply = <0x731>;
+\t\t\t\t\tvdig-supply = <0x72c>;
+\t\t\t\t\treset-gpios = <0x9e 108 1>;
+\t\t\t\t\trotation = <270>;
+\t\t\t\t\torientation = <0>;
+
+\t\t\t\t\tport {
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <334400000 643200000 444800000>;
+\t\t\t\t\t\t\tremote-endpoint = <0x734>;
+\t\t\t\t\t\t\tphandle = <0x739>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};
 
@@ -1566,6 +1599,13 @@ def patch_add_mainline_nodes(dts: str) -> str:
 
 \t\t\t\tport@4 {
 \t\t\t\t\treg = <4>;
+
+\t\t\t\t\tendpoint {
+\t\t\t\t\t\tclock-lanes = <0>;
+\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\tremote-endpoint = <0x739>;
+\t\t\t\t\t\tphandle = <0x734>;
+\t\t\t\t\t};
 \t\t\t\t};
 
 \t\t\t\tport@5 {
