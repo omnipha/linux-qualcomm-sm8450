@@ -31,6 +31,12 @@ properties:
   vana-supply:
     description: Analog power supply (VANA).
 
+  vio-supply:
+    description: Digital I/O power supply (VIO).
+
+  vdig-supply:
+    description: Digital core power supply (VDIG).
+
   reset-gpios:
     description: Active low reset GPIO (XCLR).
     maxItems: 1

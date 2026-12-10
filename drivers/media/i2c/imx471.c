@@ -149,6 +149,8 @@ struct imx471 {
 
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx471_supply_name)];
+	struct regulator *vio_supply;
+	struct regulator *vdig_supply;
 	struct clk *img_clk;
 
 	struct device *dev;
@@ -291,11 +293,31 @@ static const struct imx471_mode imx471_modes[] = {
 
 static int imx471_get_regulators(struct device *dev, struct imx471 *sensor)
 {
+	int ret;
+
 	for (unsigned int i = 0; i < ARRAY_SIZE(imx471_supply_name); i++)
 		sensor->supplies[i].supply = imx471_supply_name[i];
 
-	return devm_regulator_bulk_get(dev, ARRAY_SIZE(imx471_supply_name),
-				       sensor->supplies);
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(imx471_supply_name),
+				      sensor->supplies);
+	if (ret)
+		return ret;
+
+	sensor->vio_supply = devm_regulator_get_optional(dev, "vio");
+	if (IS_ERR(sensor->vio_supply)) {
+		if (PTR_ERR(sensor->vio_supply) != -ENODEV)
+			return PTR_ERR(sensor->vio_supply);
+		sensor->vio_supply = NULL;
+	}
+
+	sensor->vdig_supply = devm_regulator_get_optional(dev, "vdig");
+	if (IS_ERR(sensor->vdig_supply)) {
+		if (PTR_ERR(sensor->vdig_supply) != -ENODEV)
+			return PTR_ERR(sensor->vdig_supply);
+		sensor->vdig_supply = NULL;
+	}
+
+	return 0;
 }
 
 static int imx471_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -526,6 +548,10 @@ static int imx471_power_off(struct device *dev)
 
 	regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
 			       sensor->supplies);
+	if (sensor->vdig_supply)
+		regulator_disable(sensor->vdig_supply);
+	if (sensor->vio_supply)
+		regulator_disable(sensor->vio_supply);
 
 	return 0;
 }
@@ -536,19 +562,33 @@ static int imx471_power_on(struct device *dev)
 	struct imx471 *sensor = to_imx471(sd);
 	int ret;
 
+	if (sensor->vio_supply) {
+		ret = regulator_enable(sensor->vio_supply);
+		if (ret < 0) {
+			dev_err(dev, "failed to enable vio regulator: %d\n", ret);
+			return ret;
+		}
+	}
+
+	if (sensor->vdig_supply) {
+		ret = regulator_enable(sensor->vdig_supply);
+		if (ret < 0) {
+			dev_err(dev, "failed to enable vdig regulator: %d\n", ret);
+			goto err_disable_vio;
+		}
+	}
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(imx471_supply_name),
 				    sensor->supplies);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable regulators: %d\n", ret);
-		return ret;
+		goto err_disable_vdig;
 	}
 
 	ret = clk_prepare_enable(sensor->img_clk);
 	if (ret < 0) {
-		regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
-				       sensor->supplies);
 		dev_err(dev, "failed to enable imaging clock: %d\n", ret);
-		return ret;
+		goto err_disable_bulk;
 	}
 
 	gpiod_set_value_cansleep(sensor->reset_gpio, 0);
@@ -556,6 +596,18 @@ static int imx471_power_on(struct device *dev)
 	usleep_range(10000, 15000);
 
 	return 0;
+
+err_disable_bulk:
+	regulator_bulk_disable(ARRAY_SIZE(imx471_supply_name),
+			       sensor->supplies);
+err_disable_vdig:
+	if (sensor->vdig_supply)
+		regulator_disable(sensor->vdig_supply);
+err_disable_vio:
+	if (sensor->vio_supply)
+		regulator_disable(sensor->vio_supply);
+
+	return ret;
 }
 
 static int imx471_enable_stream(struct v4l2_subdev *sd,
