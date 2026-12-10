@@ -816,6 +816,13 @@
 			};
 		};
 	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
+	};
 };
 
 &cci0_i2c1 {
@@ -845,6 +852,13 @@
 				remote-endpoint = <&camss_csiphy3_ep>;
 			};
 		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c256";
+		reg = <0x50>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
 	};
 };
 
@@ -879,6 +893,13 @@
 			};
 		};
 	};
+
+	eeprom@52 {
+		compatible = "atmel,24c64";
+		reg = <0x52>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
+	};
 };
 
 &cci1_i2c1 {
@@ -908,6 +929,13 @@
 				remote-endpoint = <&camss_csiphy4_ep>;
 			};
 		};
+	};
+
+	eeprom@54 {
+		compatible = "atmel,24c64";
+		reg = <0x54>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
 	};
 };
 

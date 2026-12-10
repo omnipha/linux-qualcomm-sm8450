@@ -1433,6 +1433,13 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\t\t};
 \t\t\t\t\t};
 \t\t\t\t};
+
+\t\t\t\teeprom@50 {
+\t\t\t\t\tcompatible = "atmel,24c128";
+\t\t\t\t\treg = <0x50>;
+\t\t\t\t\tvcc-supply = <0x729>;
+\t\t\t\t\tread-only;
+\t\t\t\t};
 \t\t\t};
 
 \t\t\ti2c-bus@1 {
@@ -1464,6 +1471,13 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\t\t\tphandle = <0x737>;
 \t\t\t\t\t\t};
 \t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\teeprom@50 {
+\t\t\t\t\tcompatible = "atmel,24c256";
+\t\t\t\t\treg = <0x50>;
+\t\t\t\t\tvcc-supply = <0x729>;
+\t\t\t\t\tread-only;
 \t\t\t\t};
 \t\t\t};
 \t\t};
@@ -1511,6 +1525,13 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\t\t};
 \t\t\t\t\t};
 \t\t\t\t};
+
+\t\t\t\teeprom@52 {
+\t\t\t\t\tcompatible = "atmel,24c64";
+\t\t\t\t\treg = <0x52>;
+\t\t\t\t\tvcc-supply = <0x729>;
+\t\t\t\t\tread-only;
+\t\t\t\t};
 \t\t\t};
 
 \t\t\ti2c-bus@1 {
@@ -1542,6 +1563,13 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\t\t\tphandle = <0x739>;
 \t\t\t\t\t\t};
 \t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\teeprom@54 {
+\t\t\t\t\tcompatible = "atmel,24c64";
+\t\t\t\t\treg = <0x54>;
+\t\t\t\t\tvcc-supply = <0x729>;
+\t\t\t\t\tread-only;
 \t\t\t\t};
 \t\t\t};
 \t\t};
