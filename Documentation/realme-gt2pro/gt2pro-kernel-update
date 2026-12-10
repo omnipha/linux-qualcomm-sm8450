@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""WLAN/local OTA kernel updater for realme GT 2 Pro (SM8450 / mb009).
+
+Verifies SHA-256 checksums and Android boot/vendor_boot v4 headers, backs up
+the currently active slot partitions, writes ONLY boot_<slot> and
+vendor_boot_<slot> directly to UFS block devices, reads back and verifies the
+written bytes, and triggers a clean reboot.
+
+Slot B on mb009 currently holds mixed Android 15 firmware and is reported as
+slot-unbootable:yes by ABL; therefore this tool defaults to active slot 'a'
+(relying on verified checksums + panic=600 fastboot return + host backup).
+"""
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+BOOT_MAGIC = b"ANDROID!"
+VENDOR_BOOT_MAGIC = b"VNDRBOOT"
+VENDOR_BOOT_V4 = struct.Struct("<8s5I2048sI16sIIQ4I")
+BLKFLSBUF = 0x1261
+CHUNK_SIZE = 1024 * 1024
+
+
+def active_slot_from_cmdline() -> str:
+    cmdline = open("/proc/cmdline", "r", encoding="utf-8").read()
+    m = re.search(r"(?:^|\s)androidboot\.slot_suffix=_?([ab])(?:\s|$)", cmdline)
+    return m.group(1) if m else "a"
+
+
+def align_up(size: int, align: int = 4096) -> int:
+    return ((size + align - 1) // align) * align
+
+
+def is_url(src: str) -> bool:
+    return urllib.parse.urlparse(src).scheme in ("http", "https")
+
+
+def fetch_to_file(src: str, dst: str) -> str:
+    """Copy or HTTP-fetch src into dst and return lowercase SHA-256 hex digest."""
+    h = hashlib.sha256()
+    if is_url(src):
+        with urllib.request.urlopen(src, timeout=30) as resp, open(dst, "wb") as out:
+            while True:
+                buf = resp.read(CHUNK_SIZE)
+                if not buf:
+                    break
+                out.write(buf)
+                h.update(buf)
+    else:
+        with open(src, "rb") as inp, open(dst, "wb") as out:
+            while True:
+                buf = inp.read(CHUNK_SIZE)
+                if not buf:
+                    break
+                out.write(buf)
+                h.update(buf)
+    return h.hexdigest()
+
+
+def load_sha256sums(src: str) -> dict[str, str]:
+    if is_url(src):
+        with urllib.request.urlopen(src, timeout=15) as resp:
+            text = resp.read().decode("utf-8")
+    else:
+        text = open(src, "r", encoding="utf-8").read()
+    sums: dict[str, str] = {}
+    for line in text.splitlines():
+        m = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$", line)
+        if m:
+            sums[os.path.basename(m.group(2))] = m.group(1).lower()
+    return sums
+
+
+def expected_hash(explicit: str | None, src: str, fallback_name: str, sums: dict[str, str]) -> str:
+    if explicit:
+        val = explicit.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", val):
+            raise ValueError(f"invalid SHA-256 digest: {explicit}")
+        return val
+    base = os.path.basename(urllib.parse.urlparse(src).path)
+    if base in sums:
+        return sums[base]
+    if fallback_name in sums:
+        return sums[fallback_name]
+    raise ValueError(f"no SHA-256 provided for {src} (checked --*-sha256 and SHA256SUMS)")
+
+
+def validate_boot_v4(path: str, allow_no_panic_timeout: bool) -> tuple[int, str]:
+    size = os.path.getsize(path)
+    if size < 4096:
+        raise ValueError(f"{path}: too small ({size} bytes)")
+    with open(path, "rb") as f:
+        hdr = f.read(1584)
+    if hdr[:8] != BOOT_MAGIC:
+        raise ValueError(f"{path}: bad magic {hdr[:8]!r}, expected {BOOT_MAGIC!r}")
+    k_sz, r_sz, _os, hdr_sz, _r0, _r1, _r2, _r3, hdr_ver = struct.unpack("<9I", hdr[8:44])
+    if hdr_ver != 4:
+        raise ValueError(f"{path}: header_version={hdr_ver}, expected 4")
+    if k_sz == 0:
+        raise ValueError(f"{path}: kernel_size is 0")
+    cmdline = hdr[44:1580].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    if not allow_no_panic_timeout and "panic=600" not in cmdline:
+        raise ValueError(f"{path}: boot cmdline missing panic=600 safety return guard")
+    expected_min = 4096 + align_up(k_sz) + align_up(r_sz)
+    if size < expected_min:
+        raise ValueError(f"{path}: truncated ({size} < {expected_min})")
+    return size, cmdline
+
+
+def validate_vendor_boot_v4(path: str) -> int:
+    size = os.path.getsize(path)
+    if size < 4096:
+        raise ValueError(f"{path}: too small ({size} bytes)")
+    with open(path, "rb") as f:
+        hdr = f.read(VENDOR_BOOT_V4.size)
+    fields = VENDOR_BOOT_V4.unpack(hdr)
+    if fields[0] != VENDOR_BOOT_MAGIC:
+        raise ValueError(f"{path}: bad magic {fields[0]!r}, expected {VENDOR_BOOT_MAGIC!r}")
+    hdr_ver, page_size, vramdisk_sz, dtb_sz = fields[1], fields[2], fields[5], fields[10]
+    if hdr_ver != 4:
+        raise ValueError(f"{path}: header_version={hdr_ver}, expected 4")
+    if page_size != 4096:
+        raise ValueError(f"{path}: page_size={page_size}, expected 4096")
+    if vramdisk_sz == 0 or dtb_sz == 0:
+        raise ValueError(f"{path}: empty vendor_ramdisk ({vramdisk_sz}) or dtb ({dtb_sz})")
+    return size
+
+
+def resolve_partition(partname: str) -> tuple[str, int]:
+    """Resolve a partition device node and its byte capacity from sysfs/udev."""
+    if partname not in ("boot_a", "vendor_boot_a", "boot_b", "vendor_boot_b"):
+        raise ValueError(f"refusing non-boot partition: {partname}")
+
+    link = os.path.join("/dev/disk/by-partlabel", partname)
+    dev_name = ""
+    if os.path.exists(link):
+        dev_name = os.path.basename(os.path.realpath(link))
+    else:
+        for entry in os.listdir("/sys/class/block"):
+            uevent_p = f"/sys/class/block/{entry}/uevent"
+            try:
+                text = open(uevent_p, "r", encoding="utf-8").read()
+            except OSError:
+                continue
+            if f"PARTNAME={partname}\n" in text:
+                dev_name = entry
+                break
+    if not dev_name:
+        raise RuntimeError(f"partition '{partname}' not found (is UFS enabled?)")
+
+    dev_path = f"/dev/{dev_name}"
+    sectors = int(open(f"/sys/class/block/{dev_name}/size", "r", encoding="utf-8").read().strip())
+    return dev_path, sectors * 512
+
+
+def sha256_file_prefix(path: str, nbytes: int) -> str:
+    h = hashlib.sha256()
+    rem = nbytes
+    with open(path, "rb") as f:
+        while rem > 0:
+            chunk = f.read(min(CHUNK_SIZE, rem))
+            if not chunk:
+                raise RuntimeError(f"{path}: unexpected EOF while verifying {nbytes} bytes")
+            h.update(chunk)
+            rem -= len(chunk)
+    return h.hexdigest()
+
+
+def backup_partition(dev_path: str, partname: str, backup_dir: str, nbytes: int) -> str:
+    os.makedirs(backup_dir, exist_ok=True)
+    out_path = os.path.join(backup_dir, f"{partname}.img")
+    h = hashlib.sha256()
+    rem = nbytes
+    with open(dev_path, "rb") as src, open(out_path, "wb") as dst:
+        while rem > 0:
+            buf = src.read(min(CHUNK_SIZE, rem))
+            if not buf:
+                break
+            dst.write(buf)
+            h.update(buf)
+            rem -= len(buf)
+    digest = h.hexdigest()
+    with open(out_path + ".sha256", "w", encoding="utf-8") as sf:
+        sf.write(f"{digest}  {partname}.img\n")
+    return digest
+
+
+def flash_partition_verified(src_path: str, dev_path: str, expected_sha: str, size_bytes: int) -> None:
+    fd = os.open(dev_path, os.O_RDWR | os.O_SYNC)
+    try:
+        with open(src_path, "rb") as inp:
+            while True:
+                buf = inp.read(CHUNK_SIZE)
+                if not buf:
+                    break
+                mv = memoryview(buf)
+                while mv:
+                    written = os.write(fd, mv)
+                    mv = mv[written:]
+        os.fsync(fd)
+        try:
+            fcntl.ioctl(fd, BLKFLSBUF, 0)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+    readback_sha = sha256_file_prefix(dev_path, size_bytes)
+    if readback_sha != expected_sha:
+        raise RuntimeError(
+            f"READBACK SHA-256 MISMATCH on {dev_path}: expected {expected_sha}, got {readback_sha}"
+        )
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--boot", help="Path or HTTP(S) URL to boot.img (v4)")
+    p.add_argument("--vendor-boot", help="Path or HTTP(S) URL to vendor_boot.img (v4)")
+    p.add_argument("--sha256sums", help="Path or HTTP(S) URL to SHA256SUMS manifest")
+    p.add_argument("--boot-sha256", help="Expected SHA-256 hex digest of boot.img")
+    p.add_argument("--vendor-boot-sha256", help="Expected SHA-256 hex digest of vendor_boot.img")
+    p.add_argument("--slot", default=active_slot_from_cmdline(), choices=["a", "b"],
+                   help="Target slot (default: active slot from cmdline)")
+    p.add_argument("--allow-slot-b", action="store_true",
+                   help="Allow writing slot b (blocked by default; mb009 slot b is unbootable:yes mixed A15)")
+    p.add_argument("--backup-dir", default="/run/gt2pro-ota-backup",
+                   help="Directory for pre-flash partition backup (default: /run/gt2pro-ota-backup)")
+    p.add_argument("--work-dir", default="/run/gt2pro-ota-work",
+                   help="Temporary staging directory (default: /run/gt2pro-ota-work)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Download, verify SHA-256/headers, resolve partitions, do not write flash")
+    p.add_argument("--no-reboot", action="store_true",
+                   help="Flash and verify readback without rebooting")
+    p.add_argument("--allow-no-panic-timeout", action="store_true",
+                   help="Allow flashing boot.img without panic=600 in cmdline")
+    args = p.parse_args()
+
+    if not args.boot and not args.vendor_boot:
+        p.error("specify at least --boot and/or --vendor-boot")
+
+    if args.slot == "b" and not args.allow_slot_b:
+        print(
+            "ERROR: refusing slot 'b' (mb009 slot b is slot-unbootable:yes mixed A15; pass --allow-slot-b only after making slot b bootable)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if os.geteuid() != 0 and not args.dry_run:
+        print("ERROR: must run as root to flash block devices", file=sys.stderr)
+        return 1
+
+    sums = load_sha256sums(args.sha256sums) if args.sha256sums else {}
+
+    os.makedirs(args.work_dir, exist_ok=True)
+    targets: list[tuple[str, str, str, str, int, int]] = []
+
+    try:
+        if args.boot:
+            exp = expected_hash(args.boot_sha256, args.boot, "boot.img", sums)
+            staged = os.path.join(args.work_dir, "boot.img")
+            got = fetch_to_file(args.boot, staged)
+            if got != exp:
+                raise RuntimeError(f"boot.img SHA-256 mismatch: expected {exp}, got {got}")
+            img_sz, cmdline = validate_boot_v4(staged, args.allow_no_panic_timeout)
+            part = f"boot_{args.slot}"
+            dev, part_cap = resolve_partition(part)
+            if img_sz > part_cap:
+                raise RuntimeError(f"{staged} ({img_sz}B) exceeds {part} capacity ({part_cap}B)")
+            print(f"[VERIFIED] {part} -> {dev} ({part_cap}B): image={img_sz}B sha256={got}")
+            print(f"[CMDLINE]  {cmdline}")
+            targets.append((part, dev, staged, got, img_sz, part_cap))
+
+        if args.vendor_boot:
+            exp = expected_hash(args.vendor_boot_sha256, args.vendor_boot, "vendor_boot.img", sums)
+            staged = os.path.join(args.work_dir, "vendor_boot.img")
+            got = fetch_to_file(args.vendor_boot, staged)
+            if got != exp:
+                raise RuntimeError(f"vendor_boot.img SHA-256 mismatch: expected {exp}, got {got}")
+            img_sz = validate_vendor_boot_v4(staged)
+            part = f"vendor_boot_{args.slot}"
+            dev, part_cap = resolve_partition(part)
+            if img_sz > part_cap:
+                raise RuntimeError(f"{staged} ({img_sz}B) exceeds {part} capacity ({part_cap}B)")
+            print(f"[VERIFIED] {part} -> {dev} ({part_cap}B): image={img_sz}B sha256={got}")
+            targets.append((part, dev, staged, got, img_sz, part_cap))
+
+        if args.dry_run:
+            print("OTA_DRY_RUN_OK")
+            return 0
+
+        for part, dev, _staged, _got, img_sz, part_cap in targets:
+            bkp_sz = min(part_cap, max(img_sz, 32 * 1024 * 1024))
+            bkp_sha = backup_partition(dev, part, args.backup_dir, bkp_sz)
+            print(f"[BACKUP]   {part} ({bkp_sz}B) -> {args.backup_dir}/{part}.img sha256={bkp_sha}")
+
+        for part, dev, staged, got, img_sz, _part_cap in targets:
+            flash_partition_verified(staged, dev, got, img_sz)
+            print(f"[FLASHED]  {part} ({dev}) verified readback sha256={got}")
+
+        os.sync()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(args.work_dir, ignore_errors=True)
+
+    if args.no_reboot:
+        print("OTA_FLASH_VERIFIED_NO_REBOOT")
+        return 0
+
+    print("OTA_FLASH_VERIFIED_REBOOTING")
+    sys.stdout.flush()
+    subprocess.Popen(
+        ["/bin/sh", "-c", "sleep 2; sync; /sbin/reboot -f || reboot -f"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -951,6 +951,25 @@
 	};
 };
 
+&ufs_mem_hc {
+	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
+
+	vcc-supply = <&pm8350_l7>;
+	vcc-max-microamp = <1100000>;
+	vccq-supply = <&pm8350_l9>;
+	vccq-max-microamp = <1200000>;
+	vdd-hba-supply = <&pm8350_l9>;
+
+	status = "okay";
+};
+
+&ufs_mem_phy {
+	vdda-phy-supply = <&pm8350_l5>;
+	vdda-pll-supply = <&pm8350_l6>;
+
+	status = "okay";
+};
+
 &usb_1 {
 	/* Keep USB 2.0 peripheral mode for initial gadget serial/network bring-up */
 	qcom,select-utmi-as-pipe-clk;

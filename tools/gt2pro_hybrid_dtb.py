@@ -235,8 +235,8 @@ def patch_clocks_and_watchdog(dts: str) -> str:
     gcc_new = """\t\tclock-controller@100000 {
 \t\t\tcompatible = "qcom,gcc-sm8450";
 \t\t\treg = <0x100000 0x1f4200>;
-\t\t\tclocks = <0x1f 0x00 0x20>;
-\t\t\tclock-names = "bi_tcxo", "sleep_clk";
+\t\t\tclocks = <0x1f 0x00 0x20 0x722 0 0x722 1 0x722 2>;
+\t\t\tclock-names = "bi_tcxo", "sleep_clk", "ufs_phy_rx_symbol_0_clk", "ufs_phy_rx_symbol_1_clk", "ufs_phy_tx_symbol_0_clk";
 \t\t\t#clock-cells = <0x01>;
 \t\t\t#reset-cells = <0x01>;
 \t\t\t#power-domain-cells = <0x01>;
@@ -549,6 +549,7 @@ def patch_interconnects(dts: str) -> str:
         ("/soc/interconnect@1500000", "qcom,sm8450-config-noc"),
         ("/soc/interconnect@1680000", "qcom,sm8450-system-noc"),
         ("/soc/interconnect@16c0000", "qcom,sm8450-pcie-anoc"),
+        ("/soc/interconnect@16e0000", "qcom,sm8450-aggre1-noc"),
         ("/soc/interconnect@1740000", "qcom,sm8450-mmss-noc"),
         ("/soc/interconnect@19100000", "qcom,sm8450-gem-noc"),
         ("/soc/interconnect@320C0000", "qcom,sm8450-nsp-noc"),
@@ -713,6 +714,22 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
 \t\t\t\t\tregulator-max-microvolt = <1200000>;
 \t\t\t\t\tregulator-initial-mode = <3>;
 \t\t\t\t\tphandle = <0x589>;
+\t\t\t\t};
+
+\t\t\t\tldo7 {
+\t\t\t\t\tregulator-name = "pm8350_l7";
+\t\t\t\t\tregulator-min-microvolt = <2504000>;
+\t\t\t\t\tregulator-max-microvolt = <2504000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x723>;
+\t\t\t\t};
+
+\t\t\t\tldo9 {
+\t\t\t\t\tregulator-name = "pm8350_l9";
+\t\t\t\t\tregulator-min-microvolt = <1200000>;
+\t\t\t\t\tregulator-max-microvolt = <1200000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x724>;
 \t\t\t\t};
 \t\t\t};
 
@@ -2127,6 +2144,63 @@ def patch_gpu(dts: str) -> str:
     return dts
 
 
+def patch_ufs(dts: str) -> str:
+    ufs_ml = (
+        "\t\tcrypto@1d88000 {\n"
+        "\t\t\tcompatible = \"qcom,sm8450-inline-crypto-engine\", \"qcom,inline-crypto-engine\";\n"
+        "\t\t\treg = <0x1d88000 0x18000>;\n"
+        "\t\t\tclocks = <0x23 154 0x23 150>;\n"
+        "\t\t\tclock-names = \"core\", \"iface\";\n"
+        "\t\t\tpower-domains = <0x23 2>;\n"
+        "\t\t\tphandle = <0x721>;\n"
+        "\t\t};\n\n"
+        "\t\tphy-ml@1d87000 {\n"
+        "\t\t\tcompatible = \"qcom,sm8450-qmp-ufs-phy\";\n"
+        "\t\t\treg = <0x1d87000 0x1000>;\n"
+        "\t\t\tclock-names = \"ref\", \"ref_aux\", \"qref\";\n"
+        "\t\t\tclocks = <0x1f 0 0x23 157 0x23 149>;\n"
+        "\t\t\tpower-domains = <0x23 2>;\n"
+        "\t\t\tresets = <0x720 0>;\n"
+        "\t\t\treset-names = \"ufsphy\";\n"
+        "\t\t\tvdda-phy-supply = <0x577>;\n"
+        "\t\t\tvdda-pll-supply = <0x589>;\n"
+        "\t\t\t#clock-cells = <1>;\n"
+        "\t\t\t#phy-cells = <0>;\n"
+        "\t\t\tstatus = \"okay\";\n"
+        "\t\t\tphandle = <0x722>;\n"
+        "\t\t};\n\n"
+        "\t\tufshc-ml@1d84000 {\n"
+        "\t\t\tcompatible = \"qcom,sm8450-ufshc\", \"qcom,ufshc\", \"jedec,ufs-2.0\";\n"
+        "\t\t\treg = <0x1d84000 0x3000>;\n"
+        "\t\t\tinterrupts = <0x00 265 0x04>;\n"
+        "\t\t\tphys = <0x722>;\n"
+        "\t\t\tphy-names = \"ufsphy\";\n"
+        "\t\t\tlanes-per-direction = <2>;\n"
+        "\t\t\t#reset-cells = <1>;\n"
+        "\t\t\tresets = <0x23 25>;\n"
+        "\t\t\treset-names = \"rst\";\n"
+        "\t\t\tpower-domains = <0x23 2>;\n"
+        "\t\t\tiommus = <0x96 0xe0 0x0>;\n"
+        "\t\t\tdma-coherent;\n"
+        "\t\t\tinterconnects = <0x9b 4 0 0x43 1 0 0x9c 2 0 0x9d 38 0>;\n"
+        "\t\t\tinterconnect-names = \"ufs-ddr\", \"cpu-ufs\";\n"
+        "\t\t\tclock-names = \"core_clk\", \"bus_aggr_clk\", \"iface_clk\", \"core_clk_unipro\", \"ref_clk\", \"tx_lane0_sync_clk\", \"rx_lane0_sync_clk\", \"rx_lane1_sync_clk\";\n"
+        "\t\t\tclocks = <0x23 151 0x23 10 0x23 150 0x23 166 0x1f 0 0x23 164 0x23 160 0x23 162>;\n"
+        "\t\t\tfreq-table-hz = <75000000 300000000 0 0 0 0 75000000 300000000 75000000 300000000 0 0 0 0 0 0>;\n"
+        "\t\t\tqcom,ice = <0x721>;\n"
+        "\t\t\treset-gpios = <0x9e 210 1>;\n"
+        "\t\t\tvcc-supply = <0x723>;\n"
+        "\t\t\tvcc-max-microamp = <1100000>;\n"
+        "\t\t\tvccq-supply = <0x724>;\n"
+        "\t\t\tvccq-max-microamp = <1200000>;\n"
+        "\t\t\tvdd-hba-supply = <0x724>;\n"
+        "\t\t\tstatus = \"okay\";\n"
+        "\t\t\tphandle = <0x720>;\n"
+        "\t\t};\n"
+    )
+    return insert_after_node(dts, "/soc/ufshc@1d84000", "\n" + ufs_ml)
+
+
 def patch_symbols(dts: str) -> str:
     # Prune unused Coresight debug/trace symbols so the modified DTB stays well
     # within stock dtb0's 493,518-byte slot while retaining all symbols needed
@@ -2193,6 +2267,7 @@ def build_hybrid_dts(stock_dtb0: bytes, bootargs: str) -> str:
     dts = patch_remoteprocs(dts)
     dts = patch_pmic_leds(dts)
     dts = patch_gpu(dts)
+    dts = patch_ufs(dts)
     dts = patch_symbols(dts)
     return dts
 

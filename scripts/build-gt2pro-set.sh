@@ -57,6 +57,8 @@ PY
 	fi
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-reboot-fastboot" \
 		"${mnt}/usr/local/sbin/gt2pro-reboot-fastboot"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-kernel-update" \
+		"${mnt}/usr/local/sbin/gt2pro-kernel-update"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \
 		"${mnt}/usr/local/bin/gt2pro-tap-capture.py"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture-start" \
@@ -331,7 +333,7 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 fi
 if [ -x /lib/systemd/systemd-udevd ]; then
     /lib/systemd/systemd-udevd --daemon >/run/udevd.log 2>&1 || true
-    udevadm trigger --subsystem-match=drm --subsystem-match=input --subsystem-match=pci --subsystem-match=serial >/dev/null 2>&1 || true
+    udevadm trigger --subsystem-match=block --subsystem-match=drm --subsystem-match=input --subsystem-match=pci --subsystem-match=serial >/dev/null 2>&1 || true
     udevadm settle --timeout=3 >/dev/null 2>&1 || true
 fi
 for mod in pci-pwrctrl-pwrseq ath11k_pci hci_uart; do
@@ -376,6 +378,16 @@ while true; do
 done
 EOF
 	sudo chmod 0755 "${mnt}/init"
+
+	sudo mkdir -p "${mnt}/etc/ssh/sshd_config.d"
+	sudo tee "${mnt}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf" >/dev/null <<'EOF'
+ListenAddress 0.0.0.0
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+EOF
+	sudo chmod 0644 "${mnt}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf"
+
 	sync
 	sudo umount "${mnt}"
 	rmdir "${mnt}"
