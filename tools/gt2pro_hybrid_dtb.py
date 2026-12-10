@@ -1760,6 +1760,54 @@ def patch_remoteprocs(dts: str) -> str:
     return dts
 
 
+def patch_pmic_leds(dts: str) -> str:
+    pm8350c_ml = """
+\t\t\tqcom,pm8350c@2 {
+\t\t\t\tcompatible = "qcom,spmi-pmic";
+\t\t\t\treg = <0x02 0x00>;
+\t\t\t\t#address-cells = <0x01>;
+\t\t\t\t#size-cells = <0x00>;
+
+\t\t\t\tled-controller@ee00 {
+\t\t\t\t\tcompatible = "qcom,pm8350c-flash-led", "qcom,spmi-flash-led";
+\t\t\t\t\treg = <0xee00>;
+\t\t\t\t\tstatus = "okay";
+
+\t\t\t\t\tled-0 {
+\t\t\t\t\t\tfunction = "flash";
+\t\t\t\t\t\tcolor = <0>;
+\t\t\t\t\t\tled-sources = <1>, <4>;
+\t\t\t\t\t\tled-max-microamp = <500000>;
+\t\t\t\t\t\tflash-max-microamp = <1500000>;
+\t\t\t\t\t\tflash-max-timeout-us = <1280000>;
+\t\t\t\t\t};
+
+\t\t\t\t\tled-1 {
+\t\t\t\t\t\tfunction = "flash";
+\t\t\t\t\t\tcolor = <4>;
+\t\t\t\t\t\tled-sources = <2>, <3>;
+\t\t\t\t\t\tled-max-microamp = <500000>;
+\t\t\t\t\t\tflash-max-microamp = <1500000>;
+\t\t\t\t\t\tflash-max-timeout-us = <1280000>;
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\tpwm {
+\t\t\t\t\tcompatible = "qcom,pm8350c-pwm";
+\t\t\t\t\t#pwm-cells = <2>;
+\t\t\t\t\tstatus = "okay";
+\t\t\t\t};
+\t\t\t};
+"""
+
+    def _add_pm8350c(blk: str) -> str:
+        idx = blk.rfind("\t\t};")
+        assert idx != -1
+        return blk[:idx] + pm8350c_ml + blk[idx:]
+
+    return replace_node_body(dts, "/soc/qcom,spmi@c42d000", _add_pm8350c)
+
+
 def patch_symbols(dts: str) -> str:
     # Prune unused Coresight debug/trace symbols so the modified DTB stays well
     # within stock dtb0's 493,518-byte slot while retaining all symbols needed
@@ -1823,6 +1871,7 @@ def build_hybrid_dts(stock_dtb0: bytes, bootargs: str) -> str:
     dts = patch_apps_rsc_and_smmu(dts)
     dts = patch_add_mainline_nodes(dts)
     dts = patch_remoteprocs(dts)
+    dts = patch_pmic_leds(dts)
     dts = patch_symbols(dts)
     return dts
 
