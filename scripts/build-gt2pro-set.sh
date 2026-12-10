@@ -342,7 +342,7 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 fi
 if [ -x /lib/systemd/systemd-udevd ]; then
     /lib/systemd/systemd-udevd --daemon >/run/udevd.log 2>&1 || true
-    udevadm trigger --subsystem-match=block --subsystem-match=drm --subsystem-match=input --subsystem-match=pci --subsystem-match=serial >/dev/null 2>&1 || true
+    udevadm trigger --subsystem-match=block --subsystem-match=drm --subsystem-match=input --subsystem-match=pci --subsystem-match=serial --subsystem-match=platform --subsystem-match=spmi --subsystem-match=i2c >/dev/null 2>&1 || true
     udevadm settle --timeout=3 >/dev/null 2>&1 || true
 fi
 for mod in pci-pwrctrl-pwrseq ath11k_pci hci_uart; do
