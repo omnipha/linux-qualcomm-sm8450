@@ -1,0 +1,107 @@
+#!/bin/sh
+# Connect WCN6855 WLAN (wlp1s0) to a WPA-PSK or open SSID via wpa_supplicant + udhcpc.
+set -eu
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ -z "$1" ]; then
+	echo "Usage: gt2pro-wifi-connect <ssid> [<psk>]" >&2
+	exit 2
+fi
+
+ssid="$1"
+psk="${2:-}"
+
+iface=""
+for cand in /sys/class/net/wlp* /sys/class/net/wlan*; do
+	if [ -d "${cand}/wireless" ]; then
+		iface="${cand##*/}"
+		break
+	fi
+done
+if [ -z "${iface}" ]; then
+	echo "gt2pro-wifi-connect: no wireless interface found" >&2
+	exit 1
+fi
+
+conf="/run/wpa_supplicant-${iface}.conf"
+ctrl_dir="/run/wpa_supplicant"
+udhcpc_hook="/run/udhcpc-${iface}.sh"
+
+umask 077
+mkdir -p "${ctrl_dir}"
+: > "${conf}"
+chmod 0600 "${conf}"
+
+cat > "${conf}" <<'EOF'
+ctrl_interface=/run/wpa_supplicant
+update_config=0
+EOF
+
+if [ -n "${psk}" ]; then
+	wpa_passphrase "${ssid}" "${psk}" >> "${conf}"
+else
+	python3 - "${ssid}" "${conf}" <<'PY'
+import sys
+ssid, path = sys.argv[1], sys.argv[2]
+escaped = ssid.replace("\\", "\\\\").replace('"', '\\"')
+with open(path, "a", encoding="utf-8") as f:
+    f.write(f'\nnetwork={{\n\tssid="{escaped}"\n\tkey_mgmt=NONE\n}}\n')
+PY
+fi
+
+rfkill unblock wifi >/dev/null 2>&1 || true
+pkill -f "wpa_supplicant.*-i[[:space:]]*${iface}" >/dev/null 2>&1 || true
+rm -f "${ctrl_dir}/${iface}"
+ip link set "${iface}" up
+
+wpa_supplicant -B -i "${iface}" -c "${conf}" >/run/wpa_supplicant-"${iface}".log 2>&1
+
+i=0
+connected=0
+while [ "$i" -lt 50 ]; do
+	if wpa_cli -p "${ctrl_dir}" -i "${iface}" status 2>/dev/null | grep -q "^wpa_state=COMPLETED$"; then
+		connected=1
+		break
+	fi
+	sleep 0.5
+	i=$((i + 1))
+done
+
+if [ "${connected}" -ne 1 ]; then
+	echo "gt2pro-wifi-connect: failed to associate ${iface} with SSID" >&2
+	wpa_cli -p "${ctrl_dir}" -i "${iface}" status >&2 || true
+	exit 1
+fi
+
+cat > "${udhcpc_hook}" <<'EOF'
+#!/bin/sh
+set -u
+case "${1:-}" in
+	deconfig)
+		ip addr flush dev "${interface}" scope global 2>/dev/null || true
+		;;
+	bound|renew)
+		ip addr flush dev "${interface}" scope global 2>/dev/null || true
+		ip addr add "${ip}/${mask}" dev "${interface}"
+		if [ -n "${router:-}" ]; then
+			for r in ${router}; do
+				ip route replace default via "${r}" dev "${interface}" metric 600 2>/dev/null || true
+			done
+		fi
+		if [ -n "${dns:-}" ]; then
+			tmp_res="/run/resolv.conf.wifi.$$"
+			: > "${tmp_res}"
+			for d in ${dns}; do
+				echo "nameserver ${d}" >> "${tmp_res}"
+			done
+			cat "${tmp_res}" > /etc/resolv.conf 2>/dev/null || true
+			rm -f "${tmp_res}"
+		fi
+		;;
+esac
+exit 0
+EOF
+chmod 0755 "${udhcpc_hook}"
+
+busybox udhcpc -i "${iface}" -n -q -t 8 -s "${udhcpc_hook}"
+ip -br addr show "${iface}"
+wpa_cli -p "${ctrl_dir}" -i "${iface}" status | grep -E "^(bssid|ssid|wpa_state|ip_address)=" || true

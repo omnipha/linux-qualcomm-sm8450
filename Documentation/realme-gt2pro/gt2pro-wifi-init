@@ -1,0 +1,38 @@
+#!/bin/sh
+# Bring up WCN6855 WLAN (wlp1s0) and run an initial AP scan on boot.
+set -u
+
+LOG=/run/wifi-scan.log
+: > "${LOG}"
+
+iface=""
+i=0
+while [ "$i" -lt 40 ]; do
+	for cand in /sys/class/net/wlp* /sys/class/net/wlan*; do
+		if [ -d "${cand}/wireless" ]; then
+			iface="${cand##*/}"
+			break 2
+		fi
+	done
+	sleep 0.5
+	i=$((i + 1))
+done
+[ -n "${iface}" ] || exit 0
+
+rfkill unblock wifi >>"${LOG}" 2>&1 || true
+ip link set "${iface}" up >>"${LOG}" 2>&1 || true
+
+i=0
+while [ "$i" -lt 6 ]; do
+	if out="$(iw dev "${iface}" scan 2>&1)"; then
+		printf '%s\n' "${out}" > "${LOG}"
+		if printf '%s\n' "${out}" | grep -q "^BSS "; then
+			exit 0
+		fi
+	else
+		printf '%s\n' "${out}" >> "${LOG}"
+	fi
+	sleep 1
+	i=$((i + 1))
+done
+exit 0

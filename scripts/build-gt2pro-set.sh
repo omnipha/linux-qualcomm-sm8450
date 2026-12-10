@@ -23,6 +23,10 @@ sync_rootfs_helpers() {
 
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-bt-init" \
 		"${mnt}/usr/local/sbin/gt2pro-bt-init"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-wifi-init" \
+		"${mnt}/usr/local/sbin/gt2pro-wifi-init"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-wifi-connect" \
+		"${mnt}/usr/local/bin/gt2pro-wifi-connect"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-reboot-fastboot" \
 		"${mnt}/usr/local/sbin/gt2pro-reboot-fastboot"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \
@@ -35,7 +39,60 @@ sync_rootfs_helpers() {
 	sudo chmod 0644 "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 
 	if [ -d "${mnt}/usr/share/glib-2.0/schemas" ]; then
+		if [ -f "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override" ]; then
+			sudo python3 - "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override" <<'PY'
+import sys
+
+p = sys.argv[1]
+lines = open(p, "r", encoding="utf-8").read().splitlines()
+
+def upsert_kv(lines_in, section, key, val):
+    header = f"[{section}]"
+    out = []
+    in_sec = False
+    found_sec = False
+    wrote_key = False
+    for line in lines_in:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_sec and not wrote_key:
+                out.append(f"{key}={val}")
+                wrote_key = True
+            in_sec = (s == header)
+            if in_sec:
+                found_sec = True
+            out.append(line)
+            continue
+        if in_sec and s.split("=", 1)[0].strip() == key:
+            if not wrote_key:
+                out.append(f"{key}={val}")
+                wrote_key = True
+            continue
+        out.append(line)
+    if in_sec and not wrote_key:
+        out.append(f"{key}={val}")
+        wrote_key = True
+    if not found_sec:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(header)
+        out.append(f"{key}={val}")
+    return out
+
+lines = upsert_kv(lines, "org.gnome.desktop.screensaver:Phosh", "lock-enabled", "false")
+lines = upsert_kv(lines, "org.gnome.desktop.session:Phosh", "idle-delay", "0")
+lines = upsert_kv(lines, "mobi.phosh.shell.lockscreen:Phosh", "require-unlock", "false")
+open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+			sudo chmod 0644 "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override"
+		fi
 		sudo tee "${mnt}/usr/share/glib-2.0/schemas/99_gt2pro_lockscreen.gschema.override" >/dev/null <<'EOF'
+[org.gnome.desktop.screensaver]
+lock-enabled=false
+
+[org.gnome.desktop.session]
+idle-delay=0
+
 [mobi.phosh.shell.lockscreen]
 require-unlock=false
 EOF
@@ -199,7 +256,18 @@ new = """if [ ! -c /dev/dri/renderD128 ] || [ ! -e /sys/bus/platform/drivers/adr
     export LIBGL_ALWAYS_SOFTWARE=1
 fi"""
 if old in s and new not in s:
-    open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+    s = s.replace(old, new, 1)
+
+lock_block = """if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
+    gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
+    gsettings set mobi.phosh.shell.lockscreen require-unlock false 2>/dev/null || true
+fi
+if [ -x /usr/libexec/phosh ]; then"""
+if "gsettings set org.gnome.desktop.screensaver lock-enabled false" not in s:
+    s = s.replace("if [ -x /usr/libexec/phosh ]; then", lock_block, 1)
+s = s.replace("exec /usr/libexec/phosh >/run/phosh.log 2>&1", "exec /usr/libexec/phosh --unlocked >/run/phosh.log 2>&1")
+open(p, "w", encoding="utf-8").write(s)
 PY
 		sudo chmod 0755 "${mnt}/usr/local/bin/gt2pro-phosh-child"
 	fi
@@ -243,6 +311,9 @@ for mod in pci-pwrctrl-pwrseq ath11k_pci hci_uart; do
 done
 if [ -x /usr/local/sbin/gt2pro-bt-init ]; then
     /usr/local/sbin/gt2pro-bt-init &
+fi
+if [ -x /usr/local/sbin/gt2pro-wifi-init ]; then
+    /usr/local/sbin/gt2pro-wifi-init &
 fi
 if [ -x /usr/bin/dbus-daemon ]; then
     /usr/bin/dbus-daemon --system --fork --nopidfile >/run/dbus-system.log 2>&1 || true
