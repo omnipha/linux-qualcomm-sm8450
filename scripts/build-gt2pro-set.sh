@@ -34,6 +34,17 @@ sync_rootfs_helpers() {
 	printf 'ath11k_pci\nhci_uart\n' | sudo tee "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf" >/dev/null
 	sudo chmod 0644 "${mnt}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 
+	if [ -d "${mnt}/usr/share/glib-2.0/schemas" ]; then
+		sudo tee "${mnt}/usr/share/glib-2.0/schemas/99_gt2pro_lockscreen.gschema.override" >/dev/null <<'EOF'
+[mobi.phosh.shell.lockscreen]
+require-unlock=false
+EOF
+		sudo chmod 0644 "${mnt}/usr/share/glib-2.0/schemas/99_gt2pro_lockscreen.gschema.override"
+		if command -v glib-compile-schemas >/dev/null 2>&1; then
+			sudo glib-compile-schemas "${mnt}/usr/share/glib-2.0/schemas"
+		fi
+	fi
+
 	if [ -d "${OUT_DIR}/firmware/qcom/sm8450" ]; then
 		sudo mkdir -p "${mnt}/lib/firmware/qcom/sm8450"
 		sudo cp -a "${OUT_DIR}/firmware/qcom/sm8450/." "${mnt}/lib/firmware/qcom/sm8450/"
