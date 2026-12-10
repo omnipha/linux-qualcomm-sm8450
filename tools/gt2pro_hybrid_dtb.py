@@ -272,6 +272,20 @@ def patch_clocks_and_watchdog(dts: str) -> str:
 \t\t};"""
     dts = replace_node(dts, "/soc/clock-controller@ade0000", camcc_new)
 
+    gpucc_new = (
+        "\t\tclock-controller@3d90000 {\n"
+        "\t\t\tcompatible = \"qcom,sm8450-gpucc\";\n"
+        "\t\t\treg = <0x3d90000 0xa000>;\n"
+        "\t\t\tclocks = <0x1f 0x00 0x23 43 0x23 44>;\n"
+        "\t\t\t#clock-cells = <1>;\n"
+        "\t\t\t#reset-cells = <1>;\n"
+        "\t\t\t#power-domain-cells = <1>;\n"
+        "\t\t\tstatus = \"okay\";\n"
+        "\t\t\tphandle = <0x27>;\n"
+        "\t\t};"
+    )
+    dts = replace_node(dts, "/soc/clock-controller@3d90000", gpucc_new)
+
     wdt_snippet = """\t\twatchdog@17410000 {
 \t\t\tcompatible = "qcom,apss-wdt-sm8450", "qcom,kpss-wdt";
 \t\t\tstatus = "disabled";
@@ -589,16 +603,6 @@ def patch_disable_stock_stubs(dts: str) -> str:
             aud_stub,
             lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
         )
-    dts = replace_node_body(
-        dts,
-        "/soc/kgsl-smmu@3da0000",
-        lambda b: set_prop(b, "compatible", '\t\t\tcompatible = "qcom,qsmmu-v500-disabled";'),
-    )
-    dts = replace_node_body(
-        dts,
-        "/soc/qcom,kgsl-3d0@3d00000",
-        lambda b: set_prop(b, "compatible", '\t\t\tcompatible = "qcom,adreno-gpu-disabled";'),
-    )
     dts = replace_node_body(
         dts,
         "/soc/qcom,smmu_sde_unsec_cb",
@@ -2034,6 +2038,95 @@ def patch_pmic_leds(dts: str) -> str:
     return replace_node_body(dts, "/soc/qcom,spmi@c42d000", _add_pm8350c)
 
 
+def patch_gpu(dts: str) -> str:
+    adreno_smmu_ml = (
+        "\t\tiommu@3da0000 {\n"
+        "\t\t\tcompatible = \"qcom,sm8450-smmu-500\", \"qcom,adreno-smmu\", \"qcom,smmu-500\", \"arm,mmu-500\";\n"
+        "\t\t\treg = <0x3da0000 0x40000>;\n"
+        "\t\t\t#iommu-cells = <2>;\n"
+        "\t\t\t#global-interrupts = <1>;\n"
+        "\t\t\tinterrupts = <0x00 673 0x04 0x00 678 0x04 0x00 679 0x04 0x00 680 0x04 0x00 681 0x04 0x00 682 0x04 0x00 683 0x04 0x00 684 0x04 0x00 685 0x04 0x00 686 0x04 0x00 687 0x04 0x00 422 0x04 0x00 476 0x04 0x00 574 0x04 0x00 575 0x04 0x00 576 0x04 0x00 577 0x04 0x00 659 0x04 0x00 661 0x04 0x00 664 0x04 0x00 665 0x04 0x00 666 0x04 0x00 668 0x04 0x00 669 0x04 0x00 699 0x04 0x00 700 0x04>;\n"
+        "\t\t\tclocks = <0x27 4 0x27 22 0x27 18 0x23 45 0x23 46 0x27 0>;\n"
+        "\t\t\tclock-names = \"gmu\", \"hub\", \"hlos\", \"bus\", \"iface\", \"ahb\";\n"
+        "\t\t\tpower-domains = <0x27 1>;\n"
+        "\t\t\tdma-coherent;\n"
+        "\t\t\tphandle = <0x132>;\n"
+        "\t\t};"
+    )
+    dts = replace_node(dts, "/soc/kgsl-smmu@3da0000", adreno_smmu_ml)
+
+    gpu_ml = (
+        "\t\tgmu@3d6a000 {\n"
+        "\t\t\tcompatible = \"qcom,adreno-gmu-730.1\", \"qcom,adreno-gmu\";\n"
+        "\t\t\treg = <0x3d6a000 0x35000 0x3d50000 0x10000 0xb290000 0x10000>;\n"
+        "\t\t\treg-names = \"gmu\", \"rscc\", \"gmu_pdc\";\n"
+        "\t\t\tinterrupts = <0x00 304 0x04 0x00 305 0x04>;\n"
+        "\t\t\tinterrupt-names = \"hfi\", \"gmu\";\n"
+        "\t\t\tclocks = <0x27 0 0x27 4 0x27 7 0x23 25 0x23 45 0x27 22 0x27 8>;\n"
+        "\t\t\tclock-names = \"ahb\", \"gmu\", \"cxo\", \"axi\", \"memnoc\", \"hub\", \"demet\";\n"
+        "\t\t\tpower-domains = <0x27 1 0x27 0>;\n"
+        "\t\t\tpower-domain-names = \"cx\", \"gx\";\n"
+        "\t\t\tiommus = <0x132 5 0x400>;\n"
+        "\t\t\tqcom,qmp = <0x41>;\n"
+        "\t\t\toperating-points-v2 = <0x71c>;\n"
+        "\t\t\tstatus = \"okay\";\n"
+        "\t\t\tphandle = <0x71b>;\n\n"
+        "\t\t\topp-table {\n"
+        "\t\t\t\tcompatible = \"operating-points-v2\";\n"
+        "\t\t\t\tphandle = <0x71c>;\n\n"
+        "\t\t\t\topp-500000000 {\n"
+        "\t\t\t\t\topp-hz = /bits/ 64 <500000000>;\n"
+        "\t\t\t\t\topp-level = <128>;\n"
+        "\t\t\t\t};\n\n"
+        "\t\t\t\topp-200000000 {\n"
+        "\t\t\t\t\topp-hz = /bits/ 64 <200000000>;\n"
+        "\t\t\t\t\topp-level = <64>;\n"
+        "\t\t\t\t};\n"
+        "\t\t\t};\n"
+        "\t\t};\n\n"
+        "\t\tgpu@3d00000 {\n"
+        "\t\t\tcompatible = \"qcom,adreno-730.1\", \"qcom,adreno\";\n"
+        "\t\t\treg = <0x3d00000 0x40000 0x3d9e000 0x1000 0x3d61000 0x800>;\n"
+        "\t\t\treg-names = \"kgsl_3d0_reg_memory\", \"cx_mem\", \"cx_dbgc\";\n"
+        "\t\t\tinterrupts = <0x00 300 0x04>;\n"
+        "\t\t\tiommus = <0x132 0 0x400 0x132 1 0x400>;\n"
+        "\t\t\toperating-points-v2 = <0x71d>;\n"
+        "\t\t\tqcom,gmu = <0x71b>;\n"
+        "\t\t\t#cooling-cells = <2>;\n"
+        "\t\t\tstatus = \"okay\";\n"
+        "\t\t\tphandle = <0x6a>;\n\n"
+        "\t\t\tzap-shader {\n"
+        "\t\t\t\tmemory-region = <0x252>;\n"
+        "\t\t\t\tfirmware-name = \"qcom/sm8450/a730_zap.mdt\";\n"
+        "\t\t\t};\n\n"
+        "\t\t\topp-table {\n"
+        "\t\t\t\tcompatible = \"operating-points-v2\";\n"
+        "\t\t\t\tphandle = <0x71d>;\n\n"
+        "\t\t\t\topp-818000000 { opp-hz = /bits/ 64 <818000000>; opp-level = <384>; };\n"
+        "\t\t\t\topp-791000000 { opp-hz = /bits/ 64 <791000000>; opp-level = <320>; };\n"
+        "\t\t\t\topp-734000000 { opp-hz = /bits/ 64 <734000000>; opp-level = <256>; };\n"
+        "\t\t\t\topp-640000000 { opp-hz = /bits/ 64 <640000000>; opp-level = <224>; };\n"
+        "\t\t\t\topp-599000000 { opp-hz = /bits/ 64 <599000000>; opp-level = <192>; };\n"
+        "\t\t\t\topp-545000000 { opp-hz = /bits/ 64 <545000000>; opp-level = <144>; };\n"
+        "\t\t\t\topp-492000000 { opp-hz = /bits/ 64 <492000000>; opp-level = <128>; };\n"
+        "\t\t\t\topp-421000000 { opp-hz = /bits/ 64 <421000000>; opp-level = <80>; };\n"
+        "\t\t\t\topp-350000000 { opp-hz = /bits/ 64 <350000000>; opp-level = <64>; };\n"
+        "\t\t\t\topp-317000000 { opp-hz = /bits/ 64 <317000000>; opp-level = <64>; };\n"
+        "\t\t\t\topp-285000000 { opp-hz = /bits/ 64 <285000000>; opp-level = <56>; };\n"
+        "\t\t\t\topp-220000000 { opp-hz = /bits/ 64 <220000000>; opp-level = <56>; };\n"
+        "\t\t\t};\n"
+        "\t\t};"
+    )
+    dts = replace_node(dts, "/soc/qcom,kgsl-3d0@3d00000", gpu_ml)
+    for old_kgsl_stub in ("/soc/qcom,kgsl-iommu@3da0000", "/soc/qcom,gmu@3d69000"):
+        dts = replace_node_body(
+            dts,
+            old_kgsl_stub,
+            lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+        )
+    return dts
+
+
 def patch_symbols(dts: str) -> str:
     # Prune unused Coresight debug/trace symbols so the modified DTB stays well
     # within stock dtb0's 493,518-byte slot while retaining all symbols needed
@@ -2046,6 +2139,7 @@ def patch_symbols(dts: str) -> str:
 
     def _syms(blk: str) -> str:
         blk = blk.replace('"/soc/pinctrl@f000000', '"/soc/pinctrl@f100000')
+        blk = blk.replace('"/soc/qcom,kgsl-3d0@3d00000', '"/soc/gpu@3d00000')
         out_lines = []
         for line in blk.splitlines(keepends=True):
             if re.match(r'^\t\t(?:CPU_PD[0-7]|CLUSTER_PD)\s*=', line):
@@ -2098,6 +2192,7 @@ def build_hybrid_dts(stock_dtb0: bytes, bootargs: str) -> str:
     dts = patch_add_mainline_nodes(dts)
     dts = patch_remoteprocs(dts)
     dts = patch_pmic_leds(dts)
+    dts = patch_gpu(dts)
     dts = patch_symbols(dts)
     return dts
 

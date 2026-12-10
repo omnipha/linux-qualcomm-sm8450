@@ -145,11 +145,63 @@ EOF
 			"${mnt}/etc/systemd/system/multi-user.target.wants/gt2pro-adsp-power.service"
 	fi
 
-	if [ -d "${OUT_DIR}/firmware/qcom/sm8450" ]; then
-		sudo mkdir -p "${mnt}/lib/firmware/qcom/sm8450"
-		sudo cp -a "${OUT_DIR}/firmware/qcom/sm8450/." "${mnt}/lib/firmware/qcom/sm8450/"
-		sudo chown -R root:root "${mnt}/lib/firmware/qcom/sm8450"
-		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom/sm8450"
+	if [ -d "${OUT_DIR}/firmware/qcom" ]; then
+		sudo mkdir -p "${mnt}/lib/firmware/qcom"
+		sudo cp -a "${OUT_DIR}/firmware/qcom/." "${mnt}/lib/firmware/qcom/"
+		sudo chown -R root:root "${mnt}/lib/firmware/qcom"
+		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom"
+	fi
+
+	if [ -f "${mnt}/usr/local/bin/phoc" ]; then
+		sudo python3 - "${mnt}/usr/local/bin/phoc" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, "r", encoding="utf-8").read()
+old = """has_gpu=0
+for drv in /sys/class/drm/card*/device/driver; do
+    [ -e "$drv" ] || continue
+    target="$(readlink -f "$drv" 2>/dev/null || true)"
+    case "$target" in
+        *adreno*|*kgsl*) has_gpu=1 ;;
+    esac
+done
+if [ "$has_gpu" -eq 0 ] && ! grep -qiE 'adreno.*initialized|kgsl-3d0.*bound' /run/pstore/live-dmesg.txt 2>/dev/null; then
+    export WLR_RENDERER="${WLR_RENDERER:-pixman}"
+fi"""
+new = """has_gpu=0
+for drv in /sys/class/drm/card*/device/driver /sys/bus/platform/drivers/adreno/*.gpu; do
+    [ -e "$drv" ] || continue
+    target="$(readlink -f "$drv" 2>/dev/null || true)"
+    case "$target" in
+        *adreno*|*kgsl*|*/3d00000.gpu)
+            [ -c /dev/dri/renderD128 ] && has_gpu=1
+            ;;
+    esac
+done
+if [ "$has_gpu" -eq 0 ] && ! grep -qiE 'adreno.*initialized|kgsl-3d0.*bound' /run/pstore/live-dmesg.txt 2>/dev/null; then
+    export WLR_RENDERER="${WLR_RENDERER:-pixman}"
+elif [ "$has_gpu" -eq 1 ]; then
+    export WLR_RENDERER="${WLR_RENDERER:-gles2}"
+fi"""
+if old in s:
+    open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PY
+		sudo chmod 0755 "${mnt}/usr/local/bin/phoc"
+	fi
+
+	if [ -f "${mnt}/usr/local/bin/gt2pro-phosh-child" ]; then
+		sudo python3 - "${mnt}/usr/local/bin/gt2pro-phosh-child" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p, "r", encoding="utf-8").read()
+old = "export LIBGL_ALWAYS_SOFTWARE=1"
+new = """if [ ! -c /dev/dri/renderD128 ] || [ ! -e /sys/bus/platform/drivers/adreno/3d00000.gpu ]; then
+    export LIBGL_ALWAYS_SOFTWARE=1
+fi"""
+if old in s and new not in s:
+    open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
+PY
+		sudo chmod 0755 "${mnt}/usr/local/bin/gt2pro-phosh-child"
 	fi
 
 	sudo tee "${mnt}/init" >/dev/null <<'EOF'
