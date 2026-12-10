@@ -4852,13 +4852,20 @@ static int haptics_parse_dt(struct haptics_chip *chip)
 	}
 
 	chip->fifo_empty_irq = platform_get_irq_byname(pdev, "fifo-empty");
+	if (chip->fifo_empty_irq < 0)
+		return chip->fifo_empty_irq;
 	if (!chip->fifo_empty_irq) {
 		dev_err(chip->dev, "Get fifo-empty IRQ failed\n");
 		return -EINVAL;
 	}
 
 	config->vmax_mv = DEFAULT_VMAX_MV;
-	of_property_read_u32(node, "qcom,vmax-mv", &config->vmax_mv);
+	if (of_property_read_u32(node, "qcom,vmax-mv", &config->vmax_mv) < 0) {
+		u32 vmax_uv;
+
+		if (!of_property_read_u32(node, "qcom,vmax-microvolt", &vmax_uv))
+			config->vmax_mv = vmax_uv / 1000;
+	}
 	if (config->vmax_mv >= MAX_VMAX_MV) {
 		dev_err(chip->dev, "qcom,vmax-mv (%d) exceed the max value: %d\n",
 				config->vmax_mv, MAX_VMAX_MV);

@@ -10,20 +10,22 @@ maintainers:
   - Fenglin Wu <fenglin.wu@oss.qualcomm.com>
 
 description: |
-  Certain Qualcomm PMICs integrate a haptics module, such as the HAP530_HV haptics
-  module in the PMIH0108 PMIC, which drives an LRA (Linear Resonant Actuator) with
-  an output voltage up to 10 V. Several play modes are supported in HAP530_HV:
+  Certain Qualcomm PMICs integrate a haptics module, such as the HAP520/HAP520_HV
+  module in PM8350B, HAP520_MV in PM5100, and HAP530_HV in PMIH0108, which
+  drives an LRA (Linear Resonant Actuator) or ERM with an output voltage up to
+  10-11 V. Several play modes are supported:
 
     DIRECT_PLAY: The hardware outputs sinusoidal waveforms whose period is
       defined by qcom,lra-period-us and whose peak voltage is defined by
-      qcom,vmax-microvolt. The driving amplitude can be scaled in the range
-      [0, 255] via a single register byte.  Hardware-based LRA auto-resonance
-      tracking is enabled by default in this mode, allowing the haptics engine
-      to follow the actual resonant frequency of the LRA and update the driving
-      period accordingly to achieve stronger vibration magnitude.
+      qcom,vmax-microvolt (or qcom,vmax-mv). The driving amplitude can be scaled
+      in the range [0, 255] via a single register byte. Hardware-based LRA
+      auto-resonance tracking is enabled by default in this mode, allowing the
+      haptics engine to follow the actual resonant frequency of the LRA and
+      update the driving period accordingly to achieve stronger vibration
+      magnitude.
 
     FIFO: The hardware can play an arbitrary waveform composed of a sequence
-      of 8-bit samples at a configurable play rate.  Samples are pre-filled
+      of 8-bit samples at a configurable play rate. Samples are pre-filled
       into the internal FIFO memory of the haptics module and continuously
       replenished via the FIFO-empty IRQ until all samples have been played.
       An 8K-byte FIFO memory bank is available in the HAP530_HV haptics module,
@@ -47,7 +49,7 @@ description: |
         with the period defined in qcom,lra-period-us.
       -- 8/9/10/11/12/13(8KHz/16KHz/24KHz/32KHz/44.1KHz/48KHz): the FIFO
         data is treated as PCM samples and drives the output with an
-        arbitrarily shaped waveform.  This mode is typically used to define
+        arbitrarily shaped waveform. This mode is typically used to define
         custom driving waveforms for specific vibration effects such as fast
         attack, crisp brake, etc.
 
@@ -63,19 +65,30 @@ description: |
 
 properties:
   compatible:
-    items:
-      - const: qcom,pmih0108-haptics
-      - const: qcom,spmi-haptics
+    oneOf:
+      - items:
+          - const: qcom,pmih0108-haptics
+          - const: qcom,spmi-haptics
+      - items:
+          - enum:
+              - qcom,pm8350b-haptics
+              - qcom,pm5100-haptics
+          - const: qcom,hv-haptics
+      - const: qcom,hv-haptics
 
   reg:
+    minItems: 2
     items:
       - description: HAP_CFG module base address
       - description: HAP_PTN module base address
+      - description: HAP_HBST module base address
 
   reg-names:
+    minItems: 2
     items:
       - const: cfg
       - const: ptn
+      - const: hbst
 
   interrupts:
     maxItems: 1
@@ -83,6 +96,40 @@ properties:
   interrupt-names:
     items:
       - const: fifo-empty
+
+  nvmem-cells:
+    maxItems: 1
+    description: NVMEM cell storing closed-loop brake calibration data.
+
+  nvmem-cell-names:
+    items:
+      - const: hap_cl_brake
+
+  nvmem:
+    maxItems: 1
+    description: SDAM NVMEM device used for haptics hardware configuration.
+
+  nvmem-names:
+    items:
+      - const: hap_cfg_sdam
+
+  qcom,pbs:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Phandle to the PMIC PBS node for boost and brake sequences.
+
+  qcom,pbs-client:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    deprecated: true
+    description: Legacy phandle to the PMIC PBS node.
+
+  qcom,hpwr-supply:
+    description: External high-power regulator supply for non-hBoost configurations.
+
+  qcom,hpwr-voltage-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 4000
+    description: Regulated voltage in millivolts for qcom,hpwr-supply.
 
   qcom,vmax-microvolt:
     description:
@@ -94,23 +141,127 @@ properties:
     maximum: 10000000
     multipleOf: 50000
 
+  qcom,vmax-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 11000
+    description:
+      Maximum allowed output driving voltage in millivolts for qcom,hv-haptics
+      PMICs such as PM8350B.
+
   qcom,lra-period-us:
     description:
       LRA actuator initial resonance period in microseconds
-      (1,000,000 / resonant_freq_hz).  Used to configure T_LRA-based play
+      (1,000,000 / resonant_freq_hz). Used to configure T_LRA-based play
       rates and the auto-resonance zero-crossing window. It could be also used
       as the initial period if the LRA wants to be driven off resonance.
     minimum: 5
     maximum: 20475
-    multipleOf: 5
+
+  qcom,fifo-empty-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: FIFO empty interrupt threshold in bytes.
+
+  qcom,brake-mode:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+    description: Default braking mode (0=open-loop, 1=close-loop, 2=predictive, 3=auto).
+
+  qcom,brake-disable:
+    type: boolean
+    description: Disable automatic braking after waveform playback.
+
+  qcom,brake-pattern:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 1
+    maxItems: 8
+    description: Braking waveform sample amplitudes (up to 8 samples).
+
+  qcom,drv-sig-shape:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2]
+    description: Drive waveform shape (0=square, 1=sine, 2=no modulation).
+
+  qcom,brake-sig-shape:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2]
+    description: Brake waveform shape (0=square, 1=sine, 2=no modulation).
+
+  qcom,brake-sine-gain:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 3
+    description: Brake sine gain multiplier index (0=x1, 1=x2, 2=x4, 3=x8).
+
+  qcom,use-erm:
+    type: boolean
+    description: Configure actuator type as ERM instead of LRA.
+
+  qcom,rt-imp-detect:
+    type: boolean
+    description: Enable real-time LRA impedance detection (HAP525_HV and later).
+
+  qcom,sw-cmd-freq-detect:
+    type: boolean
+    description: Enable software-commanded resonant frequency detection.
+
+  qcom,hbst-ovp-trim:
+    type: boolean
+    description: Trigger PBS sequence to trim hBoost OVP (HAP525_HV and later).
 
 required:
   - compatible
   - reg
-  - reg-names
   - interrupts
   - interrupt-names
-  - qcom,vmax-microvolt
-  - qcom,lra-period-us
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,spmi-haptics
+    then:
+      properties:
+        reg:
+          maxItems: 2
+        qcom,lra-period-us:
+          multipleOf: 5
+      required:
+        - reg-names
+        - qcom,vmax-microvolt
+        - qcom,lra-period-us
 
 additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/input/qcom,hv-haptics.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    spmi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        haptics@f000 {
+            compatible = "qcom,pm8350b-haptics", "qcom,hv-haptics";
+            reg = <0xf000>, <0xf100>, <0xf200>;
+            interrupts = <0x3 0xf0 0x1 IRQ_TYPE_EDGE_RISING>;
+            interrupt-names = "fifo-empty";
+
+            nvmem-cells = <&hap_cl_brake>;
+            nvmem-cell-names = "hap_cl_brake";
+            nvmem = <&pmk8350_sdam_46>;
+            nvmem-names = "hap_cfg_sdam";
+            qcom,pbs = <&pm8350b_pbs2>;
+
+            qcom,vmax-mv = <1680>;
+            qcom,lra-period-us = <5882>;
+            qcom,brake-mode = <BRAKE_CLOSE_LOOP>;
+            qcom,brake-pattern = /bits/ 8 <0xff 0x3f 0x1f>;
+            qcom,drv-sig-shape = <WF_SINE>;
+            qcom,brake-sig-shape = <WF_SINE>;
+            qcom,fifo-empty-threshold = <480>;
+        };
+    };
