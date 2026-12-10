@@ -520,6 +520,30 @@ def patch_pinctrl(dts: str) -> str:
 \t\t\t\tdrive-strength = <2>;
 \t\t\t\tbias-pull-down;
 \t\t\t\tphandle = <0x71a>;
+\t\t\t};
+
+\t\t\tcam-mclk1-ml-state {
+\t\t\t\tpins = "gpio101";
+\t\t\t\tfunction = "cam_mclk";
+\t\t\t\tdrive-strength = <6>;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x725>;
+\t\t\t};
+
+\t\t\tcam-mclk2-ml-state {
+\t\t\t\tpins = "gpio102";
+\t\t\t\tfunction = "cam_mclk";
+\t\t\t\tdrive-strength = <6>;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x726>;
+\t\t\t};
+
+\t\t\tcam-mclk3-ml-state {
+\t\t\t\tpins = "gpio103";
+\t\t\t\tfunction = "cam_mclk";
+\t\t\t\tdrive-strength = <6>;
+\t\t\t\tbias-disable;
+\t\t\t\tphandle = <0x727>;
 \t\t\t};"""
 
     def _tlmm(blk: str) -> str:
@@ -608,6 +632,11 @@ def patch_disable_stock_stubs(dts: str) -> str:
     dts = replace_node_body(
         dts,
         "/soc/qcom,smmu_sde_unsec_cb",
+        lambda b: del_prop(b, "iommus"),
+    )
+    dts = replace_node_body(
+        dts,
+        "/soc/qcom,cam_smmu/msm_cam_smmu_ife",
         lambda b: del_prop(b, "iommus"),
     )
 
@@ -740,7 +769,9 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
 \t\t\t\tvdd-s1-supply = <0x571>;
 \t\t\t\tvdd-bob-supply = <0x571>;
 \t\t\t\tvdd-l1-l12-supply = <0x579>;
+\t\t\t\tvdd-l2-l8-supply = <0x579>;
 \t\t\t\tvdd-l3-l4-l5-l7-l13-supply = <0x579>;
+\t\t\t\tvdd-l10-supply = <0x576>;
 
 \t\t\t\tsmps1 {
 \t\t\t\t\tregulator-name = "pm8350c_s1";
@@ -765,12 +796,28 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
 \t\t\t\t\tphandle = <0x57a>;
 \t\t\t\t};
 
+\t\t\t\tldo2 {
+\t\t\t\t\tregulator-name = "pm8350c_l2";
+\t\t\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x729>;
+\t\t\t\t};
+
 \t\t\t\tldo3 {
 \t\t\t\t\tregulator-name = "pm8350c_l3";
 \t\t\t\t\tregulator-min-microvolt = <3008000>;
 \t\t\t\t\tregulator-max-microvolt = <3304000>;
 \t\t\t\t\tregulator-initial-mode = <0x03>;
 \t\t\t\t\tphandle = <0x630>;
+\t\t\t\t};
+
+\t\t\t\tldo10 {
+\t\t\t\t\tregulator-name = "pm8350c_l10";
+\t\t\t\t\tregulator-min-microvolt = <1104000>;
+\t\t\t\t\tregulator-max-microvolt = <1200000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x72a>;
 \t\t\t\t};
 
 \t\t\t\tldo12 {
@@ -814,6 +861,72 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
 \t\t\t\t\tregulator-max-microvolt = <1800000>;
 \t\t\t\t\tregulator-initial-mode = <0x03>;
 \t\t\t\t\tphandle = <0x631>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\tregulators-5 {
+\t\t\t\tcompatible = "qcom,pm8010-rpmh-regulators";
+\t\t\t\tqcom,pmic-id = "i";
+\t\t\t\tvdd-l1-l2-supply = <0x576>;
+\t\t\t\tvdd-l3-l4-supply = <0x579>;
+\t\t\t\tvdd-l5-supply = <0x601>;
+\t\t\t\tvdd-l6-supply = <0x579>;
+\t\t\t\tvdd-l7-supply = <0x579>;
+
+\t\t\t\tldo1 {
+\t\t\t\t\tregulator-name = "pm8010i_l1";
+\t\t\t\t\tregulator-min-microvolt = <1104000>;
+\t\t\t\t\tregulator-max-microvolt = <1104000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x72b>;
+\t\t\t\t};
+
+\t\t\t\tldo2 {
+\t\t\t\t\tregulator-name = "pm8010i_l2";
+\t\t\t\t\tregulator-min-microvolt = <1056000>;
+\t\t\t\t\tregulator-max-microvolt = <1056000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x72c>;
+\t\t\t\t};
+
+\t\t\t\tldo3 {
+\t\t\t\t\tregulator-name = "pm8010i_l3";
+\t\t\t\t\tregulator-min-microvolt = <2800000>;
+\t\t\t\t\tregulator-max-microvolt = <2904000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x72d>;
+\t\t\t\t};
+
+\t\t\t\tldo4 {
+\t\t\t\t\tregulator-name = "pm8010i_l4";
+\t\t\t\t\tregulator-min-microvolt = <2800000>;
+\t\t\t\t\tregulator-max-microvolt = <2800000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x72e>;
+\t\t\t\t};
+
+\t\t\t\tldo5 {
+\t\t\t\t\tregulator-name = "pm8010i_l5";
+\t\t\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x72f>;
+\t\t\t\t};
+
+\t\t\t\tldo6 {
+\t\t\t\t\tregulator-name = "pm8010i_l6";
+\t\t\t\t\tregulator-min-microvolt = <2800000>;
+\t\t\t\t\tregulator-max-microvolt = <2800000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x730>;
+\t\t\t\t};
+
+\t\t\t\tldo7 {
+\t\t\t\t\tregulator-name = "pm8010i_l7";
+\t\t\t\t\tregulator-min-microvolt = <2800000>;
+\t\t\t\t\tregulator-max-microvolt = <2960000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x731>;
 \t\t\t\t};
 \t\t\t};
 """
@@ -1285,6 +1398,33 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\tclock-frequency = <400000>;
 \t\t\t\t#address-cells = <1>;
 \t\t\t\t#size-cells = <0>;
+
+\t\t\t\tcamera@10 {
+\t\t\t\t\tcompatible = "sony,imx766";
+\t\t\t\t\treg = <0x10>;
+\t\t\t\t\tclocks = <0x26 78>;
+\t\t\t\t\tassigned-clocks = <0x26 78>;
+\t\t\t\t\tassigned-clock-rates = <19200000>;
+\t\t\t\t\tpinctrl-names = "default";
+\t\t\t\t\tpinctrl-0 = <0x725>;
+\t\t\t\t\tvio-supply = <0x729>;
+\t\t\t\t\tvana-supply = <0x72d>;
+\t\t\t\t\tvana1-supply = <0x72f>;
+\t\t\t\t\tvdig-supply = <0x72b>;
+\t\t\t\t\treset-gpios = <0x9e 120 1>;
+\t\t\t\t\trotation = <90>;
+\t\t\t\t\torientation = <1>;
+
+\t\t\t\t\tport {
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tbus-type = <1>;
+\t\t\t\t\t\t\tdata-lanes = <0 1 2>;
+\t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <537600000>;
+\t\t\t\t\t\t\tremote-endpoint = <0x732>;
+\t\t\t\t\t\t\tphandle = <0x736>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 
 \t\t\ti2c-bus@1 {
@@ -1292,6 +1432,31 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\tclock-frequency = <400000>;
 \t\t\t\t#address-cells = <1>;
 \t\t\t\t#size-cells = <0>;
+
+\t\t\t\tcamera@10 {
+\t\t\t\t\tcompatible = "samsung,s5kjn1";
+\t\t\t\t\treg = <0x10>;
+\t\t\t\t\tclocks = <0x26 80>;
+\t\t\t\t\tassigned-clocks = <0x26 80>;
+\t\t\t\t\tassigned-clock-rates = <19200000>;
+\t\t\t\t\tpinctrl-names = "default";
+\t\t\t\t\tpinctrl-0 = <0x726>;
+\t\t\t\t\tvdda-supply = <0x72e>;
+\t\t\t\t\tvddd-supply = <0x72a>;
+\t\t\t\t\tvddio-supply = <0x729>;
+\t\t\t\t\treset-gpios = <0x9e 24 1>;
+\t\t\t\t\trotation = <90>;
+\t\t\t\t\torientation = <1>;
+
+\t\t\t\t\tport {
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <700000000>;
+\t\t\t\t\t\t\tremote-endpoint = <0x733>;
+\t\t\t\t\t\t\tphandle = <0x737>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};
 
@@ -1314,6 +1479,30 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\tclock-frequency = <400000>;
 \t\t\t\t#address-cells = <1>;
 \t\t\t\t#size-cells = <0>;
+
+\t\t\t\tcamera@37 {
+\t\t\t\t\tcompatible = "galaxycore,gc02m1b";
+\t\t\t\t\treg = <0x37>;
+\t\t\t\t\tclocks = <0x26 82>;
+\t\t\t\t\tassigned-clocks = <0x26 82>;
+\t\t\t\t\tassigned-clock-rates = <19200000>;
+\t\t\t\t\tpinctrl-names = "default";
+\t\t\t\t\tpinctrl-0 = <0x727>;
+\t\t\t\t\tdovdd-supply = <0x729>;
+\t\t\t\t\tavdd-supply = <0x72e>;
+\t\t\t\t\treset-gpios = <0x9e 118 1>;
+\t\t\t\t\trotation = <270>;
+\t\t\t\t\torientation = <1>;
+
+\t\t\t\t\tport {
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tdata-lanes = <1>;
+\t\t\t\t\t\t\tlink-frequencies = /bits/ 64 <336000000>;
+\t\t\t\t\t\t\tremote-endpoint = <0x735>;
+\t\t\t\t\t\t\tphandle = <0x738>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 
 \t\t\ti2c-bus@1 {
@@ -1321,6 +1510,74 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\tclock-frequency = <400000>;
 \t\t\t\t#address-cells = <1>;
 \t\t\t\t#size-cells = <0>;
+\t\t\t};
+\t\t};
+
+\t\tisp-ml@acb7000 {
+\t\t\tcompatible = "qcom,sm8450-camss";
+\t\t\treg = <0xacb7000 0xd00 0xacb9000 0xd00 0xacbb000 0xd00 0xacc6000 0xa00 0xacca000 0xa00 0xacb6000 0x1000 0xace4000 0x2000 0xace6000 0x2000 0xace8000 0x2000 0xacea000 0x2000 0xacec000 0x2000 0xacee000 0x2000 0xac62000 0xf000 0xac71000 0xf000 0xac80000 0xf000 0xacc7000 0x1800 0xaccb000 0x1800>;
+\t\t\treg-names = "csid0", "csid1", "csid2", "csid_lite0", "csid_lite1", "csid_wrapper", "csiphy0", "csiphy1", "csiphy2", "csiphy3", "csiphy4", "csiphy5", "vfe0", "vfe1", "vfe2", "vfe_lite0", "vfe_lite1";
+\t\t\tclocks = <0x26 4 0x26 12 0x26 14 0x26 18 0x26 15 0x26 16 0x26 17 0x26 36 0x26 39 0x26 24 0x26 40 0x26 26 0x26 41 0x26 28 0x26 42 0x26 30 0x26 43 0x26 32 0x26 44 0x26 34 0x26 38 0x23 16 0x26 50 0x26 53 0x26 54 0x26 57 0x26 58 0x26 61 0x26 63 0x26 62 0x26 65 0x26 66>;
+\t\t\tclock-names = "camnoc_axi", "cpas_ahb", "cpas_fast_ahb_clk", "cpas_ife_lite", "cpas_vfe0", "cpas_vfe1", "cpas_vfe2", "csid", "csiphy0", "csiphy0_timer", "csiphy1", "csiphy1_timer", "csiphy2", "csiphy2_timer", "csiphy3", "csiphy3_timer", "csiphy4", "csiphy4_timer", "csiphy5", "csiphy5_timer", "csiphy_rx", "gcc_axi_hf", "vfe0", "vfe0_fast_ahb", "vfe1", "vfe1_fast_ahb", "vfe2", "vfe2_fast_ahb", "vfe_lite", "vfe_lite_ahb", "vfe_lite_cphy_rx", "vfe_lite_csid";
+\t\t\tinterrupts = <0 464 4 0 466 4 0 640 4 0 468 4 0 359 4 0 477 4 0 478 4 0 479 4 0 448 4 0 122 4 0 89 4 0 465 4 0 467 4 0 641 4 0 469 4 0 360 4>;
+\t\t\tinterrupt-names = "csid0", "csid1", "csid2", "csid_lite0", "csid_lite1", "csiphy0", "csiphy1", "csiphy2", "csiphy3", "csiphy4", "csiphy5", "vfe0", "vfe1", "vfe2", "vfe_lite0", "vfe_lite1";
+\t\t\tinterconnects = <0x9c 2 3 0x9d 5 3 0x31b 0 7 0x43 1 7>;
+\t\t\tinterconnect-names = "ahb", "hf_0_mnoc";
+\t\t\tiommus = <0x96 0x800 0x460>;
+\t\t\tpower-domains = <0x26 3 0x26 4 0x26 5 0x26 8>;
+\t\t\tpower-domain-names = "ife0", "ife1", "ife2", "top";
+\t\t\tvdda-phy-supply = <0x577>;
+\t\t\tvdda-pll-supply = <0x589>;
+\t\t\tstatus = "okay";
+
+\t\t\tports {
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
+
+\t\t\t\tport@0 {
+\t\t\t\t\treg = <0>;
+\t\t\t\t};
+
+\t\t\t\tport@1 {
+\t\t\t\t\treg = <1>;
+
+\t\t\t\t\tendpoint {
+\t\t\t\t\t\tbus-type = <1>;
+\t\t\t\t\t\tdata-lanes = <0 1 2>;
+\t\t\t\t\t\tremote-endpoint = <0x736>;
+\t\t\t\t\t\tphandle = <0x732>;
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\tport@2 {
+\t\t\t\t\treg = <2>;
+\t\t\t\t};
+
+\t\t\t\tport@3 {
+\t\t\t\t\treg = <3>;
+
+\t\t\t\t\tendpoint {
+\t\t\t\t\t\tclock-lanes = <0>;
+\t\t\t\t\t\tdata-lanes = <1 2 3 4>;
+\t\t\t\t\t\tremote-endpoint = <0x737>;
+\t\t\t\t\t\tphandle = <0x733>;
+\t\t\t\t\t};
+\t\t\t\t};
+
+\t\t\t\tport@4 {
+\t\t\t\t\treg = <4>;
+\t\t\t\t};
+
+\t\t\t\tport@5 {
+\t\t\t\t\treg = <5>;
+
+\t\t\t\t\tendpoint {
+\t\t\t\t\t\tclock-lanes = <0>;
+\t\t\t\t\t\tdata-lanes = <1>;
+\t\t\t\t\t\tremote-endpoint = <0x738>;
+\t\t\t\t\t\tphandle = <0x735>;
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};
 
@@ -2210,6 +2467,7 @@ def patch_symbols(dts: str) -> str:
         "/soc/tpda@", "/soc/tpdm@", "/soc/funnel", "/soc/replicator",
         "/soc/tmc@", "/soc/cti@", "/soc/ete", "/soc/ssc_etm", "/soc/audio_etm",
         "/soc/tpdm_", "/soc/lpass_stm", "/soc/sensor_stm", "/soc/tgu@",
+        "/soc/qcom,cam-cpas@ac13000/camera-bus-nodes",
     )
 
     def _syms(blk: str) -> str:
