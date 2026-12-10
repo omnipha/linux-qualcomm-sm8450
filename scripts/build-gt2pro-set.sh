@@ -111,6 +111,7 @@ def main():
             "soundwire_qcom", "snd_soc_wcd938x_sdw", "snd_soc_wcd938x",
             "snd_soc_sc8280xp", "fastrpc",
             "leds_qcom_flash", "leds_qcom_lpg", "nxp_nci_i2c",
+            "camcc_sm8450", "i2c_qcom_cci",
         ], check=False)
         print("ADSP_POWER_READY")
     finally:

@@ -258,6 +258,20 @@ def patch_clocks_and_watchdog(dts: str) -> str:
 \t\t};"""
     dts = replace_node(dts, "/soc/clock-controller@af00000", dispcc_new)
 
+    camcc_new = """\t\tclock-controller@ade0000 {
+\t\t\tcompatible = "qcom,sm8450-camcc";
+\t\t\treg = <0xade0000 0x20000>;
+\t\t\tclocks = <0x23 15 0x1f 0x00 0x1f 0x01 0x20>;
+\t\t\tpower-domains = <0x572 6 0x572 10>;
+\t\t\trequired-opps = <0x574 0x574>;
+\t\t\t#clock-cells = <1>;
+\t\t\t#reset-cells = <1>;
+\t\t\t#power-domain-cells = <1>;
+\t\t\tstatus = "okay";
+\t\t\tphandle = <0x26>;
+\t\t};"""
+    dts = replace_node(dts, "/soc/clock-controller@ade0000", camcc_new)
+
     wdt_snippet = """\t\twatchdog@17410000 {
 \t\t\tcompatible = "qcom,apss-wdt-sm8450", "qcom,kpss-wdt";
 \t\t\tstatus = "disabled";
@@ -427,6 +441,70 @@ def patch_pinctrl(dts: str) -> str:
 \t\t\t\tbias-pull-down;
 \t\t\t\tinput-enable;
 \t\t\t\tphandle = <0x712>;
+\t\t\t};
+
+\t\t\tcci0-default-ml-state {
+\t\t\t\tpins = "gpio110", "gpio111";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x713>;
+\t\t\t};
+
+\t\t\tcci1-default-ml-state {
+\t\t\t\tpins = "gpio112", "gpio113";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x714>;
+\t\t\t};
+
+\t\t\tcci0-sleep-ml-state {
+\t\t\t\tpins = "gpio110", "gpio111";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x715>;
+\t\t\t};
+
+\t\t\tcci1-sleep-ml-state {
+\t\t\t\tpins = "gpio112", "gpio113";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x716>;
+\t\t\t};
+
+\t\t\tcci2-default-ml-state {
+\t\t\t\tpins = "gpio114", "gpio115";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x717>;
+\t\t\t};
+
+\t\t\tcci3-default-ml-state {
+\t\t\t\tpins = "gpio208", "gpio209";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x718>;
+\t\t\t};
+
+\t\t\tcci2-sleep-ml-state {
+\t\t\t\tpins = "gpio114", "gpio115";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x719>;
+\t\t\t};
+
+\t\t\tcci3-sleep-ml-state {
+\t\t\t\tpins = "gpio208", "gpio209";
+\t\t\t\tfunction = "cci_i2c";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tphandle = <0x71a>;
 \t\t\t};"""
 
     def _tlmm(blk: str) -> str:
@@ -494,6 +572,12 @@ def patch_disable_stock_stubs(dts: str) -> str:
         "/soc/qcom,gpi-dma@a00000",
         lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
     )
+    for cci_stub in ("/soc/qcom,cci0@ac15000", "/soc/qcom,cci1@ac16000"):
+        dts = replace_node_body(
+            dts,
+            cci_stub,
+            lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+        )
     for aud_stub in (
         "/soc/spf_core_platform",
         "/soc/qcom,msm-dai-cdc-dma",
@@ -1157,6 +1241,64 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\tpinctrl-names = "default";
 \t\t\t\t\tpinctrl-0 = <0x712>;
 \t\t\t\t};
+\t\t\t};
+\t\t};
+
+\t\tcci-ml@ac15000 {
+\t\t\tcompatible = "qcom,sm8450-cci", "qcom,msm8996-cci";
+\t\t\treg = <0xac15000 0x1000>;
+\t\t\tinterrupts = <0x00 460 0x01>;
+\t\t\tpower-domains = <0x26 8>;
+\t\t\tclocks = <0x26 4 0x26 123 0x26 12 0x26 7 0x26 8>;
+\t\t\tclock-names = "camnoc_axi", "slow_ahb_src", "cpas_ahb", "cci", "cci_src";
+\t\t\tpinctrl-0 = <0x713 0x714>;
+\t\t\tpinctrl-1 = <0x715 0x716>;
+\t\t\tpinctrl-names = "default", "sleep";
+\t\t\tstatus = "okay";
+\t\t\t#address-cells = <1>;
+\t\t\t#size-cells = <0>;
+
+\t\t\ti2c-bus@0 {
+\t\t\t\treg = <0>;
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
+\t\t\t};
+
+\t\t\ti2c-bus@1 {
+\t\t\t\treg = <1>;
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
+\t\t\t};
+\t\t};
+
+\t\tcci-ml@ac16000 {
+\t\t\tcompatible = "qcom,sm8450-cci", "qcom,msm8996-cci";
+\t\t\treg = <0xac16000 0x1000>;
+\t\t\tinterrupts = <0x00 271 0x01>;
+\t\t\tpower-domains = <0x26 8>;
+\t\t\tclocks = <0x26 4 0x26 123 0x26 12 0x26 9 0x26 10>;
+\t\t\tclock-names = "camnoc_axi", "slow_ahb_src", "cpas_ahb", "cci", "cci_src";
+\t\t\tpinctrl-0 = <0x717 0x718>;
+\t\t\tpinctrl-1 = <0x719 0x71a>;
+\t\t\tpinctrl-names = "default", "sleep";
+\t\t\tstatus = "okay";
+\t\t\t#address-cells = <1>;
+\t\t\t#size-cells = <0>;
+
+\t\t\ti2c-bus@0 {
+\t\t\t\treg = <0>;
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
+\t\t\t};
+
+\t\t\ti2c-bus@1 {
+\t\t\t\treg = <1>;
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
 \t\t\t};
 \t\t};
 
