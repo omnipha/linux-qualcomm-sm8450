@@ -59,6 +59,8 @@ PY
 		"${mnt}/usr/local/sbin/gt2pro-reboot-fastboot"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-kernel-update" \
 		"${mnt}/usr/local/sbin/gt2pro-kernel-update"
+	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-live-dmesg" \
+		"${mnt}/usr/local/sbin/gt2pro-live-dmesg"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture.py" \
 		"${mnt}/usr/local/bin/gt2pro-tap-capture.py"
 	sudo install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-tap-capture-start" \
@@ -339,6 +341,9 @@ fi
 for mod in pci-pwrctrl-pwrseq ath11k_pci hci_uart; do
     modprobe "${mod}" >/dev/null 2>&1 || true
 done
+if [ -x /usr/local/sbin/gt2pro-live-dmesg ]; then
+    /usr/local/sbin/gt2pro-live-dmesg >/run/live-dmesg-svc.log 2>&1 &
+fi
 if [ -x /usr/local/sbin/gt2pro-bt-init ]; then
     /usr/local/sbin/gt2pro-bt-init &
 fi

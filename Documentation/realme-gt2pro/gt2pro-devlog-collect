@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-3-Clause
+# Host-side persistent dmesg -w stream + UI/WLAN liveness collector for mb009.
+# Writes immutable per-session logs into out/dist/devlog/ over WLAN SSH
+# (preferred) or USB SSH fallback so pre-disconnect kernel lines survive reboots.
+set -u
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DEVLOG_DIR="${DEVLOG_DIR:-${REPO_ROOT}/out/dist/devlog}"
+PHONE_WLAN_MAC="${PHONE_WLAN_MAC:-00:03:7f:12:5a:90}"
+USB_HOST="${USB_HOST:-172.16.42.1}"
+mkdir -p "${DEVLOG_DIR}"
+
+discover_target() {
+	local wlan_ip=""
+	wlan_ip="$(ip neigh show 2>/dev/null | awk -v mac="${PHONE_WLAN_MAC}" 'tolower($0) ~ mac && $1 ~ /^192\.168\./ {print $1; exit}')"
+	if [ -n "${wlan_ip}" ] && ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "root@${wlan_ip}" true 2>/dev/null; then
+		echo "wlan:${wlan_ip}"
+		return 0
+	fi
+	if ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "root@${USB_HOST}" true 2>/dev/null; then
+		local dev_wlan
+		dev_wlan="$(ssh -o BatchMode=yes -o ConnectTimeout=2 "root@${USB_HOST}" "ip -4 -o addr show dev wlp1s0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null || true)"
+		if [ -n "${dev_wlan}" ] && ssh -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=accept-new "root@${dev_wlan}" true 2>/dev/null; then
+			echo "wlan:${dev_wlan}"
+			return 0
+		fi
+		echo "usb:${USB_HOST}"
+		return 0
+	fi
+	return 1
+}
+
+while true; do
+	target="$(discover_target || true)"
+	if [ -n "${target}" ]; then
+		transport="${target%%:*}"
+		host="${target#*:}"
+		ts="$(date +%Y%m%d-%H%M%S)"
+		logfile="${DEVLOG_DIR}/dmesg-stream-${ts}-${transport}.log"
+		{
+			echo "# session_start=$(date -Is) transport=${transport} host=${host}"
+			ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=3 -o ServerAliveCountMax=2 -o StrictHostKeyChecking=accept-new "root@${host}" '
+				echo "# uname=$(uname -r) uptime=$(cat /proc/uptime)"
+				dmesg -w
+			' || true
+			echo "# session_end=$(date -Is)"
+		} >> "${logfile}" 2>&1
+	fi
+	sleep 2
+done

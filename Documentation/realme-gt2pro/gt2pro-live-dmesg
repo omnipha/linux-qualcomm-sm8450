@@ -1,0 +1,44 @@
+#!/bin/sh
+# Stream live kernel ring buffer into /run/pstore/live-dmesg.txt on the phone
+# so host pollers (HTTP :8080 / SSH) receive messages up to any disconnect.
+set -u
+
+OUT=/run/pstore/live-dmesg.txt
+TMP=/run/pstore/.live-dmesg-stream.tmp
+PIDFILE=/run/gt2pro-live-dmesg.pid
+MAX_BYTES=4194304
+
+mkdir -p /run/pstore
+
+if [ -f "${PIDFILE}" ]; then
+	old_pid="$(cat "${PIDFILE}" 2>/dev/null || true)"
+	if [ -n "${old_pid}" ] && kill -0 "${old_pid}" 2>/dev/null; then
+		exit 0
+	fi
+fi
+echo "$$" > "${PIDFILE}"
+
+# Ensure HTTP server on USB gadget continues serving /run/pstore if not running.
+if ! pgrep -f 'httpd.*172\.16\.42\.1:8080' >/dev/null 2>&1; then
+	if command -v busybox >/dev/null 2>&1; then
+		(cd /run/pstore && busybox httpd -p 172.16.42.1:8080 -h .) >/dev/null 2>&1 || true
+	fi
+fi
+
+# Atomic initial snapshot preserving full early boot buffer, then follow new lines only.
+dmesg > "${TMP}" 2>/dev/null && mv -f "${TMP}" "${OUT}"
+
+n=0
+while true; do
+	dmesg -W 2>/dev/null | while IFS= read -r line; do
+		printf '%s\n' "${line}" >> "${OUT}"
+		n=$((n + 1))
+		if [ "$((n % 100))" -eq 0 ]; then
+			sz="$(wc -c < "${OUT}" 2>/dev/null || echo 0)"
+			if [ "${sz}" -gt "${MAX_BYTES}" ]; then
+				tail -n 2000 "${OUT}" > "${TMP}" 2>/dev/null && mv -f "${TMP}" "${OUT}"
+			fi
+		fi
+	done
+	sleep 1
+done
