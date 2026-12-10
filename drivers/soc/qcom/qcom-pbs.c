@@ -148,6 +148,8 @@ struct pbs_dev *get_pbs_client_device(struct device *dev)
 
 	struct device_node *pbs_dev_node __free(device_node) = of_parse_phandle(dev->of_node,
 										"qcom,pbs", 0);
+	if (!pbs_dev_node)
+		pbs_dev_node = of_parse_phandle(dev->of_node, "qcom,pbs-client", 0);
 	if (!pbs_dev_node) {
 		dev_err(dev, "Missing qcom,pbs property\n");
 		return ERR_PTR(-ENODEV);
@@ -211,6 +213,7 @@ static int qcom_pbs_probe(struct platform_device *pdev)
 
 static const struct of_device_id qcom_pbs_match_table[] = {
 	{ .compatible = "qcom,pbs" },
+	{ .compatible = "qcom,qpnp-pbs" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, qcom_pbs_match_table);

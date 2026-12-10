@@ -95,6 +95,11 @@
 				reg = <0x48 0x1>;
 				bits = <1 7>;
 			};
+
+			hap_cl_brake: cl-brake@7c {
+				reg = <0x7c 0x1>;
+				bits = <0 8>;
+			};
 		};
 
 		pmk8350_sdam_5: nvram@7400 {

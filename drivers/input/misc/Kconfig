@@ -236,6 +236,22 @@ config INPUT_PMIC8XXX_PWRKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called pmic8xxx-pwrkey.
 
+config INPUT_QCOM_HV_HAPTICS
+	tristate "Qualcomm High-Voltage Haptics support"
+	depends on MFD_SPMI_PMIC
+	depends on ARCH_QCOM || COMPILE_TEST
+	depends on QCOM_PBS
+	depends on NVMEM_SPMI_SDAM
+	depends on QCOM_RPROC_COMMON || !QCOM_RPROC_COMMON
+	select INPUT_FF_MEMLESS
+	help
+	  This option enables device driver support for the high-voltage haptics
+	  peripheral found on Qualcomm Technologies, Inc. PMICs (e.g. PM8350B
+	  HAP520_HV).
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called qcom-hv-haptics.
+
 config INPUT_SPARCSPKR
 	tristate "SPARC Speaker support"
 	depends on PCI && SPARC64

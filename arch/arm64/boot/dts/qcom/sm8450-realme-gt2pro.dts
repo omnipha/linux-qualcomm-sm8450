@@ -23,6 +23,7 @@
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/input/qcom,hv-haptics.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm8450.dtsi"
@@ -737,6 +738,22 @@
 		bias-pull-up;
 		input-enable;
 	};
+};
+
+&pm8350b_haptics {
+	nvmem-cells = <&hap_cl_brake>;
+	nvmem-cell-names = "hap_cl_brake";
+	nvmem = <&pmk8350_sdam_46>;
+	nvmem-names = "hap_cfg_sdam";
+	qcom,pbs = <&pm8350b_pbs2>;
+	qcom,vmax-mv = <1680>;
+	qcom,lra-period-us = <5882>;
+	qcom,brake-mode = <BRAKE_CLOSE_LOOP>;
+	qcom,brake-pattern = /bits/ 8 <0xff 0x3f 0x1f>;
+	qcom,drv-sig-shape = <WF_SINE>;
+	qcom,brake-sig-shape = <WF_SINE>;
+	qcom,fifo-empty-threshold = <480>;
+	status = "okay";
 };
 
 &pcie0 {
