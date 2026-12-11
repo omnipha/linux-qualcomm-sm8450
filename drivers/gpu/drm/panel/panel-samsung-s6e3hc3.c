@@ -25,7 +25,7 @@
 
 #define S6E3HC3_DEFAULT_BRIGHTNESS	1024
 #define S6E3HC3_MAX_BRIGHTNESS		4095
-#define S6E3HC3_HBM_BRIGHTNESS		0x0eff /* 3839 per stock dtbo_ferrari */
+#define S6E3HC3_HBM_BRIGHTNESS		0x0eff /* 3839 per reference DTBO HBM sequence */
 
 struct s6e3hc3 {
 	struct drm_panel panel;
@@ -33,6 +33,7 @@ struct s6e3hc3 {
 	struct drm_dsc_config dsc;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
+	/* Serializes panel power, backlight, and HBM state */
 	struct mutex lock;
 	bool prepared;
 	bool enabled;
@@ -202,7 +203,7 @@ static int s6e3hc3_on(struct s6e3hc3 *ctx)
 
 /*
  * Switch Samsung S6E3HC3 between normal display mode and optical-FP HBM
- * using the 120 Hz HS-mode command sequences from stock dtbo_ferrari.
+ * using the 120 Hz HS-mode command sequences from the reference board DTBO.
  */
 static int s6e3hc3_set_hbm_locked(struct s6e3hc3 *ctx, bool enable)
 {
@@ -507,8 +508,7 @@ static ssize_t panel_state_show(struct device *dev,
 				  prepared ? 1 : 0, hbm ? 1 : 0, saved_bl);
 
 	return sysfs_emit(buf,
-			  "prepared=%u enabled=1 hbm=%u saved_bl=%u "
-			  "rddpm=0x%02x(%d) rdctrld=0x%02x(%d) rddisbv=0x%04x(%u,%d)\n",
+			  "prepared=%u enabled=1 hbm=%u saved_bl=%u rddpm=0x%02x(%d) rdctrld=0x%02x(%d) rddisbv=0x%04x(%u,%d)\n",
 			  prepared ? 1 : 0, hbm ? 1 : 0, saved_bl,
 			  rddpm, r_pm, rdctrld, r_ctrl,
 			  ((u16)rddisbv[0] << 8) | rddisbv[1],

@@ -1040,9 +1040,10 @@ config DRM_PANEL_SAMSUNG_S6E3HC3
 	select DRM_DISPLAY_HELPER
 	select DRM_DISPLAY_DSC_HELPER
 	help
-	  Say Y or M here if you want to enable support for the
-	  Samsung S6E3HC3 (AMB670YF07) 1080x2412 DSC command-mode MIPI DSI
-	  panel found on the realme GT 2 Pro (RMX3300/RMX3301).
+	  Say Y or M here if you want to enable support for the Samsung
+	  S6E3HC3 (AMB670YF07) 1080x2412 10-bpc DSC 1.2 command-mode MIPI
+	  DSI AMOLED panel found on the realme GT 2 Pro, including an
+	  opt-in sysfs high-brightness mode (hbm) control.
 
 
 config DRM_PANEL_SAMSUNG_S6E63J0X03
