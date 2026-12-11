@@ -12,7 +12,7 @@ Host build tools (Ubuntu/Debian):
 - `clang`, `lld`, `llvm` (`LLVM=1` build)
 - `flex`, `bison`, `bc`, `libssl-dev`, `libelf-dev`, `pahole`, `python3`, `device-tree-compiler` (`dtc`)
 - `mkbootimg` (for Android Boot Image v4 packaging) and `android-sdk-platform-tools` (`adb`, `fastboot`)
-- `binutils` (`ar`), `tar`, `gzip`, `cpio`, `file`, and `apt` multi-arch `arm64` enabled (`dpkg --add-architecture arm64`) for reproducible `busybox-static:arm64` extraction
+- `binutils` (`ar`), `tar`, `gzip`, `lz4`, `cpio`, `file`, and `apt` multi-arch `arm64` enabled (`dpkg --add-architecture arm64`) for reproducible `busybox-static:arm64` extraction
 - `payload_dumper` (for extracting stock `boot.img` and `vendor_boot.img` from OTA `payload.bin` during recovery)
 
 ## 2. Build the Kernel, Modules, and Device Trees
@@ -43,9 +43,13 @@ make O=out ARCH=arm64 LLVM=1 dtbs
 - **Early-boot ARM64 / QCOM baseline**: 4K pages (`CONFIG_ARM64_4K_PAGES=y`), 39-bit VA / 48-bit PA (`CONFIG_ARM64_VA_BITS_39=y`, `CONFIG_ARM64_PA_BITS_48=y`, matching stock 5.10.66), `# CONFIG_ARM64_LPA2`, `MTE`, `PTR_AUTH`, `BTI`, `E0PD`, `EPAN`, `POE`, `HAFT`, `GCS`, `LSUI`, `SVE`, `SME`, and `RANDOMIZE_BASE` disabled to avoid EL2/MMU early-boot traps; `CONFIG_QCOM_TZMEM_MODE_GENERIC=y`, `CONFIG_QCOM_SOCINFO=y`, `CONFIG_QCOM_SCM=y`, `CONFIG_QCOM_RPMH=y`, `CONFIG_QCOM_SMEM=y`, `CONFIG_QCOM_AOSS_QMP=y`, `CONFIG_SM_GCC_8450=y`, `CONFIG_RESET_QCOM_PDC=y`, `CONFIG_POWER_RESET_QCOM_PON=y`, `CONFIG_QCOM_GPI_DMA=y`, `CONFIG_QCOM_LLCC=y`, `CONFIG_QCOM_PBS=y` all built-in (`=y`).
 - **Serial UART**: `CONFIG_SERIAL_QCOM_GENI=y`, `CONFIG_SERIAL_QCOM_GENI_CONSOLE=y`.
 - **USB gadget serial console and Ethernet**: `CONFIG_USB_GADGET=y`, `CONFIG_USB_DWC3=y`, `CONFIG_USB_DWC3_DUAL_ROLE=y`, `CONFIG_USB_DWC3_QCOM=y`, `CONFIG_PHY_QCOM_USB_SNPS_FEMTO_V2=y`, `CONFIG_USB_CONFIGFS=y`, `CONFIG_USB_CONFIGFS_ACM=y`, `CONFIG_USB_CONFIGFS_RNDIS=y`, `CONFIG_USB_CONFIGFS_ECM=y`, `CONFIG_USB_CONFIGFS_NCM=y`, `CONFIG_USB_U_SERIAL=y`, `CONFIG_U_SERIAL_CONSOLE=y`, `CONFIG_USB_U_ETHER=y`.
-- **Persistent crash logging (`pstore` / `ramoops`)**: `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y`, `CONFIG_PSTORE_PMSG=y`, `# CONFIG_PSTORE_COMPRESS is not set` (uncompressed plain-text logs).
-- **Default cmdline (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`)**:
-  `earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7`
+- **Persistent crash logging (`pstore` / `ramoops`) and panic policy**: `CONFIG_PSTORE=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_PSTORE_CONSOLE=y`, `CONFIG_PSTORE_PMSG=y`, `# CONFIG_PSTORE_COMPRESS is not set` (uncompressed plain-text logs), `CONFIG_PANIC_TIMEOUT=5`.
+- **Cmdline policy (`CONFIG_CMDLINE_FROM_BOOTLOADER=y`)**:
+  - `omnipha_sm8450_defconfig` (`CONFIG_CMDLINE`) and [`build-gt2pro.sh`](../../build-gt2pro.sh) (`DEFAULT_CMDLINE`):
+    `earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr panic=5 oops=panic`
+  - [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) (`DEFAULT_CMDLINE`, used for Debian rootfs / OTA image sets):
+    `earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=http://172.16.42.2:8081/debian-rootfs-ui-arm64.img`
+  - `oops=panic panic=600` converts oopses into panics and holds 600 s before `nvmem_reboot_mode_panic` reboots to bootloader fastboot (`18d1:d00d`); [`gt2pro-kernel-update`](gt2pro-kernel-update) rejects any `boot.img` missing `panic=600` unless `--allow-no-panic-timeout` is passed. `panic_on_no_udc=1` triggers fastboot recovery if `a600000.usb` fails to bind in initramfs, and `root=PARTLABEL=linux rootfstype=ext4 rw rootwait` mounts the Debian UI rootfs.
 
 In `sm8450-realme-gt2pro.dts`:
 
@@ -53,27 +57,47 @@ In `sm8450-realme-gt2pro.dts`:
 - `/reserved-memory/ramoops@e8000000` (`reg = <0x0 0xe8000000 0x0 0x280000>`, `record-size = <0x40000>`, `console-size = <0x40000>`, `pmsg-size = <0x200000>`, `no-map`) captures oops/panic kmsg dumps and live console output across warm reboots in write-combined (`mem-type = 0`) memory inside the `0xe5700000..0xe8800000` gap verified unreserved in both `sm8450.dtsi` and `/tmp/stock.dts` (completely clear of `qheebsp_reserved_mem@e0000000`).
 - `/reserved-memory/splash_region` (`0xb8000000`, size `0x2b00000`, `label = "cont_splash_region"`, `no-map`) matches downstream `waipio-sde-display.dtsi` and instructs Qualcomm ABL to keep the display pipeline powered across kernel handoff.
 - `/chosen/framebuffer@b8000000` (`compatible = "simple-framebuffer"`, `1080x2412`, stride `4320`, `format = "a8r8g8b8"`) exposes the bootloader-initialized splash framebuffer (matching downstream `dsi-panel-oplus21631-samsung-1440-3216-dsc-cmd-t0.dtsi` default `cell-index = <0>` timing `timing@fhd_sdc_120`).
-- `/chosen/stdout-path = "serial0:115200n8"` (`serial0 = &uart7` at `0x99c000`, matching stock `/soc/qcom,qup_uart@99c000:115200n8`) and `/chosen/bootargs` enables `ttyMSM0`, `ttyGS0`, and `tty0` (with `earlycon=tty0`, `clk_ignore_unused`, and `pd_ignore_unused` so unused GCC display clocks and `MMCX` are not gated off while `simpledrm` scans out).
+- `/chosen/stdout-path = "framebuffer0"` (`aliases/serial0 = &uart7` at `0x99c000`, matching stock `/soc/qcom,qup_uart@99c000:115200n8`) and `/chosen/bootargs` enables `tty0`, `ttyMSM0`, and `ttyGS0` (with `earlycon=tty0`, `clk_ignore_unused`, and `pd_ignore_unused` so unused GCC display clocks and `MMCX` are not gated off while `simpledrm` scans out). For bootable `mb009` images, [`tools/gt2pro_hybrid_dtb.py`](../../tools/gt2pro_hybrid_dtb.py) builds a stock-`dtb0`-based hybrid DTB (`--hybrid-dtb`).
 - `usb_1` (`0xa600000`) is configured in USB 2.0 peripheral mode (`dr_mode = "peripheral"`).
 
-Include [`gadget-setup.sh`](gadget-setup.sh) (and [`initramfs-init.example`](initramfs-init.example) for a minimal BusyBox ramdisk) in `initramfs.cpio.gz` so the initramfs mounts configfs and binds `acm.usb0` (`ttyGS0`) + `rndis.usb0`/`ecm.usb0` (`usb0`) to `a600000.usb` automatically at boot. Once bound, the kernel replays `printk` (`CON_PRINTBUFFER`) over USB-C and exposes `/dev/ttyACM*` plus the USB Ethernet link (`usb0` / `enx*`) on the Linux host.
+Include [`gadget-setup.sh`](gadget-setup.sh) (and [`initramfs-init.example`](initramfs-init.example) for a minimal BusyBox ramdisk) in `initramfs.cpio.lz4` so the initramfs mounts configfs and binds `acm.usb0` (`ttyGS0`) + `rndis.usb0`/`ecm.usb0` (`usb0`) to `a600000.usb` automatically at boot. Once bound, the kernel replays `printk` (`CON_PRINTBUFFER`) over USB-C and exposes `/dev/ttyACM*` plus the USB Ethernet link (`usb0` / `enx*`) on the Linux host.
 
 See [USB-GADGET.md](USB-GADGET.md) for initramfs hook/integration details, `gadget_net=ecm|rndis` overrides, and the full host-side `/dev/ttyACM0` console and SSH verification steps.
 
-## 4. Reproducible Build Script & Packaging (`boot.img` / `vendor_boot.img`, Header v4)
+## 4. Reproducible Build Scripts & Packaging (`boot.img` / `vendor_boot.img`, Header v4)
 
-Use [`build-gt2pro.sh`](../../build-gt2pro.sh) from the repository root to build `Image`, `Image.gz`, `sm8450-realme-gt2pro.dtb`, `boot.img`, and `vendor_boot.img` reproducibly into `out/dist/` (with `SHA256SUMS`):
+### Full Image-Set & OTA Artifact Builder (`scripts/build-gt2pro-set.sh`)
+
+Use [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) for production/OTA builds on `mb009`. It exports the `oops=panic panic=600 panic_on_no_udc=1 root=PARTLABEL=linux` cmdline and invokes [`build-gt2pro.sh`](../../build-gt2pro.sh) with `--sync-defconfig --with-modules --hybrid-dtb`:
+
+```sh
+./scripts/build-gt2pro-set.sh
+# Repackage boot/OTA/rootfs artifacts without recompiling the kernel:
+./scripts/build-gt2pro-set.sh --skip-kernel
+```
+
+In addition to `boot.img` and `vendor_boot.img` (using the stock-`dtb0`-based hybrid DTB via `tools/gt2pro_hybrid_dtb.py`), `scripts/build-gt2pro-set.sh` produces:
+
+- `out/dist/boot-payload/`: `boot.img`, `vendor_boot.img`, `Image`, `initramfs.cpio.lz4`, `sm8450-realme-gt2pro.dtb`, and `SHA256SUMS` (also synced into `/boot/` inside `ROOTFS_IMG` when present).
+- `out/dist/rootfs-sync.tar.gz`: tarball of the `gt2pro-*` helper scripts (`gt2pro-bt-init`, `gt2pro-wifi-init`, `gt2pro-udhcpc-hook`, `gt2pro-wifi-connect`, `gt2pro-reboot-fastboot`, `gt2pro-kernel-update`, `gt2pro-live-dmesg`, `gt2pro-ufs-verify`, `gt2pro-sensors-init`, `gt2pro-rootfs-sync`, `gt2pro-tap-capture.py`, `gt2pro-tap-capture-start`) consumed automatically by [`gt2pro-kernel-update`](gt2pro-kernel-update).
+- `out/dist/modules.tar.gz`: stripped `/lib/modules/<kernelrelease>` archive (generated when `ROOTFS_IMG`, default `out/dist/debian-rootfs-ui-arm64.img`, exists) and `<rootfs>.sha256`. Both `rootfs-sync.tar.gz` and `modules.tar.gz` are recorded in `out/dist/SHA256SUMS` for verified OTA updates.
+- When `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) exists, `scripts/build-gt2pro-set.sh` also runs [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), syncs cached firmware / SSC `.deb` packages / sensor configs / UI overrides, installs stripped kernel modules + `depmod`, and updates `/boot/` inside the rootfs image.
+
+### Standalone Kernel & Boot Image Builder (`build-gt2pro.sh`)
+
+Use [`build-gt2pro.sh`](../../build-gt2pro.sh) directly when building standalone kernel/DTB/bisect artifacts (`Image`, `Image.gz`, `sm8450-realme-gt2pro.dtb`, `boot.img`, `vendor_boot.img`, `boot-minimal.img`, `boot-e1.img`, `vendor_boot-e2.img`) into `out/dist/` (with `SHA256SUMS`):
 
 ```sh
 ./build-gt2pro.sh
-# Optional: supply an explicit arm64 static busybox or custom initramfs / vendor ramdisk
+# Optional: supply an explicit arm64 static busybox, custom initramfs/vendor ramdisk, or hybrid DTB
 BUSYBOX=/path/to/aarch64-busybox ./build-gt2pro.sh
-INITRAMFS=/path/to/initramfs.cpio.gz VENDOR_RAMDISK=/path/to/vendor_ramdisk.cpio.gz ./build-gt2pro.sh
+INITRAMFS=/path/to/initramfs.cpio.lz4 VENDOR_RAMDISK=/path/to/vendor_ramdisk.cpio.lz4 ./build-gt2pro.sh
+./build-gt2pro.sh --sync-defconfig --with-modules --hybrid-dtb
 ```
 
-By default, `build-gt2pro.sh` packages a runnable POSIX `/init` alongside [`gadget-setup.sh`](gadget-setup.sh) (`/sbin/gadget-setup.sh`) and a static `aarch64` BusyBox (`/bin/busybox` with `/bin/sh -> busybox` and symlinks for `mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.), as well as a Test-D minimal variant (`boot-minimal.img` + `initramfs-minimal.cpio.gz` with `/bin/sh` only and no `gadget-setup.sh`, also selectable as `boot.img` via `--minimal-initramfs`). [`initramfs-init.example`](initramfs-init.example) remains in the documentation as a minimal reference example.
+By default, `build-gt2pro.sh` packages a runnable POSIX `/init` alongside [`gadget-setup.sh`](gadget-setup.sh) (`/sbin/gadget-setup.sh`) and a static `aarch64` BusyBox (`/bin/busybox` with `/bin/sh -> busybox` and symlinks for `mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.), as well as a Test-D minimal variant (`boot-minimal.img` + `initramfs-minimal.cpio.lz4` with `/bin/sh` only and no `gadget-setup.sh`, also selectable as `boot.img` via `--minimal-initramfs`). [`initramfs-init.example`](initramfs-init.example) remains in the documentation as a minimal reference example.
 
-To fetch the static `aarch64` BusyBox binary reproducibly (Ubuntu `busybox-static:arm64` `1:1.37.0-7ubuntu1`, ~1.98 MB; `build-gt2pro.sh` automates this into `out/tools/busybox-aarch64` when `BUSYBOX` is unset):
+To fetch the static `aarch64` BusyBox binary reproducibly (Ubuntu/Debian `busybox-static:arm64`, ~1.98 MB; `build-gt2pro.sh` automates this into `out/tools/busybox-aarch64` when `BUSYBOX` is unset):
 
 ```sh
 mkdir -p /tmp/busybox-arm64 && cd /tmp/busybox-arm64
@@ -83,7 +107,7 @@ tar -xf data.tar.* ./usr/bin/busybox
 file usr/bin/busybox   # ELF 64-bit LSB executable, ARM aarch64, statically linked
 ```
 
-`build-gt2pro.sh` pins `SOURCE_DATE_EPOCH`, `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION=1`, `KBUILD_BUILD_USER=omnipha`, `KBUILD_BUILD_HOST=sm8450`, `LC_ALL=C`, `TZ=UTC0`, `cpio --reproducible`, and `gzip -n -9` so repeated runs against the same inputs yield identical SHA-256 checksums. All outputs stay inside git-ignored `out/` (`out/dist/`).
+`build-gt2pro.sh` pins `SOURCE_DATE_EPOCH`, `KBUILD_BUILD_TIMESTAMP`, `KBUILD_BUILD_VERSION=1`, `KBUILD_BUILD_USER=omnipha`, `KBUILD_BUILD_HOST=sm8450`, `LC_ALL=C`, `TZ=UTC0`, `cpio --reproducible`, and `lz4 -l -9 -c` (legacy LZ4 frames for seamless concatenation with stock vendor ramdisk) so repeated runs against the same inputs yield identical SHA-256 checksums. All outputs stay inside git-ignored `out/` (`out/dist/`).
 
 SM8450 (`taro`, Android 12+ firmware) uses the split `boot` + `vendor_boot` v4 layout (4096-byte pages):
 
@@ -109,8 +133,8 @@ Equivalent manual `mkbootimg` commands:
 mkbootimg \
   --header_version 4 \
   --kernel out/arch/arm64/boot/Image \
-  --ramdisk initramfs.cpio.gz \
-  --cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7" \
+  --ramdisk initramfs.cpio.lz4 \
+  --cmdline "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait" \
   --output boot.img
 
 mkbootimg \
@@ -121,17 +145,17 @@ mkbootimg \
   --ramdisk_offset 0x01000000 \
   --tags_offset 0x00000100 \
   --dtb_offset 0x01f00000 \
-  --dtb out/arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dtb \
-  --vendor_cmdline "earlycon=tty0 console=ttyMSM0,115200n8 console=ttyGS0 console=tty0 clk_ignore_unused pd_ignore_unused loglevel=7" \
-  --vendor_ramdisk vendor_ramdisk.cpio.gz \
+  --dtb out/dist/sm8450-realme-gt2pro.dtb \
+  --vendor_cmdline "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr panic=5 oops=panic" \
+  --vendor_ramdisk vendor_ramdisk.cpio.lz4 \
   --vendor_boot vendor_boot.img
 ```
 
-If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.gz`. Keep `cmdline` consistent with your root/initramfs setup (`console=tty0` and `console=ttyGS0` must be preserved so kernel `printk` routes to both the panel framebuffer console and the USB gadget serial console).
+If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.lz4`. Keep `cmdline` consistent with your root/initramfs setup (`console=tty0` and `console=ttyGS0` must be preserved so kernel `printk` routes to both the panel framebuffer console and the USB gadget serial console, and `panic_on_no_udc=1 oops=panic panic=600` is required by `gt2pro-kernel-update` unless `--allow-no-panic-timeout` is passed).
 
 ## 5. Owner Flash and Verified Recovery Path (Unlocked Bootloader)
 
-On SM8450 (`taro`, Android Boot Image v4), `boot.img` contains the uncompressed kernel (`Image`) and `initramfs.cpio.gz`, while `vendor_boot.img` contains the device tree (`sm8450-realme-gt2pro.dtb`). The bootloader loads the DTB from `vendor_boot.img`, so a plain `fastboot boot boot.img` pairs the mainline kernel with the stock `vendor_boot` DTB and **cannot** boot the mainline kernel. Both `boot.img` and `vendor_boot.img` must be flashed together to the active slot; the bootloader itself (`xbl`, `xbl_config`, `abl`, `devcfg`) is left completely untouched.
+On SM8450 (`taro`, Android Boot Image v4), `boot.img` contains the uncompressed kernel (`Image`) and `initramfs.cpio.lz4`, while `vendor_boot.img` contains the device tree (`sm8450-realme-gt2pro.dtb`). The bootloader loads the DTB from `vendor_boot.img`, so a plain `fastboot boot boot.img` pairs the mainline kernel with the stock `vendor_boot` DTB and **cannot** boot the mainline kernel. Both `boot.img` and `vendor_boot.img` must be flashed together to the active slot; the bootloader itself (`xbl`, `xbl_config`, `abl`, `devcfg`) is left completely untouched. For on-device / WLAN OTA flashing to slot `a`, see [ota-kernel-update.md](ota-kernel-update.md).
 
 Before any write:
 
@@ -166,7 +190,7 @@ Before any write:
    - **If the kernel reaches `/init`:**
      Look for `initramfs: mounted /proc /sys /dev /dev/pts` and either `initramfs: usb gadget bound OK` + `initramfs: starting shell on /dev/ttyGS0` (followed by `/dev/ttyACM*` `1d6b:0104` appearing on the host, see [USB-GADGET.md](USB-GADGET.md)) or `initramfs: gadget-setup failed ...` with an interactive BusyBox shell on `/dev/tty0`.
    - **If the kernel fails mid-boot or reboots before `/dev/ttyACM0` comes up:**
-     With `CONFIG_PANIC_TIMEOUT=0`, a kernel panic or oops halts on screen so you can photograph/read the last `Call trace:` / `Kernel panic` lines directly off the panel (`console=tty0`). If the device resets (or after a manual power-cycle into a working boot), the panic and console buffers are preserved in `ramoops` (`0xe8000000`).
+     `omnipha_sm8450_defconfig` sets `CONFIG_PANIC_TIMEOUT=5` (`build-gt2pro.sh` uses `panic=5 oops=panic`), whereas `scripts/build-gt2pro-set.sh` sets `oops=panic panic=600 panic_on_no_udc=1`. With `panic=600`, a kernel panic or oops remains on the panel (`console=tty0`) for 600 s so you can photograph/read the last `Call trace:` / `Kernel panic` lines before `nvmem_reboot_mode_panic` reboots into bootloader fastboot (`18d1:d00d`) for recovery (or pass `panic=0` if you want an indefinite halt). Whenever the device resets or warm-reboots into a working boot, the panic and console buffers are preserved in `ramoops` (`0xe8000000`).
    - **If the screen still stays stuck on the realme logo and reboot-loops without text:**
      That indicates the failure happens before `simpledrm` / `fbcon` initializes (either inside ABL before kernel entry or very early in kernel startup prior to `arch_initcall_sync`). Recover to stock via step 6 and capture the exact timing (seconds on realme logo before reboot).
 
