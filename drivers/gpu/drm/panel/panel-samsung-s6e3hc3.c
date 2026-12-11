@@ -11,7 +11,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sysfs.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/drm_mipi_dsi.h>
@@ -19,12 +21,23 @@
 #include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 
+#include <video/mipi_display.h>
+
+#define S6E3HC3_DEFAULT_BRIGHTNESS	1024
+#define S6E3HC3_MAX_BRIGHTNESS		4095
+#define S6E3HC3_HBM_BRIGHTNESS		0x0eff /* 3839 per stock dtbo_ferrari */
+
 struct s6e3hc3 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
+	struct mutex lock;
+	bool prepared;
+	bool enabled;
+	bool hbm_enabled;
+	u16 saved_brightness;
 };
 
 static const struct regulator_bulk_data s6e3hc3_supplies[] = {
@@ -187,14 +200,90 @@ static int s6e3hc3_on(struct s6e3hc3 *ctx)
 	return dsi_ctx.accum_err;
 }
 
+/*
+ * Switch Samsung S6E3HC3 between normal display mode and optical-FP HBM
+ * using the 120 Hz HS-mode command sequences from stock dtbo_ferrari.
+ */
+static int s6e3hc3_set_hbm_locked(struct s6e3hc3 *ctx, bool enable)
+{
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+	unsigned long old_flags;
+
+	if (!ctx->enabled)
+		return -ENODEV;
+
+	if (ctx->hbm_enabled == enable)
+		return 0;
+
+	old_flags = dsi->mode_flags;
+	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+
+	if (enable) {
+		if (ctx->panel.backlight)
+			ctx->saved_brightness = ctx->panel.backlight->props.brightness;
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0xe0);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+					     S6E3HC3_HBM_BRIGHTNESS >> 8,
+					     S6E3HC3_HBM_BRIGHTNESS & 0xff);
+		mipi_dsi_msleep(&dsi_ctx, 8);
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x01, 0xbd);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbd, 0x02);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0xb9, 0x65);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x65, 0x00, 0xac, 0x00, 0xac, 0x00, 0xac);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0c, 0x63);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x20);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	} else {
+		u16 dbv = ctx->saved_brightness;
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+						 dbv >> 8, dbv & 0xff);
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0c, 0x63);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x01, 0xbd);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xbd, 0x02);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x02, 0xb9, 0x65);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x65, 0x01, 0x5e, 0x01, 0x5e, 0x01, 0x5e);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf7, 0x0f);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	}
+
+	dsi->mode_flags = old_flags;
+
+	if (!dsi_ctx.accum_err) {
+		ctx->hbm_enabled = enable;
+		dev_info(&dsi->dev, "HBM %s (dbv=0x%04x)\n",
+			 enable ? "enabled" : "disabled",
+			 enable ? S6E3HC3_HBM_BRIGHTNESS : ctx->saved_brightness);
+	}
+
+	return dsi_ctx.accum_err;
+}
+
 static int s6e3hc3_prepare(struct drm_panel *panel)
 {
 	struct s6e3hc3 *ctx = to_s6e3hc3(panel);
 	int ret;
 
+	mutex_lock(&ctx->lock);
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(s6e3hc3_supplies), ctx->supplies);
 	if (ret < 0)
-		return ret;
+		goto out_unlock;
 
 	s6e3hc3_reset(ctx);
 
@@ -203,18 +292,27 @@ static int s6e3hc3_prepare(struct drm_panel *panel)
 		gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 		regulator_bulk_disable(ARRAY_SIZE(s6e3hc3_supplies),
 				       ctx->supplies);
-		return ret;
+		goto out_unlock;
 	}
 
-	return 0;
+	ctx->prepared = true;
+
+out_unlock:
+	mutex_unlock(&ctx->lock);
+	return ret;
 }
 
 static int s6e3hc3_unprepare(struct drm_panel *panel)
 {
 	struct s6e3hc3 *ctx = to_s6e3hc3(panel);
 
+	mutex_lock(&ctx->lock);
+	ctx->enabled = false;
+	ctx->prepared = false;
+	ctx->hbm_enabled = false;
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(s6e3hc3_supplies), ctx->supplies);
+	mutex_unlock(&ctx->lock);
 
 	return 0;
 }
@@ -224,8 +322,14 @@ static int s6e3hc3_enable(struct drm_panel *panel)
 	struct s6e3hc3 *ctx = to_s6e3hc3(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	mutex_lock(&ctx->lock);
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+	if (!dsi_ctx.accum_err) {
+		ctx->enabled = true;
+		ctx->hbm_enabled = false;
+	}
+	mutex_unlock(&ctx->lock);
 
 	return dsi_ctx.accum_err;
 }
@@ -235,11 +339,15 @@ static int s6e3hc3_disable(struct drm_panel *panel)
 	struct s6e3hc3 *ctx = to_s6e3hc3(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
+	mutex_lock(&ctx->lock);
+	ctx->enabled = false;
+	ctx->hbm_enabled = false;
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 21);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 101);
+	mutex_unlock(&ctx->lock);
 
 	return dsi_ctx.accum_err;
 }
@@ -277,16 +385,143 @@ static const struct drm_panel_funcs s6e3hc3_panel_funcs = {
 static int s6e3hc3_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct s6e3hc3 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
+	bool is_blank = backlight_is_blank(bl);
+	int ret = 0;
+
+	mutex_lock(&ctx->lock);
+
+	if (!is_blank)
+		ctx->saved_brightness = brightness;
+
+	if (!ctx->enabled)
+		goto out_unlock;
+
+	if (is_blank) {
+		if (ctx->hbm_enabled)
+			s6e3hc3_set_hbm_locked(ctx, false);
+		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		ret = mipi_dsi_dcs_set_display_brightness_large(dsi, 0);
+		goto out_unlock;
+	}
+
+	/* Keep HBM illumination active until HBM is explicitly cleared. */
+	if (ctx->hbm_enabled)
+		goto out_unlock;
 
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 
-	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+out_unlock:
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+
+static int s6e3hc3_bl_get_brightness(struct backlight_device *bl)
+{
+	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct s6e3hc3 *ctx = mipi_dsi_get_drvdata(dsi);
+	int brightness;
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->enabled)
+		brightness = 0;
+	else if (ctx->hbm_enabled)
+		brightness = S6E3HC3_HBM_BRIGHTNESS;
+	else
+		brightness = bl->props.brightness;
+	mutex_unlock(&ctx->lock);
+
+	return brightness;
 }
 
 static const struct backlight_ops s6e3hc3_bl_ops = {
 	.update_status = s6e3hc3_bl_update_status,
+	.get_brightness = s6e3hc3_bl_get_brightness,
 };
+
+static ssize_t hbm_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct s6e3hc3 *ctx = dev_get_drvdata(dev);
+	bool enabled;
+
+	mutex_lock(&ctx->lock);
+	enabled = ctx->hbm_enabled;
+	mutex_unlock(&ctx->lock);
+
+	return sysfs_emit(buf, "%u\n", enabled ? 1 : 0);
+}
+
+static ssize_t hbm_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct s6e3hc3 *ctx = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret < 0)
+		return ret;
+
+	mutex_lock(&ctx->lock);
+	ret = s6e3hc3_set_hbm_locked(ctx, enable);
+	mutex_unlock(&ctx->lock);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR_RW(hbm);
+
+static ssize_t panel_state_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct s6e3hc3 *ctx = dev_get_drvdata(dev);
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	unsigned long old_flags;
+	u8 rddpm = 0, rdctrld = 0, rddisbv[2] = { 0, 0 };
+	int r_pm = -ENODEV, r_ctrl = -ENODEV, r_dbv = -ENODEV;
+	bool prepared, enabled, hbm;
+	u16 saved_bl;
+
+	mutex_lock(&ctx->lock);
+	prepared = ctx->prepared;
+	enabled = ctx->enabled;
+	hbm = ctx->hbm_enabled;
+	saved_bl = ctx->saved_brightness;
+
+	if (enabled) {
+		old_flags = dsi->mode_flags;
+		dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		r_pm = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_POWER_MODE, &rddpm, 1);
+		r_ctrl = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_CONTROL_DISPLAY,
+					   &rdctrld, 1);
+		r_dbv = mipi_dsi_dcs_read(dsi, MIPI_DCS_GET_DISPLAY_BRIGHTNESS,
+					  rddisbv, 2);
+		dsi->mode_flags = old_flags;
+	}
+	mutex_unlock(&ctx->lock);
+
+	if (!enabled)
+		return sysfs_emit(buf, "prepared=%u enabled=0 hbm=%u saved_bl=%u\n",
+				  prepared ? 1 : 0, hbm ? 1 : 0, saved_bl);
+
+	return sysfs_emit(buf,
+			  "prepared=%u enabled=1 hbm=%u saved_bl=%u "
+			  "rddpm=0x%02x(%d) rdctrld=0x%02x(%d) rddisbv=0x%04x(%u,%d)\n",
+			  prepared ? 1 : 0, hbm ? 1 : 0, saved_bl,
+			  rddpm, r_pm, rdctrld, r_ctrl,
+			  ((u16)rddisbv[0] << 8) | rddisbv[1],
+			  ((u16)rddisbv[0] << 8) | rddisbv[1], r_dbv);
+}
+static DEVICE_ATTR_RO(panel_state);
+
+static struct attribute *s6e3hc3_attrs[] = {
+	&dev_attr_hbm.attr,
+	&dev_attr_panel_state.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(s6e3hc3);
 
 static struct backlight_device *
 s6e3hc3_create_backlight(struct mipi_dsi_device *dsi)
@@ -294,8 +529,8 @@ s6e3hc3_create_backlight(struct mipi_dsi_device *dsi)
 	struct device *dev = &dsi->dev;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.brightness = 1024,
-		.max_brightness = 4095,
+		.brightness = S6E3HC3_DEFAULT_BRIGHTNESS,
+		.max_brightness = S6E3HC3_MAX_BRIGHTNESS,
 	};
 
 	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
@@ -325,6 +560,8 @@ static int s6e3hc3_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get reset-gpios\n");
 
 	ctx->dsi = dsi;
+	mutex_init(&ctx->lock);
+	ctx->saved_brightness = S6E3HC3_DEFAULT_BRIGHTNESS;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;
@@ -382,6 +619,7 @@ static struct mipi_dsi_driver s6e3hc3_driver = {
 	.driver = {
 		.name = "panel-samsung-s6e3hc3",
 		.of_match_table = s6e3hc3_of_match,
+		.dev_groups = s6e3hc3_groups,
 	},
 };
 module_mipi_dsi_driver(s6e3hc3_driver);
