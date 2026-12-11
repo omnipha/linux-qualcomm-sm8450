@@ -361,6 +361,15 @@ def patch_pinctrl(dts: str) -> str:
 \t\t\t\tphandle = <0x634>;
 \t\t\t};
 
+\t\t\tfp-int-default-ml-state {
+\t\t\t\tpins = "gpio40";
+\t\t\t\tfunction = "gpio";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-down;
+\t\t\t\tinput-enable;
+\t\t\t\tphandle = <0x900>;
+\t\t\t};
+
 \t\t\twlan-en-ml-state {
 \t\t\t\tpins = "gpio80";
 \t\t\t\tfunction = "gpio";
@@ -779,6 +788,7 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
 \t\t\t\tvdd-l1-l12-supply = <0x579>;
 \t\t\t\tvdd-l2-l8-supply = <0x579>;
 \t\t\t\tvdd-l3-l4-l5-l7-l13-supply = <0x579>;
+\t\t\t\tvdd-l6-l9-l11-supply = <0x579>;
 \t\t\t\tvdd-l10-supply = <0x576>;
 
 \t\t\t\tsmps1 {
@@ -826,6 +836,14 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
 \t\t\t\t\tregulator-max-microvolt = <1200000>;
 \t\t\t\t\tregulator-initial-mode = <3>;
 \t\t\t\t\tphandle = <0x72a>;
+\t\t\t\t};
+
+\t\t\t\tldo11 {
+\t\t\t\t\tregulator-name = "pm8350c_l11";
+\t\t\t\t\tregulator-min-microvolt = <3000000>;
+\t\t\t\t\tregulator-max-microvolt = <3008000>;
+\t\t\t\t\tregulator-initial-mode = <3>;
+\t\t\t\t\tphandle = <0x339>;
 \t\t\t\t};
 
 \t\t\t\tldo12 {
@@ -949,6 +967,11 @@ def patch_apps_rsc_and_smmu(dts: str) -> str:
         return blk
 
     dts = replace_node_body(dts, "/soc/rsc@17a00000", _apps_rsc)
+    dts = replace_node_body(
+        dts,
+        "/soc/rsc@17a00000/rpmh-regulator-ldoc11/regulator-pm8350c-l11",
+        lambda b: del_prop(b, "phandle"),
+    )
     rpmhclk_new = """\t\t\tqcom,rpmhclk {
 \t\t\t\tcompatible = "qcom,sm8450-rpmh-clk";
 \t\t\t\t#clock-cells = <0x01>;
@@ -1080,6 +1103,17 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\tpinctrl-names = "default";
 \t\tpinctrl-0 = <0x581>;
 \t\tphandle = <0x580>;
+\t};
+
+\tfingerprint {
+\t\tcompatible = "goodix,gf3626";
+\t\tinterrupt-parent = <0x9e>;
+\t\tinterrupts = <40 1>;
+\t\treset-gpios = <0x9e 41 1>;
+\t\tvdd-supply = <0x339>;
+\t\tfirmware-name = "goodixfp";
+\t\tpinctrl-names = "default";
+\t\tpinctrl-0 = <0x900>;
 \t};
 
 """
@@ -2574,6 +2608,9 @@ def patch_symbols(dts: str) -> str:
         ).replace(
             '"/soc/qcom,pmic_glink/qcom,altmode"',
             '"/soc/qcom,pmic_glink_legacy_stubs/qcom,altmode"',
+        ).replace(
+            '"/soc/rsc@17a00000/rpmh-regulator-ldoc11/regulator-pm8350c-l11"',
+            '"/soc/rsc@17a00000/regulators-1/ldo11"',
         )
         return blk
 
