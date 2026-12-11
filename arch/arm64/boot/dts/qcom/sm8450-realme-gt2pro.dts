@@ -24,6 +24,7 @@
 
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/input/qcom,hv-haptics.h>
+#include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm8450.dtsi"
@@ -109,6 +110,29 @@
 
 		regulator-always-on;
 		regulator-boot-on;
+	};
+
+	extvdd_fixed: extvdd-fixed-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "extvdd_fixed";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	display_panel_avdd: display-panel-avdd-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "display_panel_avdd";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+		gpio = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <4000>;
+		regulator-boot-on;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&display_panel_avdd_default>;
 	};
 
 	wcn6855_pmu: wcn6855-pmu {
@@ -671,6 +695,320 @@
 			regulator-max-microvolt = <2800000>;
 		};
 	};
+
+	regulators-4 {
+		compatible = "qcom,pm8010-rpmh-regulators";
+		qcom,pmic-id = "i";
+
+		vdd-l1-l2-supply = <&pm8350_s12>;
+		vdd-l3-l4-supply = <&vreg_bob>;
+		vdd-l5-supply = <&pm8350c_s1>;
+		vdd-l6-supply = <&vreg_bob>;
+		vdd-l7-supply = <&vreg_bob>;
+
+		pm8010i_l1: ldo1 {
+			regulator-name = "pm8010i_l1";
+			regulator-min-microvolt = <1104000>;
+			regulator-max-microvolt = <1104000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8010i_l2: ldo2 {
+			regulator-name = "pm8010i_l2";
+			regulator-min-microvolt = <1056000>;
+			regulator-max-microvolt = <1056000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8010i_l3: ldo3 {
+			regulator-name = "pm8010i_l3";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2904000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8010i_l4: ldo4 {
+			regulator-name = "pm8010i_l4";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8010i_l5: ldo5 {
+			regulator-name = "pm8010i_l5";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8010i_l6: ldo6 {
+			regulator-name = "pm8010i_l6";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8010i_l7: ldo7 {
+			regulator-name = "pm8010i_l7";
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+};
+
+&camss {
+	vdda-phy-supply = <&pm8350_l5>;
+	vdda-pll-supply = <&pm8350_l6>;
+	status = "okay";
+
+	ports {
+		port@1 {
+			camss_csiphy1_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				remote-endpoint = <&imx766_ep>;
+			};
+		};
+
+		port@3 {
+			camss_csiphy3_ep: endpoint {
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5kjn1_ep>;
+			};
+		};
+
+		port@4 {
+			camss_csiphy4_ep: endpoint {
+				clock-lanes = <4>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx615_ep>;
+			};
+		};
+
+		port@5 {
+			camss_csiphy5_ep: endpoint {
+				clock-lanes = <4>;
+				data-lanes = <0>;
+				remote-endpoint = <&gc02m1b_ep>;
+			};
+		};
+	};
+};
+
+&cci0 {
+	status = "okay";
+};
+
+&cci0_i2c0 {
+	camera@10 {
+		compatible = "sony,imx766";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk1_active>;
+
+		vio-supply = <&pm8350c_l2>;
+		vana-supply = <&pm8010i_l3>;
+		vana1-supply = <&pm8010i_l5>;
+		vdig-supply = <&pm8010i_l1>;
+		reset-gpios = <&tlmm 120 GPIO_ACTIVE_LOW>;
+		lens-focus = <&imx766_vcm>;
+
+		rotation = <90>;
+		orientation = <1>;
+
+		port {
+			imx766_ep: endpoint {
+				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+				data-lanes = <0 1 2>;
+				link-frequencies = /bits/ 64 <537600000>;
+				remote-endpoint = <&camss_csiphy1_ep>;
+			};
+		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c128";
+		reg = <0x50>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
+	};
+
+	imx766_vcm: camera-lens@c {
+		compatible = "asahi-kasei,ak7377";
+		reg = <0x0c>;
+		vdd-supply = <&pm8010i_l6>;
+		vio-supply = <&pm8350c_l2>;
+	};
+};
+
+&cci0_i2c1 {
+	camera@10 {
+		compatible = "samsung,s5kjn1";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk2_active>;
+
+		vdda-supply = <&pm8010i_l4>;
+		vddd-supply = <&pm8350c_l10>;
+		vddio-supply = <&pm8350c_l2>;
+		reset-gpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+
+		rotation = <90>;
+		orientation = <1>;
+
+		port {
+			s5kjn1_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <700000000>;
+				remote-endpoint = <&camss_csiphy3_ep>;
+			};
+		};
+	};
+
+	eeprom@50 {
+		compatible = "atmel,24c256";
+		reg = <0x50>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
+	};
+};
+
+&cci1 {
+	status = "okay";
+};
+
+&cci1_i2c0 {
+	camera@37 {
+		compatible = "galaxycore,gc02m1b";
+		reg = <0x37>;
+
+		clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk3_active>;
+
+		dovdd-supply = <&pm8350c_l2>;
+		avdd-supply = <&pm8010i_l4>;
+		reset-gpios = <&tlmm 118 GPIO_ACTIVE_LOW>;
+
+		rotation = <270>;
+		orientation = <1>;
+
+		port {
+			gc02m1b_ep: endpoint {
+				data-lanes = <0>;
+				link-frequencies = /bits/ 64 <336000000>;
+				remote-endpoint = <&camss_csiphy5_ep>;
+			};
+		};
+	};
+
+	eeprom@52 {
+		compatible = "atmel,24c64";
+		reg = <0x52>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
+	};
+};
+
+&cci1_i2c1 {
+	camera@10 {
+		compatible = "sony,imx615";
+		reg = <0x10>;
+
+		clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK4_CLK>;
+		assigned-clock-rates = <19200000>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_mclk4_active>;
+
+		vio-supply = <&pm8350c_l2>;
+		vana-supply = <&pm8010i_l7>;
+		vdig-supply = <&pm8010i_l2>;
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_LOW>;
+
+		rotation = <270>;
+		orientation = <0>;
+
+		port {
+			imx615_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				link-frequencies = /bits/ 64 <334400000 643200000 444800000>;
+				remote-endpoint = <&camss_csiphy4_ep>;
+			};
+		};
+	};
+
+	eeprom@54 {
+		compatible = "atmel,24c64";
+		reg = <0x54>;
+		vcc-supply = <&pm8350c_l2>;
+		read-only;
+	};
+};
+
+&dispcc {
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	vdda-supply = <&pm8350_l6>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "samsung,s6e3hc3-amb670yf07";
+		reg = <0>;
+
+		vddio-supply = <&pm8350c_l12>;
+		vci-supply = <&pm8350c_l13>;
+		extvdd-supply = <&extvdd_fixed>;
+		avdd-supply = <&display_panel_avdd>;
+
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&sde_dsi_active>, <&sde_te_active>;
+		pinctrl-1 = <&sde_dsi_suspend>, <&sde_te_active>;
+
+		port {
+			panel0_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel0_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	vdds-supply = <&pm8350_l5>;
+	status = "okay";
 };
 
 &pm8350_gpios {
@@ -783,6 +1121,34 @@
 	 */
 	gpio-reserved-ranges = <28 4>, <36 4>;
 
+	display_panel_avdd_default: display-panel-avdd-default-state {
+		pins = "gpio64";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	sde_dsi_active: sde-dsi-active-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	sde_dsi_suspend: sde-dsi-suspend-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	sde_te_active: sde-te-active-state {
+		pins = "gpio86";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
 	ts_int_active: ts-int-active-state {
 		pins = "gpio21";
 		function = "gpio";
@@ -829,6 +1195,34 @@
 		drive-strength = <16>;
 		output-low;
 		bias-pull-down;
+	};
+
+	cam_mclk1_active: cam-mclk1-active-state {
+		pins = "gpio101";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_mclk2_active: cam-mclk2-active-state {
+		pins = "gpio102";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_mclk3_active: cam-mclk3-active-state {
+		pins = "gpio103";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
+	};
+
+	cam_mclk4_active: cam-mclk4-active-state {
+		pins = "gpio104";
+		function = "cam_mclk";
+		drive-strength = <6>;
+		bias-disable;
 	};
 
 	uart20_default: uart20-default-state {
