@@ -191,21 +191,47 @@ exist on ``mb009``; Gatekeeper resides inside ``keymaster64`` (``0x21001``
 rejects stock's unaligned ``0x6400``-byte RPMB buffer with ``-EINVAL`` (``-22``),
 requiring a 4 KiB-aligned ``0x7000``-byte (28,672 B) buffer.
 
-In ``keymaster_a``, ``open_storage_platform`` (``0x1a028``) queries
-``qsee_query_rpmb_enablement`` and calls ``qsee_stor_device_init``; without
-``0x2000`` registered it falls back to ``qsee_sfs_open("gk_sfs_file")``, which
-on ``SM8450`` QSEE still reads/writes SFS blocks over RPMB (``0x2000``) rather
-than ``0xa``/``0x7000`` (returning ``status=-30`` ``0xffffffe2`` from
-``gk_storage_init`` when ``0x2000`` is absent). With
-``tools/qseecom_fs_listener.py --rpmb-mode readonly`` (``0x2000``
+In ``keymaster_a``, ``open_storage_platform`` (``0x1a028``) is called from
+``process_request`` (``0x0a154``) for all Gatekeeper TEE commands
+(``0x21001..0x21004``). It queries ``qsee_query_rpmb_enablement`` (``1`` on
+``SM8450``) and calls ``qsee_stor_device_init(3, 0, ...)`` (hardcoded device ID
+``3`` = RPMB listener ``0x2000`` / UFS WLUN ``0xC4``). When ``0x2000``
+succeeds, it opens/adds ``KMTB`` (40 sectors) and ``GK22`` (24 x 512 B =
+``12,288`` B), sets ``use_rpmb=1`` (``0x51bb8``) and ``init_done=1``
+(``0x51bb9``), and routes ``gk_storage_platform_init`` (``0x19b58``) /
+``gk_write_platform`` (``0x19a08``) through ``qsee_stor_read_sectors`` /
+``qsee_stor_write_sectors``. Only if ``qsee_query_rpmb_enablement`` returns
+``0``, ``qsee_stor_device_init`` returns ``-21``, or ``is_secure_boot_enabled``
+(``0x19f9c``, ``(qsee_get_secure_state & 0x67) == 0x40``) is false does it
+fall back to ``qsee_sfs_open("gk_sfs_file")`` (otherwise logging
+``"!!! secboot device && rpmb error, BAILING OUT !!!"`` and returning
+``-10001``); no shared-memory, ext4/GPFS (``0xa``/``0x7000``), or alternate WLUN
+backend exists in ``keymaster_a``, and on ``SM8450`` QSEE ``qsee_sfs_*`` never
+routes ``gk_sfs_file`` through REE ``0xa``/``0x7000`` (returning ``status=-30``
+from ``gk_storage_init`` on a fresh session without ``0x2000``). Stock Android
+never runs ``gk_*`` without RPMB (``persist.vendor.rpmb.enable.state=1``,
+``qseecomd`` ``librpmb.so`` serving ``0x2000`` over ``/dev/bsg/0:0:0:49476``).
+
+Once ``0x2000`` is registered, ``keymaster64`` caches ``init_done``,
+``use_rpmb=1``, and the ``GK22`` buffer in TZ RAM for the rest of the boot.
+With ``tools/qseecom_fs_listener.py --rpmb-mode readonly`` (``0x2000``
 ``28,672`` B, forwarding only ``0x102`` read frames ``0x0002``/``0x0004`` to
 ``/dev/bsg/0:0:0:49476`` and refusing ``0x103`` writes), ``gk_storage_init``
-succeeds on ``mb009`` (reading 48 blocks / ``12,288`` B of ``gk_sfs_file``
-from ``0x006c``/``0x008e``) and ``GK_ENROLL_TEE`` no longer returns ``-30``; it
+succeeds on ``mb009`` (reading 48 frames / ``12,288`` B of ``GK22`` from
+``0x006c``/``0x008e``) and ``GK_ENROLL_TEE`` no longer returns ``-30``; it
 stops at ``0x103`` (``addr=0x006e``, ``blk_cnt=2``, ``wc=37241``) returning
 ``status=-1`` (``0xffffffff``) in ``readonly`` mode or ``status=-9``
-(``0xfffffff7``, TZ RPMB MAC verification failure) under synthetic ``--rpmb-mode
-virtual`` responses because REE lacks the hardware-fused RPMB key. On
-clean/non-locked config (``gf_config[28] == 0``), ``goodixfp`` skips
-``fpcore_validate_auth_token`` during ``CMD_FPCORE_RESET_LOCKOUT`` (``1000,18``
--> ``GF_SUCCESS``).
+(``0xfffffff7``, TZ RPMB ``0x0300`` MAC verification failure) under synthetic
+``--rpmb-mode virtual`` responses because the 256-bit RPMB authentication key
+is hardware-fused inside SoC/UFS and not extractable to REE.
+
+**Decision (`#58 <https://github.com/omnipha/linux-qualcomm-sm8450/issues/58>`_):**
+Gatekeeper HAT minting stays disabled without hardware RPMB writes, and the
+``goodixfp`` HAT chain is marked ``blocked-at-0x21001`` (``tools/goodix_g7_hal.py``
+``enroll`` and ``reset-lockout`` honestly report the blocker). Unblocking
+``0x21001`` in the future would require an explicit owner-approved policy
+decision to forward authenticated ``0x103`` frames to physical UFS WLUN
+``0xC4`` (which mutates persistent RPMB state and increments the monotonic RPMB
+write counter). On clean/non-locked config (``gf_config[28] == 0``),
+``goodixfp`` skips ``fpcore_validate_auth_token`` during
+``CMD_FPCORE_RESET_LOCKOUT`` (``1000,18`` -> ``GF_SUCCESS``).

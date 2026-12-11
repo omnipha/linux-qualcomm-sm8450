@@ -730,7 +730,8 @@ class GoodixG7Hal:
     def fpcore_enroll(self, group_id: int = 0, hat_bytes: bytes | HwAuthToken = b"") -> TaResult:
         raise NotImplementedError(
             "CMD_FPCORE_ENROLL (1000,3 len=256, +48 group_id, +53 hw_auth_token_t[69]) "
-            "is disabled: no enrollment or template creation/persistence"
+            "is disabled: no enrollment/template persistence, and HAT minting is "
+            "blocked at keymaster64 GK_ENROLL_TEE (0x21001) without hardware RPMB 0x103 writes (#58)"
         )
 
     def fpcore_post_enroll(self) -> TaResult:
@@ -1025,9 +1026,10 @@ class GoodixG7Hal:
         )
 
     def enroll(self, *args, **kwargs) -> None:
-        """Honest stub: enrollment and template creation/persistence are forbidden."""
+        """Honest stub: enrollment and HAT minting are disabled/blocked (#58)."""
         raise NotImplementedError(
-            "enrollment is intentionally unimplemented (no template creation or persistence)"
+            "enrollment is disabled (no template creation or persistence; "
+            "HAT minting blocked at keymaster64 GK_ENROLL_TEE 0x21001 without hardware RPMB 0x103 writes, #58)"
         )
 
 
@@ -1198,10 +1200,12 @@ def issue_hw_auth_token_via_keymaster(
     """Attempt to mint a signed ``hw_auth_token_t`` via ``keymaster64`` GK commands.
 
     On stock ``mb009`` (``keymaster_a``), standalone Gatekeeper TAs do not exist;
-    instead Gatekeeper runs inside ``keymaster64`` (``0x21001`` GK_ENROLL_TEE /
-    ``0x21002`` GK_VERIFY_TEE) and calls ``gk_storage_init()`` over RPMB/SFS.
-    Without an active Linux RPMB/storage listener (and to avoid persistent
-    Gatekeeper state mutations), ``0x21001`` returns ``status=-30 (0xffffffe2)``.
+    Gatekeeper runs inside ``keymaster64`` (``0x21001`` GK_ENROLL_TEE /
+    ``0x21002`` GK_VERIFY_TEE) and has no non-RPMB backend (#58). Without
+    ``0x2000`` registered on a fresh session, ``0x21001`` returns ``-30``; with
+    ``--rpmb-mode readonly`` it stops at ``0x103`` (``status=-1``); with
+    ``--rpmb-mode virtual`` TZ rejects synthetic ``0x0300`` MACs (``status=-9``)
+    because only the hardware-fused RPMB key can authenticate ``0x103`` writes.
     """
     enroll_req = struct.pack("<I", KM_CMD_GK_ENROLL_TEE) + _cbor_encode_int_map(
         [(3, uid), (8, password)]
@@ -1210,11 +1214,11 @@ def issue_hw_auth_token_via_keymaster(
     e_status, e_clen = struct.unpack_from("<iI", e_rsp, 0)
     if e_ret != 0 or e_status != 0:
         if e_status == -30:
-            detail = "gk_storage_init requires active RPMB/SFS storage listener"
+            detail = "gk_storage_init failed (no 0x2000 RPMB listener; no non-RPMB backend on SM8450)"
         elif e_status == -1:
-            detail = "GK_ENROLL_TEE SFS/RPMB write failed or refused (readonly RPMB)"
+            detail = "blocked at 0x21001: GK_ENROLL_TEE RPMB 0x103 write refused/unavailable (HAT minting disabled without hardware RPMB, #58)"
         elif e_status == -9:
-            detail = "RPMB MAC authentication failed (virtual write rejected by TZ)"
+            detail = "blocked at 0x21001: RPMB 0x0300 MAC authentication failed (fused hardware RPMB key required, #58)"
         else:
             detail = "keymaster64 GK_ENROLL_TEE error"
         raise RuntimeError(
@@ -1294,9 +1298,9 @@ def issue_hw_auth_token(
             challenge=challenge,
         )
     raise NotImplementedError(
-        "No REE Keymaster HAT signer available: keymaster64 (517, 2) returns an "
-        "opaque inter-app ciphertext for goodixfp (cannot extract raw HMAC key to REE), "
-        "and keymaster64 GK_ENROLL_TEE/GK_VERIFY_TEE require RPMB/SFS storage"
+        "HAT minting disabled (#58): keymaster64 (517, 2) returns only an opaque "
+        "inter-app ciphertext for goodixfp, and keymaster64 GK_ENROLL_TEE (0x21001) "
+        "is blocked without authenticated hardware RPMB 0x103 writes (no non-RPMB backend)"
     )
 
 
@@ -1404,7 +1408,10 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "enroll":
-        print("enroll: NotImplementedError: no enrollment, no template creation or persistence")
+        print(
+            "enroll: NotImplementedError: disabled (no enrollment, no template creation or persistence; "
+            "HAT minting blocked at keymaster64 GK_ENROLL_TEE 0x21001 without hardware RPMB 0x103 writes, #58)"
+        )
         return 2
     if args.cmd == "issue-hat":
         rpmb_mode = args.rpmb_mode or "readonly"
