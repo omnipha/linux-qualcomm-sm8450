@@ -204,7 +204,8 @@ def patch_chosen_and_reserved(dts: str, bootargs: str) -> str:
     def _aliases(blk: str) -> str:
         blk = re.sub(
             r'(?m)^(\t\tserial0\s*=\s*.*?;\n)',
-            r'\1\t\tserial1 = "/soc/geniqup-ml@8c0000/serial@894000";\n'
+            r'\t\tserial0 = "/soc/geniqup-ml@9c0000/serial@99c000";\n'
+            r'\t\tserial1 = "/soc/geniqup-ml@8c0000/serial@894000";\n'
             r'\t\tframebuffer0 = "/chosen/framebuffer@b8000000";\n',
             blk,
             count=1,
