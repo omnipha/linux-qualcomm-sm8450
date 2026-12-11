@@ -25584,6 +25584,7 @@ M:	Gregor Sprint <gregor@sprintcx.de>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/i2c/sony,imx615.yaml
+F:	drivers/media/i2c/imx615.c
 
 SONY IMX678 SENSOR DRIVER
 M:	Jai Luthra <jai.luthra@ideasonboard.com>
