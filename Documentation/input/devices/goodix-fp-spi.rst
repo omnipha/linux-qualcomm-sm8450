@@ -110,3 +110,53 @@ display panel as soon as a finger lands while the screen is off, overlapping
 display wake with finger matching to reduce the perceived latency; it does not
 serve the fingerprint sensor itself. Reinstating it would mean using
 ``drm_panel_follower`` rather than the display APIs downstream binds to.
+
+Oplus G7 (``G_OPTICAL_G7``) TZ-internal HAL protocol
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On SM8450 / realme GT 2 Pro (``goodixfp`` TA), image capture and biometric
+matching stay inside TrustZone; userspace communicates via QSEECOM
+(``/dev/teepriv0`` + ``/dev/tee0``) using a 40-byte ``tz_app_cmd_handler``
+request envelope and a 48-byte ``gf_modules_cmd_entry_point`` buffer header
+(``u32 reset_flag``, ``u32 target``, ``u32 cmd_id``, ``u32 errno``), backed
+by ``tools/qseecom_fs_listener.py`` (FS ``0xa`` and GPFS ``0x7000``).
+
+``TARGET_FPCORE`` (``1000``) dispatches commands ``0..18`` (``>18`` returns
+``1072`` ``GF_ERROR_UNKNOWN_CMD``):
+
+- Startup/group: ``0=SET_ACTIVE_GROUP`` (440B: ``+48 u32 group_id``, ``+52``
+  NUL-terminated 256B storage path), ``7=ENUMERATE`` (264B: ``+48 u32 count``,
+  ``+52 u32[10] gids``, ``+92 u32[10] fids``), ``10=SET_HMAC_KEY`` (432B:
+  ``+48 u8[256] key``), ``11=SCREEN_STATE`` (184B: ``+48 u32 state``, ``+52``
+  ``u32 notify_flag``), ``13=INIT_FINISHED`` (48B), ``14=GENERATE_CHALLENGE`` /
+  ``15=REVOKE_CHALLENGE`` (184B: ``+48 u64 challenge``), ``5=GET_AUTH_ID`` /
+  ``16=INVALIDATE_AUTH_ID`` (184B: ``+48 u64 auth_id``).
+- Enroll flow: ``2=PRE_ENROLL`` (184B: ``+48 u64 challenge``), ``3=ENROLL``
+  (256B: ``+48 u32 group_id``, ``+53 hw_auth_token_t[69]``), ``4=POST_ENROLL``
+  (48B), ``9=SAVE_TEMPLATES`` (184B: ``+48 u32 gid``, ``+52 u32 fid``),
+  ``6=REMOVE`` (272B).
+- Authenticate flow: ``1=AUTHENTICATE`` (200B: ``+48 u32 group_id``, ``+56``
+  ``u64 operation_id``), ``8=CANCEL`` (48B), ``12=POST_AUTHENTICATE``
+  (200B/336B: study/template-update on match), ``17=AUTHENTICATE_END`` (200B:
+  ``+48 err``, ``+52 fid``, ``+56 retry_cnt``, out ``+64 u64 lockout_ms``,
+  updates ``auth_att.so``), ``18=RESET_LOCKOUT`` (248B: ``+48 HAT[69]``).
+
+Between ``AUTHENTICATE`` and match evaluation (reference skeleton in
+``tools/goodix_g7_hal.py``), userspace runs:
+
+1. ``sensor_wakeup`` (``1002,9``, 256B), display HBM ON via
+   ``tools/s6e3hc3_hbm.py``, ``algo_update_sensor_ids`` (``1001,101``, 200B).
+2. ``sensor_capture_img`` (``1002,3``, 360B), wait Netlink proto 25 IRQ /
+   ``sensor_get_irq_type`` (``1002,5``, 256B), ``delmar_sensor_read_image``
+   (``1002,101``, 512B), display HBM OFF.
+3. ``algo_authenticate`` (``1001,2``, 576B: ``+48 retry``, ``+56 auth_type``,
+   ``+105 0x02000000``, ``+288 sensor_ids``, ``+296 check_finger_up``, ``+300``
+   ``screen_state``; returns matched ``fid`` at ``+64`` and 69B HAT at ``+80``),
+   then ``algo_destroy_auth_cmd`` (``1001,105``, 48B), ``cancel`` /
+   ``authenticate_end``, and ``sensor_sleep`` (``1002,8``, 64B).
+
+Probed read-only with ``tools/goodix_g7_hal.py`` on ``mb009``
+(``7.3.0-g425db4ed8302-dirty``, ``2026-12-11``) with zero enrolled templates:
+init/group/enumerate/capture steps all return ``errno=0 (GF_SUCCESS)``, and
+``algo_authenticate`` (``1001,2``) returns ``errno=1004 (GF_ERROR_BAD_PARAMS)``
+from ``algo_do_authenticate`` when the TZ finger list is empty.
