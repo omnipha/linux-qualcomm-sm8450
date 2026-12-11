@@ -23,9 +23,12 @@ This document describes the on-device OTA kernel update path tracked in issue `#
 
 ## Usage (On-Device or Over WLAN)
 
-On the device directly (self-hosted build in `out/dist/`):
+On the device directly (self-hosted build via `./scripts/build-gt2pro-set.sh` into `out/dist/`, requiring `mkbootimg`, `lz4`, `file`, and a readable 4-DTB `/boot/vendor_boot.img` or staged `STOCK_VENDOR_BOOT`):
 
 ```sh
+# Build out/dist/{boot.img,vendor_boot.img,modules.tar.gz,rootfs-sync.tar.gz,SHA256SUMS} without ROOTFS_IMG
+./scripts/build-gt2pro-set.sh
+
 # Dry-run verification with local paths
 sudo /usr/local/sbin/gt2pro-kernel-update \
   --dry-run \

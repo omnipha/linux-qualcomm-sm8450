@@ -443,18 +443,23 @@ def main() -> int:
             for fname in sorted(set(os.listdir(args.boot_dir))):
                 fpath = os.path.join(args.boot_dir, fname)
                 if os.path.isfile(fpath) and fname != "SHA256SUMS":
+                    if fname in boot_files:
+                        os.chmod(fpath, 0o755 if fname == "Image" else 0o644)
                     h = hashlib.sha256(open(fpath, "rb").read()).hexdigest()
                     sums_out.append(f"{h}  {fname}\n")
             if sums_out:
-                open(os.path.join(args.boot_dir, "SHA256SUMS"), "w", encoding="utf-8").writelines(sums_out)
+                sums_path = os.path.join(args.boot_dir, "SHA256SUMS")
+                open(sums_path, "w", encoding="utf-8").writelines(sums_out)
+                os.chmod(sums_path, 0o644)
             print(f"[BOOT_DIR] updated {args.boot_dir}: {', '.join(boot_files)}")
 
         if modules_staged and os.path.isdir("/lib/modules") and os.access("/lib/modules", os.W_OK):
             subprocess.run(["tar", "-C", "/lib/modules", "-xzf", modules_staged], check=True)
             kvers = [d for d in os.listdir("/lib/modules") if os.path.isdir(os.path.join("/lib/modules", d))]
-            if os.path.exists("/usr/sbin/depmod") or shutil.which("depmod"):
+            depmod_bin = shutil.which("depmod") or ("/usr/sbin/depmod" if os.path.exists("/usr/sbin/depmod") else None)
+            if depmod_bin:
                 for kv in kvers:
-                    subprocess.run(["depmod", "-a", kv], check=False)
+                    subprocess.run([depmod_bin, "-a", kv], check=False)
             print(f"[MODULES]  installed into /lib/modules ({', '.join(sorted(kvers))})")
 
         if not args.no_rootfs_sync and os.access("/etc/systemd/system", os.W_OK):

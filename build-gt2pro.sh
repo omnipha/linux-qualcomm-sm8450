@@ -116,6 +116,8 @@ JOBS="${JOBS:-$(nproc)}"
 INITRAMFS="${INITRAMFS:-}"
 VENDOR_RAMDISK="${VENDOR_RAMDISK:-}"
 STOCK_VENDOR_BOOT="${STOCK_VENDOR_BOOT:-${HOME}/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img}"
+STOCK_DTB="${STOCK_DTB:-}"
+BASE_VENDOR_BOOT="${BASE_VENDOR_BOOT:-}"
 KERNEL_IMAGE="${KERNEL_IMAGE:-Image}"
 BUSYBOX="${BUSYBOX:-}"
 DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr panic=5 oops=panic"
@@ -127,6 +129,7 @@ SKIP_KERNEL=0
 WITH_MODULES=0
 SYNC_DEFCONFIG=0
 HYBRID_DTB=0
+ALLOW_STUB_VENDOR_BOOT=0
 ROOTFS_IMG="${ROOTFS_IMG:-}"
 MINIMAL_INITRAMFS="${MINIMAL_INITRAMFS:-0}"
 
@@ -157,6 +160,9 @@ Options:
   --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
   --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
   --stock-vendor-boot PATH Stock vendor_boot.img for in-place DTB0 swap (default: ~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img)
+  --stock-dtb PATH         Raw stock dtb0 blob for --hybrid-dtb when STOCK_VENDOR_BOOT is absent
+  --base-vendor-boot PATH  Verified 4-DTB vendor_boot.img fallback when STOCK_VENDOR_BOOT is absent (default: auto-probe /boot/vendor_boot.img)
+  --allow-stub-vendor-boot Allow building an unbootable single-DTB stub vendor_boot.img when STOCK_VENDOR_BOOT and 4-DTB base are absent
   --kernel NAME            Kernel image name to pack into boot.img: Image (default for v4) or Image.gz
   --kernel-uncompressed    Pack uncompressed Image into boot.img (default for header v4)
   --busybox PATH           Use an explicit aarch64 static busybox binary (default: auto-fetch busybox-static:arm64)
@@ -226,6 +232,18 @@ while [ "$#" -gt 0 ]; do
 			STOCK_VENDOR_BOOT="$2"
 			shift 2
 			;;
+		--stock-dtb)
+			STOCK_DTB="$2"
+			shift 2
+			;;
+		--base-vendor-boot)
+			BASE_VENDOR_BOOT="$2"
+			shift 2
+			;;
+		--allow-stub-vendor-boot)
+			ALLOW_STUB_VENDOR_BOOT=1
+			shift
+			;;
 		--kernel)
 			KERNEL_IMAGE="$2"
 			shift 2
@@ -266,9 +284,92 @@ if [ -z "${DIST_DIR}" ]; then
 	DIST_DIR="${OUT_DIR}/dist"
 fi
 
+validate_4dtb_vendor_boot() {
+	local vboot_path="$1"
+	[ -r "${vboot_path}" ] || return 1
+	python3 - "${REPO_ROOT}/tools/mkvendorboot_dtb_inplace.py" "${vboot_path}" <<'PYEOF'
+import importlib.util
+import sys
+
+mod_path, img_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("mkvb", mod_path)
+mkvb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mkvb)
+
+raw = open(img_path, "rb").read()
+info = mkvb.parse_vendor_boot_v4(raw)
+if info["page_size"] != 4096:
+    raise SystemExit(1)
+if info["vendor_ramdisk_size"] <= 0:
+    raise SystemExit(1)
+if info["dtb_size"] != 1972836:
+    raise SystemExit(1)
+blobs = mkvb.split_fdts(info["dtb_region"])
+if len(blobs) != 4:
+    raise SystemExit(1)
+PYEOF
+}
+
+resolve_base_vendor_boot() {
+	if [ -n "${BASE_VENDOR_BOOT}" ]; then
+		if validate_4dtb_vendor_boot "${BASE_VENDOR_BOOT}" 2>/dev/null; then
+			printf '%s\n' "${BASE_VENDOR_BOOT}"
+			return 0
+		fi
+		echo "ERROR: --base-vendor-boot is missing, unreadable, or not a valid 4-DTB v4 vendor_boot.img: ${BASE_VENDOR_BOOT}" >&2
+		return 1
+	fi
+
+	local cand
+	for cand in \
+		/boot/vendor_boot.img \
+		"${OUT_DIR}/stock/vendor_boot.img" \
+		/boot/backup/prev-*/vendor_boot.img \
+		"${HOME}"/rescue/*/vendor_boot.img; do
+		if [ -r "${cand}" ] && validate_4dtb_vendor_boot "${cand}" 2>/dev/null; then
+			printf '%s\n' "${cand}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+extract_dtb0_from_4dtb_vendor_boot() {
+	local vboot_path="$1"
+	local out_dtb="$2"
+	local expected_cmdline="$3"
+	python3 - "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" "${vboot_path}" "${out_dtb}" "${expected_cmdline}" <<'PYEOF'
+import importlib.util
+import subprocess
+import sys
+import tempfile
+
+mod_path, vboot_path, out_dtb, expected_cmdline = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("gthyb", mod_path)
+gthyb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gthyb)
+
+dtb0 = gthyb.extract_dtb0_from_vendor_boot(vboot_path)
+with open(out_dtb, "wb") as f:
+    f.write(dtb0)
+
+with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
+    subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, out_dtb], check=True)
+    dts_txt = open(tf.name, "r", encoding="utf-8", errors="replace").read()
+import re
+m = re.search(r'(?m)^\t\tbootargs\s*=\s*"([^"]*)";', dts_txt)
+if m and m.group(1) != expected_cmdline:
+    print(
+        f"WARNING: reused dtb#0 from {vboot_path} has /chosen/bootargs differing from CMDLINE; "
+        "boot.img --cmdline will still be passed by ABL.",
+        file=sys.stderr,
+    )
+PYEOF
+}
+
 require_tools() {
 	local missing=0
-	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc python3 cpio gzip lz4 sha256sum find sort; do
+	for tool in make clang ld.lld llvm-objcopy mkbootimg unpack_bootimg dtc python3 cpio gzip lz4 file sha256sum find sort; do
 		if ! command -v "${tool}" >/dev/null 2>&1; then
 			echo "ERROR: required tool not found in PATH: ${tool}" >&2
 			missing=1
@@ -939,6 +1040,89 @@ PYEOF
 	fi
 }
 
+validate_4dtb_vendor_boot() {
+	local vboot_path="$1"
+	[ -r "${vboot_path}" ] || return 1
+	python3 - "${REPO_ROOT}/tools/mkvendorboot_dtb_inplace.py" "${vboot_path}" <<'PYEOF'
+import importlib.util
+import sys
+
+mod_path, img_path = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("mkvb", mod_path)
+mkvb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mkvb)
+
+raw = open(img_path, "rb").read()
+info = mkvb.parse_vendor_boot_v4(raw)
+if info["page_size"] != 4096:
+    raise SystemExit(1)
+if info["vendor_ramdisk_size"] <= 0:
+    raise SystemExit(1)
+if info["dtb_size"] != 1972836:
+    raise SystemExit(1)
+blobs = mkvb.split_fdts(info["dtb_region"])
+if len(blobs) != 4:
+    raise SystemExit(1)
+PYEOF
+}
+
+resolve_base_vendor_boot() {
+	if [ -n "${BASE_VENDOR_BOOT}" ]; then
+		if validate_4dtb_vendor_boot "${BASE_VENDOR_BOOT}" 2>/dev/null; then
+			printf '%s\n' "${BASE_VENDOR_BOOT}"
+			return 0
+		fi
+		echo "ERROR: --base-vendor-boot is missing, unreadable, or not a valid 4-DTB v4 vendor_boot.img: ${BASE_VENDOR_BOOT}" >&2
+		return 1
+	fi
+
+	local cand
+	for cand in \
+		/boot/vendor_boot.img \
+		"${OUT_DIR}/stock/vendor_boot.img" \
+		/boot/backup/prev-*/vendor_boot.img \
+		"${HOME}"/rescue/*/vendor_boot.img; do
+		if [ -r "${cand}" ] && validate_4dtb_vendor_boot "${cand}" 2>/dev/null; then
+			printf '%s\n' "${cand}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+extract_dtb0_from_4dtb_vendor_boot() {
+	local vboot_path="$1"
+	local out_dtb="$2"
+	local expected_cmdline="$3"
+	python3 - "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" "${vboot_path}" "${out_dtb}" "${expected_cmdline}" <<'PYEOF'
+import importlib.util
+import subprocess
+import sys
+import tempfile
+
+mod_path, vboot_path, out_dtb, expected_cmdline = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("gthyb", mod_path)
+gthyb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gthyb)
+
+dtb0 = gthyb.extract_dtb0_from_vendor_boot(vboot_path)
+with open(out_dtb, "wb") as f:
+    f.write(dtb0)
+
+with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
+    subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, out_dtb], check=True)
+    dts_txt = open(tf.name, "r", encoding="utf-8", errors="replace").read()
+import re
+m = re.search(r'(?m)^\t\tbootargs\s*=\s*"([^"]*)";', dts_txt)
+if m and m.group(1) != expected_cmdline:
+    print(
+        f"WARNING: reused dtb#0 from {vboot_path} has /chosen/bootargs differing from CMDLINE; "
+        "boot.img --cmdline will still be passed by ABL.",
+        file=sys.stderr,
+    )
+PYEOF
+}
+
 require_tools
 setup_reproducibility_env
 
@@ -979,13 +1163,56 @@ mkdir -p "${DIST_DIR}"
 
 cp "${IMAGE_RAW}" "${DIST_DIR}/Image"
 cp "${IMAGE_GZ}" "${DIST_DIR}/Image.gz"
-if [ "${HYBRID_DTB}" -eq 1 ]; then
-	[ -f "${STOCK_VENDOR_BOOT}" ] || { echo "ERROR: --hybrid-dtb requires STOCK_VENDOR_BOOT (${STOCK_VENDOR_BOOT})" >&2; exit 1; }
-	python3 "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" \
-		--stock-vendor-boot "${STOCK_VENDOR_BOOT}" \
-		--bootargs "${CMDLINE}" \
-		--out-dtb "${DIST_DIR}/${DTB_BASENAME}" \
-		--out-dts "${DIST_DIR}/sm8450-realme-gt2pro-hybrid.dts"
+if [ ! -f "${STOCK_VENDOR_BOOT}" ]; then
+	for cand_stock in "${OUT_DIR}/stock/vendor_boot_a_A12.img" /boot/stock/vendor_boot_a_A12.img; do
+		if [ -r "${cand_stock}" ]; then
+			STOCK_VENDOR_BOOT="${cand_stock}"
+			break
+		fi
+	done
+fi
+if [ -z "${STOCK_DTB}" ]; then
+	for cand_dtb in "${OUT_DIR}/stock/stock-dtb0.dtb" /boot/stock/stock-dtb0.dtb; do
+		if [ -r "${cand_dtb}" ]; then
+			STOCK_DTB="${cand_dtb}"
+			break
+		fi
+	done
+fi
+
+INPLACE_SOURCE=""
+if [ -f "${STOCK_VENDOR_BOOT}" ]; then
+	INPLACE_SOURCE="${STOCK_VENDOR_BOOT}"
+	if [ "${HYBRID_DTB}" -eq 1 ]; then
+		python3 "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" \
+			--stock-vendor-boot "${STOCK_VENDOR_BOOT}" \
+			--bootargs "${CMDLINE}" \
+			--out-dtb "${DIST_DIR}/${DTB_BASENAME}" \
+			--out-dts "${DIST_DIR}/sm8450-realme-gt2pro-hybrid.dts"
+	else
+		cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
+	fi
+elif [ -n "${STOCK_DTB}" ] && [ -f "${STOCK_DTB}" ]; then
+	if ! INPLACE_SOURCE="$(resolve_base_vendor_boot)"; then
+		echo "ERROR: STOCK_DTB (${STOCK_DTB}) requires a readable 4-DTB BASE_VENDOR_BOOT (e.g. /boot/vendor_boot.img)" >&2
+		exit 1
+	fi
+	if [ "${HYBRID_DTB}" -eq 1 ]; then
+		python3 "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" \
+			--stock-dtb "${STOCK_DTB}" \
+			--bootargs "${CMDLINE}" \
+			--out-dtb "${DIST_DIR}/${DTB_BASENAME}" \
+			--out-dts "${DIST_DIR}/sm8450-realme-gt2pro-hybrid.dts"
+	else
+		cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
+	fi
+elif [ "${HYBRID_DTB}" -eq 1 ]; then
+	if ! INPLACE_SOURCE="$(resolve_base_vendor_boot)"; then
+		echo "ERROR: --hybrid-dtb requires STOCK_VENDOR_BOOT (${STOCK_VENDOR_BOOT}), STOCK_DTB + BASE_VENDOR_BOOT, or a readable 4-DTB /boot/vendor_boot.img" >&2
+		exit 1
+	fi
+	echo "NOTE: STOCK_VENDOR_BOOT not found at ${STOCK_VENDOR_BOOT}; reusing verified 4-DTB hybrid DTB#0 and vendor_ramdisk from ${INPLACE_SOURCE} (gt2pro_hybrid_dtb.py not re-run)." >&2
+	extract_dtb0_from_4dtb_vendor_boot "${INPLACE_SOURCE}" "${DIST_DIR}/${DTB_BASENAME}" "${CMDLINE}"
 else
 	cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
 fi
@@ -1040,14 +1267,15 @@ mkbootimg \
 	--output "${DIST_DIR}/boot.img"
 
 INPLACE_VBOOT=0
-if [ -f "${STOCK_VENDOR_BOOT}" ]; then
+if [ -n "${INPLACE_SOURCE}" ]; then
 	python3 "${REPO_ROOT}/tools/mkvendorboot_dtb_inplace.py" \
-		--stock "${STOCK_VENDOR_BOOT}" \
+		--stock "${INPLACE_SOURCE}" \
 		--dtb "${DIST_DIR}/${DTB_BASENAME}" \
 		--out "${DIST_DIR}/vendor_boot.img" \
 		--report "${DIST_DIR}/vendor_boot.abgleich.txt"
 	INPLACE_VBOOT=1
-else
+elif [ "${ALLOW_STUB_VENDOR_BOOT}" -eq 1 ]; then
+	echo "WARNING: building unbootable single-DTB stub vendor_boot.img (--allow-stub-vendor-boot)" >&2
 	mkbootimg \
 		--header_version "${BOOT_HEADER_VERSION}" \
 		--pagesize "${BOOT_PAGE_SIZE}" \
@@ -1060,6 +1288,9 @@ else
 		--vendor_cmdline "${VENDOR_CMDLINE}" \
 		--vendor_ramdisk "${DIST_DIR}/vendor_ramdisk.cpio.lz4" \
 		--vendor_boot "${DIST_DIR}/vendor_boot.img"
+else
+	echo "ERROR: STOCK_VENDOR_BOOT (${STOCK_VENDOR_BOOT}) not found; refusing to silently build an unbootable single-DTB vendor_boot.img (pass --hybrid-dtb with /boot/vendor_boot.img, supply --stock-vendor-boot, or pass --allow-stub-vendor-boot for non-device CI builds)." >&2
+	exit 1
 fi
 
 verify_images "${DIST_DIR}/boot.img" "${DIST_DIR}/vendor_boot.img" \

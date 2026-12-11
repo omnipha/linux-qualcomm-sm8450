@@ -269,16 +269,38 @@ for f in \
 		install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" "${rootfs_sync_stage}/${f}"
 	fi
 done
+update_dist_sha256() {
+	local fname="$1"
+	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+		grep -v "  ${fname//./\\.}\$" "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
+		(cd "${DIST_DIR}" && sha256sum "${fname}" >> SHA256SUMS.tmp)
+		mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
+	fi
+}
+
 tar -C "${rootfs_sync_stage}" --sort=name --owner=0 --group=0 --numeric-owner \
 	-cf - . | gzip -n -9 > "${DIST_DIR}/rootfs-sync.tar.gz"
 rm -rf "${rootfs_sync_stage}"
-if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
-	grep -v '  rootfs-sync\.tar\.gz$' "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
-	(cd "${DIST_DIR}" && sha256sum rootfs-sync.tar.gz >> SHA256SUMS.tmp)
-	mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
-fi
+update_dist_sha256 "rootfs-sync.tar.gz"
 
 krel_file="${OUT_DIR}/include/config/kernel.release"
+if [ -r "${krel_file}" ]; then
+	krel="$(cat "${krel_file}")"
+else
+	krel="$(make -s -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 kernelrelease)"
+fi
+
+depmod_bin="$(command -v depmod || true)"
+if [ -z "${depmod_bin}" ]; then
+	for cand in /usr/sbin/depmod /sbin/depmod; do
+		if [ -x "${cand}" ]; then
+			depmod_bin="${cand}"
+			break
+		fi
+	done
+fi
+[ -n "${depmod_bin}" ] || { echo "ERROR: depmod not found (install kmod)" >&2; exit 1; }
+
 if [ -f "${ROOTFS_IMG}" ]; then
 	mnt_sync="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-postsync.XXXXXX")"
 	trap 'sudo umount "'"${mnt_sync}"'" 2>/dev/null || true; rmdir "'"${mnt_sync}"'" 2>/dev/null || true' EXIT
@@ -289,16 +311,10 @@ if [ -f "${ROOTFS_IMG}" ]; then
 		sudo install -m 0644 "${boot_payload_dir}/${f}" "${mnt_sync}/boot/${f}"
 	done
 
-	if [ -r "${krel_file}" ]; then
-		krel="$(cat "${krel_file}")"
-		if [ -d "${mnt_sync}/lib/modules/${krel}" ]; then
-			tar -C "${mnt_sync}/lib/modules" -czf "${DIST_DIR}/modules.tar.gz" "${krel}"
-			if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
-				grep -v '  modules\.tar\.gz$' "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
-				(cd "${DIST_DIR}" && sha256sum modules.tar.gz >> SHA256SUMS.tmp)
-				mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
-			fi
-		fi
+	if [ -n "${krel}" ] && [ -d "${mnt_sync}/lib/modules/${krel}" ]; then
+		tar -C "${mnt_sync}/lib/modules" --sort=name --owner=0 --group=0 --numeric-owner \
+			-cf - "${krel}" | gzip -n -9 > "${DIST_DIR}/modules.tar.gz"
+		update_dist_sha256 "modules.tar.gz"
 	fi
 
 	sync
@@ -311,4 +327,21 @@ if [ -f "${ROOTFS_IMG}" ]; then
 		sha256sum "$(basename "${ROOTFS_IMG}")" > "$(basename "${ROOTFS_IMG}").sha256"
 		sha256sum -c "$(basename "${ROOTFS_IMG}").sha256" >/dev/null
 	)
+else
+	mod_stage="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-modules-stage.XXXXXX")"
+	trap 'rm -rf "'"${mod_stage}"'"' EXIT
+	make -j"${JOBS:-$(nproc)}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 \
+		INSTALL_MOD_PATH="${mod_stage}" INSTALL_MOD_STRIP=1 modules_install
+	chmod -R a+rX "${mod_stage}/lib/modules/${krel}"
+	"${depmod_bin}" -a -b "${mod_stage}" "${krel}"
+	chmod -R a+rX "${mod_stage}/lib/modules/${krel}"
+	tar -C "${mod_stage}/lib/modules" --sort=name --owner=0 --group=0 --numeric-owner \
+		-cf - "${krel}" | gzip -n -9 > "${DIST_DIR}/modules.tar.gz"
+	rm -rf "${mod_stage}"
+	trap - EXIT
+	update_dist_sha256 "modules.tar.gz"
+fi
+
+if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+	(cd "${DIST_DIR}" && sha256sum -c SHA256SUMS >/dev/null)
 fi
