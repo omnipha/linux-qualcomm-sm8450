@@ -671,6 +671,9 @@ static int adc5_get_fw_channel_data(struct adc5_chip *adc,
 	prop->channel = chan;
 	prop->sid = sid;
 
+	if (!data->adc_chans[chan].datasheet_name)
+		return -ENOENT;
+
 	ret = fwnode_property_read_string(fwnode, "label", &channel_name);
 	if (ret)
 		channel_name = data->adc_chans[chan].datasheet_name;
@@ -853,6 +856,11 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
 
 	device_for_each_child_node_scoped(adc->dev, child) {
 		ret = adc5_get_fw_channel_data(adc, &prop, child, adc->data);
+		if (ret == -ENOENT) {
+			dev_warn(adc->dev, "skipping unmapped ADC channel 0x%x (%pfwP)\n",
+				 prop.channel, child);
+			continue;
+		}
 		if (ret == -EINVAL) {
 			dev_warn(adc->dev, "skipping unsupported ADC channel %pfwP (%d)\n",
 				 child, ret);
@@ -862,12 +870,6 @@ static int adc5_get_fw_data(struct adc5_chip *adc)
 			return ret;
 
 		adc_chan = &adc->data->adc_chans[prop.channel];
-		if (!adc_chan->datasheet_name) {
-			dev_warn(adc->dev, "skipping unmapped ADC channel 0x%x (%pfwP)\n",
-				 prop.channel, child);
-			continue;
-		}
-
 		prop.scale_fn_type = adc_chan->scale_fn_type;
 		*chan_props = prop;
 

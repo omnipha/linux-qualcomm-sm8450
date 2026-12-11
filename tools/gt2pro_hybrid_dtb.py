@@ -743,6 +743,7 @@ def patch_disable_stock_stubs(dts: str) -> str:
         "/soc/qcom,gdsc@af09000",
         "/soc/qcom,gdsc@af0b000",
         "/soc/qcom,sde_rscc@af20000",
+        "/soc/qcom,spmi@c432000",
         "/soc/qcom,cnss-qca6490@b0000000",
         "/soc/clock-controller@0",
         "/soc/qcom,dcvs",
@@ -2530,6 +2531,16 @@ def patch_pmic_leds(dts: str) -> str:
 \t\t\t\t\t#pwm-cells = <2>;
 \t\t\t\t\tstatus = "okay";
 \t\t\t\t};
+\t\t\t};
+
+\t\t\tqcom,pmr735b@5 {
+\t\t\t\treg = <0x05 0x00>;
+\t\t\t\tstatus = "disabled";
+\t\t\t};
+
+\t\t\tqcom,pm8010j@9 {
+\t\t\t\treg = <0x09 0x00>;
+\t\t\t\tstatus = "disabled";
 \t\t\t};
 """
 
