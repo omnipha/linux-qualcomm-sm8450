@@ -11128,6 +11128,8 @@ M:	Gregor Sprint <gregor@sprintcx.de>
 L:	linux-input@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/input/goodix-fingerprint.yaml
+F:	Documentation/input/devices/goodix-fp-spi.rst
+F:	drivers/input/misc/goodix_fp_spi.c
 
 GOODIX TOUCHSCREEN
 M:	Hans de Goede <hansg@kernel.org>
