@@ -43,3 +43,10 @@ Kernel source tree for the Qualcomm Snapdragon 8 Gen 1 platform (`SM8450`, Qualc
 
 - The UI is Omnipha `deck` (shell), `keel` (compositor), `rudder` (on-screen keyboard); repos `omnipha/deck`, `omnipha/keel`, `omnipha/rudder`. Never call it Phosh/Phoc/Stevia/squeekboard in docs, issues or commits; never install Debian `phosh`/`phoc`/`squeekboard`.
 - Upstream names only for origin/credits and kept ABI IDs (`mobi.phosh.*`, `sm.puri.OSK0`).
+
+## Open incident #84 (2026-12-11): read before any build, flash or reboot
+
+- The self-hosted device failed a boot after the commits `b3d680923` (#80) and `4141b498b` (#79). Cause not yet known.
+- First package after every start: issue #84. Read the persistent journal of the failing boot and your `run.jsonl`, name the cause in #84, then fix or revert.
+- Do not rebuild or flash a kernel that contains `4141b498b` or `b3d680923` until #84 names the cause. Do not flash before the cause is written into #84.
+- Known-good set on the host `VMWARE007`: `~/mb009-build/rollback-g28e5916c1944/` (kernel `7.3.0-g28e5916c1944`). Before any flash keep the current `boot_a`/`vendor_boot_a` under `/home/user/rescue/` with sha256. Prefer userspace changes without a reboot.
