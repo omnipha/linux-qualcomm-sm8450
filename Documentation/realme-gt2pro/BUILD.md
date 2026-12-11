@@ -83,6 +83,41 @@ In addition to `boot.img` and `vendor_boot.img` (using the stock-`dtb0`-based hy
 - `out/dist/modules.tar.gz`: stripped `/lib/modules/<kernelrelease>` archive (generated when `ROOTFS_IMG`, default `out/dist/debian-rootfs-ui-arm64.img`, exists) and `<rootfs>.sha256`. Both `rootfs-sync.tar.gz` and `modules.tar.gz` are recorded in `out/dist/SHA256SUMS` for verified OTA updates.
 - When `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) exists, `scripts/build-gt2pro-set.sh` also runs [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), syncs cached firmware / SSC `.deb` packages / sensor configs / UI overrides, installs stripped kernel modules + `depmod`, and updates `/boot/` inside the rootfs image.
 
+#### Optional Non-Git `out/` Inputs for Clean Rootfs Rebuilds
+
+When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional non-git directories under `OUT_DIR` (default `out/`):
+
+- **`out/firmware/qcom/`**: copied to `/lib/firmware/qcom/` inside `ROOTFS_IMG` (Qualcomm DSP/GPU/WLAN/BT firmware blobs extracted from stock images or copied from `/lib/firmware/qcom/` on a provisioned unit).
+- **`out/ssc-debs/*.deb`**: copied to `/opt/ssc-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `hexagonrpcd` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback). On a Debian `forky` host (`arm64`, or with `dpkg --add-architecture arm64`), populate `out/ssc-debs/` with the SLPI/SSC stack and its direct runtime dependencies:
+
+  ```sh
+  mkdir -p out/ssc-debs
+  (
+    cd out/ssc-debs
+    apt-get download \
+      hexagonrpcd:arm64 libhexagonrpc0.4:arm64 \
+      libssc2:arm64 libssc-bin:arm64 \
+      iio-sensor-proxy:arm64 \
+      qrtr-tools:arm64 libqrtr1:arm64 libqrtr-glib0:arm64 \
+      protection-domain-mapper:arm64 tqftpserv:arm64 \
+      libprotobuf-c1:arm64 \
+      libqmi-glib5:arm64 libqmi-proxy:arm64 \
+      libmbim-glib4:arm64 libmbim-proxy:arm64
+  )
+  ```
+
+- **`out/sensors-config/sensors/`**: copied to `/var/lib/droid-juicer/sensors/sensors/` inside `ROOTFS_IMG` for `hexagonrpcd` (`hexagonrpcd_fw_dir=/var/lib/droid-juicer/sensors/`). Populate it with `sns_reg.conf` and `config/*.json` from stock `vendor/etc/sensors/` (extracted from `super` / `vendor_a`) or from a provisioned unit's `/var/lib/droid-juicer/sensors/sensors/`:
+
+  ```sh
+  mkdir -p out/sensors-config/sensors
+  # On a provisioned device (excluding per-unit registry/ or including it as needed):
+  rsync -a --exclude='registry/' /var/lib/droid-juicer/sensors/sensors/ out/sensors-config/sensors/
+  # Or from an extracted stock vendor tree:
+  # cp -a /path/to/vendor/etc/sensors/{sns_reg.conf,config} out/sensors-config/sensors/
+  ```
+
+  Per-unit `socinfo/` metadata and read-only `PARTLABEL=persist` sensor calibration/registry files under `registry/` are populated on boot by [`gt2pro-sensors-init`](gt2pro-sensors-init) (`gt2pro-sensors-init.service`).
+
 ### Standalone Kernel & Boot Image Builder (`build-gt2pro.sh`)
 
 Use [`build-gt2pro.sh`](../../build-gt2pro.sh) directly when building standalone kernel/DTB/bisect artifacts (`Image`, `Image.gz`, `sm8450-realme-gt2pro.dtb`, `boot.img`, `vendor_boot.img`, `boot-minimal.img`, `boot-e1.img`, `vendor_boot-e2.img`) into `out/dist/` (with `SHA256SUMS`):

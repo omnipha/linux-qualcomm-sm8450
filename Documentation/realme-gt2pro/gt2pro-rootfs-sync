@@ -78,6 +78,10 @@ install -d -m 0755 "${ROOT}/usr/local/sbin" "${ROOT}/etc/modules-load.d" \
 	"${ROOT}/etc/systemd/journald.conf.d" "${ROOT}/etc/systemd/timesyncd.conf.d" \
 	"${ROOT}/etc/systemd/network" "${ROOT}/etc/ssh/sshd_config.d"
 
+# Remove stale rootfs helpers superseded by gt2pro-early-setup or deferred ADSP.
+rm -f "${ROOT}/usr/local/sbin/gt2pro-adsp-power.py" \
+	"${ROOT}/usr/local/sbin/gt2pro-legacy-init"
+
 printf 'pci-pwrctrl-pwrseq\nath11k_pci\nhci_uart\n' > "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 chmod 0644 "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 printf 'qcom_q6v5_pas\nqrtr-smd\nqrtr-tun\nfastrpc\n' > "${ROOT}/etc/modules-load.d/gt2pro-slpi.conf"
@@ -193,9 +197,10 @@ if [ -d "${ROOT}/etc/systemd/system" ]; then
 	ln -sf /dev/null "${ROOT}/etc/systemd/system/systemd-firstboot.service"
 
 	# Remove stale rootfs units/wants superseded by gt2pro-early-setup or deferred ADSP.
-	rm -f "${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-adsp-power.service"
-	rm -f "${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-usb0.service"
-	rm -f "${ROOT}/etc/systemd/system/gt2pro-usb0.service"
+	rm -f "${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-adsp-power.service" \
+		"${ROOT}/etc/systemd/system/gt2pro-adsp-power.service" \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-usb0.service" \
+		"${ROOT}/etc/systemd/system/gt2pro-usb0.service"
 
 	if [ -f "${ROOT}/usr/lib/systemd/system/systemd-timesyncd.service" ]; then
 		ln -sf /usr/lib/systemd/system/systemd-timesyncd.service \
