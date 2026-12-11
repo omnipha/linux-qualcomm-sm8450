@@ -22,9 +22,10 @@ Measured status for the `realme GT 2 Pro` test unit (`mb009`, `RMX3300` CN hardw
 | Subsystem | Status | Observed Evidence on `mb009` |
 |---|---|---|
 | Boot / UFS (`ufshc@1d84000`) | Working | `sda` (`234.6G`, `sda15` mounted `/`) and `sde` (`boot_a`/`vendor_boot_a`) active; OTA via [`gt2pro-kernel-update`](gt2pro-kernel-update) verified |
+| CPU Frequency Scaling (`17d91000.qcom,cpufreq-hw`) | Working | `qcom-cpufreq-hw` probes `0`; `schedutil` active across all 3 clusters (`policy0` `0.31-1.79 GHz`, `policy4` `0.63-2.50 GHz`, `policy7` `0.81-2.84 GHz`), load scaling verified (`7.3.0-gf166856e8264-dirty`, `2026-12-11`) |
 | USB-C Gadget (`1d6b:0104`) | Working | `usb0` (`172.16.42.1/24`) + `ttyGS0` + SSH (`root@172.16.42.1`) active |
 | Display (`ae01000.display-controller`) | Working | `card1-DSI-1` connected (`ae94000.dsi.0` backlight, `hbm` & `panel_state` sysfs), DSC 1.2 RC matched; HBM pulse (`rdctrld=0x28 -> 0xe0 -> 0x28`, `rddisbv=0x00a0 -> 0x0eff -> 0x00a0`) verified via `tools/s6e3hc3_hbm.py` (`7.3.0-g425db4ed8302-dirty`, `2026-12-11`) |
-| GPU (`3d00000.gpu` / Adreno 730) | Working | `renderD128` active; `3d6a000.gmu` loads `qcom/a730_sqe.fw` and `qcom/gmu_gen70000.bin` (`GMU v4.0.5`) after rootfs mount |
+| GPU (`3d00000.gpu` / Adreno 730) | Working | `renderD128` active; early fbdev open skips premature firmware load (`#60`); `3d6a000.gmu` loads `qcom/a730_sqe.fw` and `qcom/gmu_gen70000.bin` (`GMU v4.0.5`) cleanly on first userspace DRM open with 0 errors |
 | Touchscreen & Keys | Working | `event0` (`pmic_pwrkey`), `event1` (`pmic_resin`), `event2` (`uinput-goodix`), `event3` (`Synaptics TCM Oncell Touchscreen`), `event4` (`gpio-keys`), `event5` (`qcom-hv-haptics`) |
 | WLAN (`ath11k_pci` / WCN6855) | Working | `gt2pro-wifi-init.service` active; `wlp1s0` up with deterministic MAC provisioning |
 | Bluetooth (`hci_uart` / WCN6855, RFCOMM/BNEP/HIDP) | Working | `gt2pro-bt-init.service` active; `hci0` `UP RUNNING` (`HCI 5.3`, `Class 0x6c0000`); `rfcomm`, `bnep`, `hidp`, `uhid` modules active; `rfcomm listen` succeeds; `bluetoothd` logs 0 protocol 93/BNEP errors |

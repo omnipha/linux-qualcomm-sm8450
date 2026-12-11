@@ -219,9 +219,28 @@ def patch_cpus_and_psci(dts: str) -> str:
     def _cpus(blk: str) -> str:
         blk = re.sub(r'(?m)^\t{3}power-domains = <[^>]+>;\n', "", blk)
         blk = re.sub(r'(?m)^\t{3}power-domain-names = "psci";\n', "", blk)
+        blk = re.sub(
+            r'(?m)^(\t{3}qcom,freq-domain = <0x06 )(0x0[0-2]) 0x04>;\n',
+            r'\1\2>;\n\t\t\tclocks = <0x06 \2>;\n',
+            blk,
+        )
         return blk
 
     dts = replace_node_body(dts, "/cpus", _cpus)
+
+    cpufreq_new = """\t\tqcom,cpufreq-hw {
+\t\t\tcompatible = "qcom,sm8450-cpufreq-epss", "qcom,cpufreq-epss";
+\t\t\treg = <0x17d91000 0x1000 0x17d92000 0x1000 0x17d93000 0x1000>;
+\t\t\treg-names = "freq-domain0", "freq-domain1", "freq-domain2";
+\t\t\tclocks = <0x1f 0x00 0x23 0x26>;
+\t\t\tclock-names = "xo", "alternate";
+\t\t\tinterrupts = <0x00 0x1e 0x04 0x00 0x1f 0x04 0x00 0x13 0x04>;
+\t\t\tinterrupt-names = "dcvsh-irq-0", "dcvsh-irq-1", "dcvsh-irq-2";
+\t\t\t#freq-domain-cells = <1>;
+\t\t\t#clock-cells = <1>;
+\t\t\tphandle = <0x06>;
+\t\t};"""
+    dts = replace_node(dts, "/soc/qcom,cpufreq-hw", cpufreq_new)
 
     psci_new = """\t\tpsci {
 \t\t\tcompatible = "arm,psci-1.0";
