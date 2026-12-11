@@ -22602,6 +22602,14 @@ L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
 F:	drivers/firmware/qcom/qcom_qseecom.c
 
+QUALCOMM QSEECOM TEE DRIVER
+M:	Gregor Sprint <gregor@sprintcx.de>
+L:	linux-arm-msm@vger.kernel.org
+L:	op-tee@lists.trustedfirmware.org (moderated for non-subscribers)
+S:	Maintained
+F:	Documentation/tee/qseecom.rst
+F:	drivers/tee/qseecom/
+
 QUALCOMM QSEECOM UEFISECAPP DRIVER
 M:	Maximilian Luz <luzmaximilian@gmail.com>
 L:	linux-arm-msm@vger.kernel.org
