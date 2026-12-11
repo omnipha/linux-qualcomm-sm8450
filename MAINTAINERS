@@ -8479,6 +8479,12 @@ S:	Maintained
 F:	Documentation/devicetree/bindings/display/panel/samsung,s6e3fc2x01.yaml
 F:	drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
 
+DRM DRIVER FOR SAMSUNG S6E3HC3 PANEL
+M:	Gregor Sprint <gregor@sprintcx.de>
+L:	dri-devel@lists.freedesktop.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/display/panel/samsung,s6e3hc3.yaml
+
 DRM DRIVER FOR SAMSUNG S6E3HA8 PANELS
 M:	Dzmitry Sankouski <dsankouski@gmail.com>
 S:	Maintained
