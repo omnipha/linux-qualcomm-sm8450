@@ -1,28 +1,27 @@
 # Boot `sync_state() pending` Allowlist — realme GT 2 Pro (`mb009`)
 
-Tracked in issue `#60`. Measured on `mb009` (`RMX3300` / `RE547F`, `7.3.0-gf166856e8264-dirty`, `2026-12-11`) booting the stock-`dtb0`-based hybrid DTB (`tools/gt2pro_hybrid_dtb.py`) with `CONFIG_FW_DEVLINK_SYNC_STATE_TIMEOUT` unset (`fw_devlink.sync_state=strict`).
+Tracked in issue `#60` (updated for `#61`). Measured on `mb009` (`RMX3300` / `RE547F`, `7.3.0-gb8997724da12`, `2026-12-11`) booting the stock-`dtb0`-based hybrid DTB (`tools/gt2pro_hybrid_dtb.py`) with `CONFIG_FW_DEVLINK_SYNC_STATE_TIMEOUT` unset (`fw_devlink.sync_state=strict`).
 
-- **Expected cold-boot `dmesg | grep -c "sync_state() pending"`:** `108` (`82` unique consumer devices across `gcc-sm8450`, `disp_cc-sm8450`, `camcc-sm8450`, `sm8450-gpucc`, and `qnoc-sm8450`).
+- **Expected cold-boot `dmesg | grep -c "sync_state() pending"`:** `107` (`81` unique consumer devices across `gcc-sm8450`, `disp_cc-sm8450`, `camcc-sm8450`, `sm8450-gpucc`, and `qnoc-sm8450`).
 - **Resolved in `#60`:** `17d91000.qcom,cpufreq-hw` (`1` line removed, `109 -> 108`). `qcom-cpufreq-hw` now probes cleanly and scales all 3 SM8450 CPU clusters (`policy0` `0-3`, `policy4` `4-6`, `policy7` `7`) via `schedutil`.
+- **Resolved in `#61`:** `99c000.serial` (`1` line removed, `108 -> 107`). `/aliases/serial0` now points to `/soc/geniqup-ml@9c0000/serial@99c000`, so `qcom_geni_serial` probes `0` and registers `/dev/ttyMSM0`.
 
 ## Summary by Category
 
 | Category | Consumers | Lines | Reason |
 |---|---:|---:|---|
 | Active mainline GMU (`3d6a000.gmu`) | 1 | 2 | `adreno` binds `3d00000.gpu` and drives GMU via phandle; no Linux `device_driver` binds `3d6a000.gmu` itself |
-| Misrouted `serial0` alias (`99c000.serial`) | 1 | 1 | `/aliases/serial0` points to stock `qcom,qup_uart@99c000`, so `qcom_geni_serial` returns `Invalid line -19` (tracked separately) |
 | Stock duplicates of working `-ml` nodes | 47 | 65 | Legacy stock `dtb0` / `dtbo_ferrari` nodes left alongside active `-ml` nodes (`ufshc`/`ufsphy`, `hsphy`/`ssphy`, `pcie`, `qup`/`i2c`/`uart`, `mdss`/`dsi`/`dp`, `cam-cpas`/camera ISP/CSIPHY/CSID/IFE/IPE/BPS/JPEG) |
 | Stock standalone `qcom,gdsc` & dummy clocks | 16 | 19 | Downstream `*.qcom,gdsc` (15) and `soc:clock-controller@0` (`qcom,waipio-debugcc`, 4 links); mainline models GDSCs inside `gcc`/`dispcc`/`camcc`/`videocc` |
 | Downstream-only power/QoS/debug stubs | 6 | 9 | `1700000.interconnect` (`aggre2_noc`), `soc:qcom,dcvs`, `soc:qcom,ddr-cdev`, `634000.cx_sdpm`, `636000.mx_sdpm`, `88e0000.qcom,msm-eud` |
 | Unimplemented / out-of-scope blocks | 11 | 12 | `4080000.remoteproc-mss` (modem), `aaf0000.clock-controller` (`videocc`), `aa00000.qcom,vidc`, `ab00000.qcom,cvp`, `3e00000.qcom,ipa`, `b0000000.qcom,cnss-qca6490` (stock CNSS node; WLAN uses `ath11k_pci`) |
-| **Total** | **82** | **108** | |
+| **Total** | **81** | **107** | |
 
-## Full Allowlist (108 lines)
+## Full Allowlist (107 lines)
 
 | Consumer | Count | Supplier(s) | Reason |
 |---|---:|---|---|
 | `3d6a000.gmu` | 2 | `gcc-sm8450`, `sm8450-gpucc` | Active mainline GMU driven by `3d00000.gpu` without a separate platform driver |
-| `99c000.serial` | 1 | `gcc-sm8450` | `qcom_geni_serial` fails with `Invalid line -19` because `/aliases/serial0` targets stock `qcom,qup_uart@99c000` |
 | `aaf0000.clock-controller` | 1 | `gcc-sm8450` | Downstream `qcom,waipio-videocc` (`videocc` driver not enabled/wired) |
 | `aa00000.qcom,vidc` | 4 | `gcc-sm8450`, `qnoc` (`1740000`, `soc:interconnect@1`, `19100000`) | Downstream Venus/Iris video codec node (video decode not yet brought up) |
 | `ab00000.qcom,cvp` | 1 | `gcc-sm8450` | Downstream Computer Vision Processor stub (no mainline driver) |
@@ -56,4 +55,4 @@ Tracked in issue `#60`. Measured on `mb009` (`RMX3300` / `RE547F`, `7.3.0-gf1668
 
 ## Why `sync_state()` Is Deferred Today
 
-Because `gcc-sm8450`, `disp_cc-sm8450`, `camcc-sm8450`, `sm8450-gpucc`, and `qnoc-sm8450` all retain at least one unbound consumer above (including `dtbo_ferrari`-injected/re-enabled nodes and `3d6a000.gmu`), `fw_devlink` keeps `dev_state_synced(sup) == false` (`fw_devlink.sync_state=strict` by default) and `icc_sync_state()` / `of_genpd_sync_state()` do not drop boot-time floor votes. Reaching `0` `sync_state() pending` lines requires resolving `99c000.serial` (alias), decoupling `3d6a000.gmu`, and either replacing `dtbo_ferrari`/stock-`dtb0` with a standalone mainline DTB or disabling unused stock nodes not touched by `dtbo_ferrari`.
+Because `gcc-sm8450`, `disp_cc-sm8450`, `camcc-sm8450`, `sm8450-gpucc`, and `qnoc-sm8450` all retain at least one unbound consumer above (including `dtbo_ferrari`-injected/re-enabled nodes and `3d6a000.gmu`), `fw_devlink` keeps `dev_state_synced(sup) == false` (`fw_devlink.sync_state=strict` by default) and `icc_sync_state()` / `of_genpd_sync_state()` do not drop boot-time floor votes. Reaching `0` `sync_state() pending` lines requires decoupling `3d6a000.gmu` and either replacing `dtbo_ferrari`/stock-`dtb0` with a standalone mainline DTB or disabling unused stock nodes not touched by `dtbo_ferrari`.
