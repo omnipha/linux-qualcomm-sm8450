@@ -25598,6 +25598,7 @@ M:	Gregor Sprint <gregor@sprintcx.de>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/i2c/sony,imx766.yaml
+F:	drivers/media/i2c/imx766.c
 
 SONY MEMORYSTICK SUBSYSTEM
 M:	Maxim Levitsky <maximlevitsky@gmail.com>
