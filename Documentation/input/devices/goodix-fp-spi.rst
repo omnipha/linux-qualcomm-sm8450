@@ -183,8 +183,29 @@ production ``hw_auth_token_t`` (69B: ``<BQQQ`` version/challenge/user_id/auth_id
 ``>IQ`` BE auth_type/timestamp_ms, ``hmac[32]`` over bytes ``[0:37]``) signatures
 must come from a TZ Keymaster key holder. Standalone Gatekeeper TAs do not
 exist on ``mb009``; Gatekeeper resides inside ``keymaster64`` (``0x21001``
-``GK_ENROLL_TEE`` / ``0x21002`` ``GK_VERIFY_TEE`` CBOR), which fails with
-``status=-30 (0xffffffe2)`` on ``mb009`` from ``gk_storage_init`` without an
-active Linux RPMB/SFS storage listener. On clean/non-locked config
-(``gf_config[28] == 0``), ``goodixfp`` skips ``fpcore_validate_auth_token``
-during ``CMD_FPCORE_RESET_LOCKOUT`` (``1000,18`` -> ``GF_SUCCESS``).
+``GK_ENROLL_TEE`` / ``0x21002`` ``GK_VERIFY_TEE`` CBOR). On stock ``SM8450``,
+``qseecomd`` serves ``librpmb.so`` on listener ``0x2000`` over UFS WLUN ``0xC4``
+(``/dev/bsg/0:0:0:49476``) via ``SG_IO`` ``SECURITY PROTOCOL OUT/IN``
+(``0xB5``/``0xA2``, protocol ``0xEC``, clearing ``UNIT ATTENTION`` via
+``REQUEST SENSE`` ``0x03``). Mainline ``qcom_scm_qseecom_listener_register``
+rejects stock's unaligned ``0x6400``-byte RPMB buffer with ``-EINVAL`` (``-22``),
+requiring a 4 KiB-aligned ``0x7000``-byte (28,672 B) buffer.
+
+In ``keymaster_a``, ``open_storage_platform`` (``0x1a028``) queries
+``qsee_query_rpmb_enablement`` and calls ``qsee_stor_device_init``; without
+``0x2000`` registered it falls back to ``qsee_sfs_open("gk_sfs_file")``, which
+on ``SM8450`` QSEE still reads/writes SFS blocks over RPMB (``0x2000``) rather
+than ``0xa``/``0x7000`` (returning ``status=-30`` ``0xffffffe2`` from
+``gk_storage_init`` when ``0x2000`` is absent). With
+``tools/qseecom_fs_listener.py --rpmb-mode readonly`` (``0x2000``
+``28,672`` B, forwarding only ``0x102`` read frames ``0x0002``/``0x0004`` to
+``/dev/bsg/0:0:0:49476`` and refusing ``0x103`` writes), ``gk_storage_init``
+succeeds on ``mb009`` (reading 48 blocks / ``12,288`` B of ``gk_sfs_file``
+from ``0x006c``/``0x008e``) and ``GK_ENROLL_TEE`` no longer returns ``-30``; it
+stops at ``0x103`` (``addr=0x006e``, ``blk_cnt=2``, ``wc=37241``) returning
+``status=-1`` (``0xffffffff``) in ``readonly`` mode or ``status=-9``
+(``0xfffffff7``, TZ RPMB MAC verification failure) under synthetic ``--rpmb-mode
+virtual`` responses because REE lacks the hardware-fused RPMB key. On
+clean/non-locked config (``gf_config[28] == 0``), ``goodixfp`` skips
+``fpcore_validate_auth_token`` during ``CMD_FPCORE_RESET_LOCKOUT`` (``1000,18``
+-> ``GF_SUCCESS``).

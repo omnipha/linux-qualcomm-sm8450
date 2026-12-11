@@ -286,6 +286,94 @@ class AuthResult:
     auth_end_res: TaResult | None
 
 
+class QseeListenerSession:
+    """Managed ``qseecom_fs_listener.py`` subprocess for FS/GPFS/RPMB."""
+
+    def __init__(
+        self,
+        root: str,
+        verbose: bool = False,
+        rpmb_mode: str = "off",
+    ) -> None:
+        self.root = root
+        self.verbose = verbose
+        self.rpmb_mode = rpmb_mode
+        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._log_fh = None
+        self.log_path: str | None = None
+
+    def __enter__(self) -> "QseeListenerSession":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
+
+    def start(self) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="goodix_g7_listener_")
+        ready_file = os.path.join(self._tmp_dir.name, "listener.ready")
+        log_path = os.path.join(self._tmp_dir.name, "listener.log")
+        self.log_path = log_path
+        listener_script = os.path.join(SCRIPT_DIR, "qseecom_fs_listener.py")
+        cmd = [
+            sys.executable,
+            listener_script,
+            "--root",
+            self.root,
+            "--rpmb-mode",
+            self.rpmb_mode,
+            "--ready-file",
+            ready_file,
+        ]
+        if self.verbose:
+            cmd.append("-v")
+        self._log_fh = open(log_path, "w", encoding="utf-8")
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=self._log_fh,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if os.path.exists(ready_file):
+                return
+            if self._proc.poll() is not None:
+                log_txt = self.read_log().strip()
+                raise RuntimeError(
+                    f"qseecom_fs_listener exited rc={self._proc.returncode}: {log_txt}"
+                )
+            time.sleep(0.05)
+        raise TimeoutError("qseecom_fs_listener ready_file timeout")
+
+    def read_log(self) -> str:
+        if not self.log_path or not os.path.exists(self.log_path):
+            return ""
+        if self._log_fh is not None:
+            self._log_fh.flush()
+        with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+
+    def stop(self) -> None:
+        proc = self._proc
+        if proc is not None:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+            self._proc = None
+        if self._log_fh is not None:
+            self._log_fh.close()
+            self._log_fh = None
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+            self._tmp_dir = None
+
+
 class GoodixG7Hal:
     """Minimal userspace HAL skeleton driving goodixfp via /dev/goodix_fp and TEE."""
 
@@ -294,15 +382,15 @@ class GoodixG7Hal:
         listener_root: str = "/var/lib/goodixfp",
         verbose_listener: bool = False,
         start_listener: bool = True,
+        rpmb_mode: str = "off",
     ) -> None:
         self.listener_root = listener_root
         self.verbose_listener = verbose_listener
         self.start_listener = start_listener
+        self.rpmb_mode = rpmb_mode
 
-        self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-        self._listener_proc: subprocess.Popen[str] | None = None
-        self._listener_log_fh = None
-        self._listener_log_path: str | None = None
+        self._listener: QseeListenerSession | None = None
+        self._last_listener_log: str = ""
 
         self._nl: socket.socket | None = None
         self._fp_fd: int | None = None
@@ -330,10 +418,14 @@ class GoodixG7Hal:
 
     def open(self) -> None:
         """Start listener, power/reset sensor hardware, and open TEE TA sessions."""
-        self._tmp_dir = tempfile.TemporaryDirectory(prefix="goodix_g7_hal_")
         try:
             if self.start_listener:
-                self._start_listener()
+                self._listener = QseeListenerSession(
+                    root=self.listener_root,
+                    verbose=self.verbose_listener,
+                    rpmb_mode=self.rpmb_mode,
+                )
+                self._listener.start()
             self._open_sensor_hw()
             self._open_ta_session()
             self._hbm_ctrl = HbmController()
@@ -396,69 +488,16 @@ class GoodixG7Hal:
                 pass
             self._nl = None
 
-        self._stop_listener()
-        if self._tmp_dir is not None:
-            self._tmp_dir.cleanup()
-            self._tmp_dir = None
+        if self._listener is not None:
+            self._last_listener_log = self._listener.read_log()
+            self._listener.stop()
+            self._listener = None
 
     def read_listener_log(self) -> str:
         """Return captured qseecom_fs_listener output if available."""
-        if not self._listener_log_path or not os.path.exists(self._listener_log_path):
-            return ""
-        if self._listener_log_fh is not None:
-            self._listener_log_fh.flush()
-        with open(self._listener_log_path, "r", encoding="utf-8", errors="replace") as fh:
-            return fh.read()
-
-    def _start_listener(self) -> None:
-        assert self._tmp_dir is not None
-        ready_file = os.path.join(self._tmp_dir.name, "listener.ready")
-        log_path = os.path.join(self._tmp_dir.name, "listener.log")
-        self._listener_log_path = log_path
-        listener_script = os.path.join(SCRIPT_DIR, "qseecom_fs_listener.py")
-        cmd = [
-            sys.executable,
-            listener_script,
-            "--root",
-            self.listener_root,
-            "--ready-file",
-            ready_file,
-        ]
-        if self.verbose_listener:
-            cmd.append("-v")
-        self._listener_log_fh = open(log_path, "w", encoding="utf-8")
-        self._listener_proc = subprocess.Popen(
-            cmd,
-            stdout=self._listener_log_fh,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if os.path.exists(ready_file):
-                return
-            if self._listener_proc.poll() is not None:
-                log_txt = self.read_listener_log().strip()
-                raise RuntimeError(
-                    f"qseecom_fs_listener exited rc={self._listener_proc.returncode}: {log_txt}"
-                )
-            time.sleep(0.05)
-        raise TimeoutError("qseecom_fs_listener ready_file timeout")
-
-    def _stop_listener(self) -> None:
-        proc = self._listener_proc
-        if proc is not None:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-            self._listener_proc = None
-        if self._listener_log_fh is not None:
-            self._listener_log_fh.close()
-            self._listener_log_fh = None
+        if self._listener is not None:
+            return self._listener.read_log()
+        return self._last_listener_log
 
     def _open_sensor_hw(self) -> None:
         nl = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, GF_NETLINK_PROTO)
@@ -1170,10 +1209,18 @@ def issue_hw_auth_token_via_keymaster(
     e_ret, e_orig, e_rsp = keymaster_invoke(enroll_req, rsp_len=4096)
     e_status, e_clen = struct.unpack_from("<iI", e_rsp, 0)
     if e_ret != 0 or e_status != 0:
+        if e_status == -30:
+            detail = "gk_storage_init requires active RPMB/SFS storage listener"
+        elif e_status == -1:
+            detail = "GK_ENROLL_TEE SFS/RPMB write failed or refused (readonly RPMB)"
+        elif e_status == -9:
+            detail = "RPMB MAC authentication failed (virtual write rejected by TZ)"
+        else:
+            detail = "keymaster64 GK_ENROLL_TEE error"
         raise RuntimeError(
             f"keymaster64 GK_ENROLL_TEE (0x{KM_CMD_GK_ENROLL_TEE:x}) failed: "
-            f"ret={e_ret:#x} orig={e_orig} status={e_status} ({e_status & 0xffffffff:#x}); "
-            "gk_storage_init requires active RPMB/SFS storage listener"
+            f"ret={e_ret:#x} orig={e_orig} status={e_status} ({e_status & 0xffffffff:#x}) "
+            f"off=0 len={e_clen}; {detail}"
         )
     dec_e, _ = _cbor_decode(e_rsp[8 : 8 + e_clen])
     if not isinstance(dec_e, dict) or not isinstance(dec_e.get(6), bytes):
@@ -1285,8 +1332,14 @@ def main() -> int:
     )
     parser.add_argument(
         "--listener-root",
-        default="/var/lib/goodixfp",
-        help="Root directory for qseecom_fs_listener.py (default: /var/lib/goodixfp)",
+        default=None,
+        help="Root directory for qseecom_fs_listener.py (default: /var/lib/goodixfp, or temp dir for issue-hat)",
+    )
+    parser.add_argument(
+        "--rpmb-mode",
+        choices=("off", "readonly", "virtual"),
+        default=None,
+        help="QSEECOM 0x2000 RPMB listener mode (default: readonly for issue-hat/--try-keymaster-gk, else off)",
     )
     parser.add_argument(
         "--group-id",
@@ -1354,20 +1407,48 @@ def main() -> int:
         print("enroll: NotImplementedError: no enrollment, no template creation or persistence")
         return 2
     if args.cmd == "issue-hat":
+        rpmb_mode = args.rpmb_mode or "readonly"
+        tmp_root: tempfile.TemporaryDirectory[str] | None = None
+        if args.listener_root is None:
+            tmp_root = tempfile.TemporaryDirectory(prefix="goodix_g7_hat_")
+            listener_root = tmp_root.name
+        else:
+            listener_root = args.listener_root
         try:
-            hat = issue_hw_auth_token(challenge=0, via_keymaster=True)
-            print(
-                f"issue_hat: version={hat.version} auth_type={hat.authenticator_type:#x} "
-                f"timestamp_ms={hat.timestamp_ms} hat_len={len(hat.pack())}"
-            )
-            return 0
-        except (NotImplementedError, RuntimeError) as exc:
-            print(f"issue_hat: {exc}")
-            return 1
+            with QseeListenerSession(
+                root=listener_root,
+                verbose=args.verbose_listener,
+                rpmb_mode=rpmb_mode,
+            ) as listener:
+                try:
+                    hat = issue_hw_auth_token(challenge=0, via_keymaster=True)
+                    print(
+                        f"issue_hat: version={hat.version} challenge={hat.challenge:#x} "
+                        f"user_id={hat.user_id} auth_id={hat.authenticator_id:#x} "
+                        f"auth_type={hat.authenticator_type:#x} timestamp_ms={hat.timestamp_ms} "
+                        f"hat_len={len(hat.pack())} hmac=redacted(len={len(hat.hmac_digest)})"
+                    )
+                    rc = 0
+                except (NotImplementedError, RuntimeError) as exc:
+                    print(f"issue_hat: {exc}")
+                    rc = 1
+                if args.verbose_listener:
+                    print("--- listener log ---")
+                    print(listener.read_log().rstrip())
+                    print("--- end listener log ---")
+                return rc
+        finally:
+            if tmp_root is not None:
+                tmp_root.cleanup()
 
+    listener_root = args.listener_root or "/var/lib/goodixfp"
+    rpmb_mode = args.rpmb_mode or (
+        "readonly" if (args.cmd == "reset-lockout" and args.try_keymaster_gk) else "off"
+    )
     with GoodixG7Hal(
-        listener_root=args.listener_root,
+        listener_root=listener_root,
         verbose_listener=args.verbose_listener,
+        rpmb_mode=rpmb_mode,
     ) as hal:
         init_info = hal.init(group_id=args.group_id, store_path=args.store_path)
         _print_init(init_info, hal)

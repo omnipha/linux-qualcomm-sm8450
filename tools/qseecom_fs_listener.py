@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Minimal QSEE FS (0xa) and GPFS (0x7000) storage listener daemon.
+"""Minimal QSEE FS (0xa), GPFS (0x7000), and read-only RPMB (0x2000) listener daemon.
 
-Registers QSEECOM listener IDs 0xa ('fs', 20 KiB shared buffer) and 0x7000
-('gpfs', 504 KiB shared buffer) via /dev/teepriv0 using the mainline TEE
+Registers QSEECOM listener IDs 0xa ('fs', 20 KiB shared buffer), 0x7000
+('gpfs', 504 KiB shared buffer), and optionally 0x2000 ('rpmb', 28 KiB
+4 KiB-aligned shared buffer) via /dev/teepriv0 using the mainline TEE
 supplicant ioctl ABI (TEE_IOC_OPEN_SESSION / SUPPL_RECV / SUPPL_SEND) and
 services TrustZone file/directory requests inside a confined host root
 directory (default: /var/lib/goodixfp).
 
-Command structures match Qualcomm libdrmfs.so (SM8450 CN vendor baseline).
+Command structures match Qualcomm libdrmfs.so and librpmb.so (SM8450 CN
+vendor baseline). RPMB hardware writes (0x103) are unconditionally blocked
+to avoid mutating physical UFS RPMB state.
 """
 
 import argparse
@@ -45,6 +48,23 @@ LISTENER_ID_GPFS = 0x7000
 SB_LEN_GPFS = 0x7E000  # 516096 bytes
 GPFS_MAX_RW = 0x7D000  # 512000 bytes
 FS_MAX_RW = 20000  # 0x4e20 bytes
+
+# RPMB listener (0x2000): stock librpmb.so uses 0x6400 (25600 B), which mainline
+# qcom_scm_qseecom_listener_register rejects with -EINVAL (-22) unless 4 KiB-aligned.
+LISTENER_ID_RPMB = 0x2000
+SB_LEN_RPMB = 0x7000  # 28672 bytes (PAGE_ALIGN(0x6400))
+RPMB_CMD_INIT = 0x101
+RPMB_CMD_READ = 0x102
+RPMB_CMD_WRITE = 0x103
+RPMB_CMD_PARTI_CFG = 0x104
+RPMB_FRAME_SIZE = 512
+RPMB_REQ_READ_WC = 0x0002
+RPMB_REQ_AUTH_WRITE = 0x0003
+RPMB_REQ_AUTH_READ = 0x0004
+RPMB_RESP_AUTH_WRITE = 0x0300
+RPMB_DEV_TYPE_UFS = 9
+RPMB_DEFAULT_BSG = "/dev/bsg/0:0:0:49476"
+SG_IO = 0x2285
 
 # GPFS default prefixes (from /vendor/etc/gpfspath_oem_config.xml)
 GP_PERSIST_PREFIX = "/mnt/vendor/persist/data/"
@@ -623,6 +643,236 @@ class QseeFsHandler:
             self.log(f"[gpfs] cmd={cmd} -> errno={err} ({e})")
 
 
+def _read_sysfs_hex(path: str, default: int) -> int:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return int(fh.read().strip(), 0)
+    except (OSError, ValueError):
+        return default
+
+
+class QseeRpmbHandler:
+    """Non-destructive QSEE RPMB (0x2000) handler over UFS BSG (read-only).
+
+    ``mode="readonly"`` forwards only JEDEC read frames (``0x0002`` write
+    counter read, ``0x0004`` authenticated data read) to the UFS RPMB WLUN
+    (``/dev/bsg/0:0:0:49476``) via SCSI ``SECURITY PROTOCOL OUT/IN`` and
+    unconditionally refuses ``0x103`` writes. ``mode="virtual"`` additionally
+    returns a synthetic ``0x0300`` write response without touching hardware
+    (QSEE rejects synthetic MACs because REE lacks the fused RPMB key).
+    """
+
+    def __init__(
+        self,
+        mode: str = "readonly",
+        bsg_path: str = RPMB_DEFAULT_BSG,
+        virtual_backing: str | None = None,
+        verbose: bool = False,
+    ) -> None:
+        if mode not in ("readonly", "virtual"):
+            raise ValueError(f"unsupported RPMB mode: {mode}")
+        self.mode = mode
+        self.bsg_path = bsg_path
+        self.virtual_backing = virtual_backing
+        self.verbose = verbose
+        self.bsg_fd = -1
+        self.max_blk_cnt = _read_sysfs_hex(
+            "/sys/devices/platform/soc/1d84000.ufshc-ml/geometry_descriptor/rpmb_rw_size",
+            0x40,
+        )
+        self.logical_blocks = _read_sysfs_hex(
+            "/sys/bus/scsi/devices/0:0:0:49476/unit_descriptor/logical_block_count",
+            0x10000,
+        )
+        if os.path.exists(self.bsg_path):
+            self.bsg_fd = os.open(self.bsg_path, os.O_RDWR | os.O_CLOEXEC)
+            self._clear_unit_attention()
+        elif self.mode == "readonly":
+            raise FileNotFoundError(f"RPMB BSG device not found: {self.bsg_path}")
+
+    def close(self) -> None:
+        if self.bsg_fd >= 0:
+            try:
+                os.close(self.bsg_fd)
+            except OSError:
+                pass
+            self.bsg_fd = -1
+
+    def log(self, msg: str) -> None:
+        if self.verbose:
+            print(msg, flush=True)
+
+    def _sg_io(self, cdb: bytes, dout: bytes = b"", din_len: int = 0) -> bytes:
+        if self.bsg_fd < 0:
+            raise OSError(errno.ENODEV, "RPMB BSG device not open")
+        cdb_buf = (ctypes.c_ubyte * len(cdb))(*cdb)
+        sense_buf = (ctypes.c_ubyte * 96)()
+        dout_buf = (ctypes.c_ubyte * len(dout))(*dout) if dout else None
+        din_buf = (ctypes.c_ubyte * din_len)() if din_len else None
+
+        v4 = bytearray(160)
+        struct.pack_into(
+            "<iIIIQQIIIIQ",
+            v4,
+            0,
+            ord("Q"),
+            0,
+            0,
+            len(cdb),
+            ctypes.addressof(cdb_buf),
+            0,
+            0,
+            0,
+            0,
+            96,
+            ctypes.addressof(sense_buf),
+        )
+        struct.pack_into(
+            "<IIIIQQII",
+            v4,
+            56,
+            0,
+            len(dout),
+            0,
+            din_len,
+            ctypes.addressof(dout_buf) if dout_buf else 0,
+            ctypes.addressof(din_buf) if din_buf else 0,
+            10000,
+            0,
+        )
+        arr = (ctypes.c_ubyte * 160).from_buffer(v4)
+        fcntl.ioctl(self.bsg_fd, SG_IO, arr)
+        drv_st, tr_st, dev_st = struct.unpack_from("<III", v4, 108)
+        resp_len = struct.unpack_from("<I", v4, 132)[0]
+        if drv_st or tr_st or dev_st:
+            sense = bytes(sense_buf[:resp_len])
+            raise RuntimeError(
+                f"SG_IO failed drv={drv_st} tr={tr_st} dev={dev_st} sense={sense.hex()}"
+            )
+        return bytes(din_buf) if din_buf else b""
+
+    def _clear_unit_attention(self) -> None:
+        for _ in range(3):
+            try:
+                self._sg_io(bytes([0x03, 0, 0, 0, 18, 0]), din_len=18)
+                return
+            except RuntimeError:
+                pass
+
+    def _read_frames(self, req_frame: bytes, num_sec: int) -> bytes:
+        _, addr, _, _, req_resp = struct.unpack_from(">IHHHH", req_frame, 500)
+        if req_resp not in (RPMB_REQ_READ_WC, RPMB_REQ_AUTH_READ):
+            raise PermissionError(
+                f"refusing non-read RPMB frame req_resp=0x{req_resp:04x}"
+            )
+        chunks = max(1, (num_sec + self.max_blk_cnt - 1) // self.max_blk_cnt)
+        out = bytearray()
+        rem = num_sec
+        for idx in range(chunks):
+            chunk_sec = min(rem, self.max_blk_cnt)
+            frame_off = idx * RPMB_FRAME_SIZE
+            frame = req_frame[frame_off : frame_off + RPMB_FRAME_SIZE]
+            if len(frame) < RPMB_FRAME_SIZE:
+                frame = req_frame[:RPMB_FRAME_SIZE]
+            cdb_out = struct.pack(">BBBBHIH", 0xB5, 0xEC, 0x00, 0x01, 0, RPMB_FRAME_SIZE, 0)
+            try:
+                self._sg_io(cdb_out, dout=frame)
+            except RuntimeError:
+                self._clear_unit_attention()
+                self._sg_io(cdb_out, dout=frame)
+            rsp_bytes = chunk_sec * RPMB_FRAME_SIZE
+            cdb_in = struct.pack(">BBBBHIH", 0xA2, 0xEC, 0x00, 0x01, 0, rsp_bytes, 0)
+            out.extend(self._sg_io(cdb_in, din_len=rsp_bytes))
+            rem -= chunk_sec
+        return bytes(out)
+
+    def handle_rpmb(self, mm: mmap.mmap) -> None:
+        cmd, a, b, off = struct.unpack_from("<IIII", mm, 0)
+        if cmd == RPMB_CMD_INIT:
+            size_512 = self.logical_blocks >> 1
+            if a == 1:
+                mm[0:20] = struct.pack("<IIQI", cmd, 1, size_512, self.max_blk_cnt)
+            elif a == 0:
+                mm[0:20] = struct.pack(
+                    "<IiIII", cmd, 0, size_512, self.max_blk_cnt, RPMB_DEV_TYPE_UFS
+                )
+            else:
+                mm[0:40] = struct.pack(
+                    "<IiQQI", cmd, 0, size_512, self.max_blk_cnt, RPMB_DEV_TYPE_UFS
+                ) + b"\x00" * 12
+            self.log(
+                f"[rpmb] init(sub={a}) -> size={size_512} rw={self.max_blk_cnt} dev={RPMB_DEV_TYPE_UFS}"
+            )
+            return
+
+        if cmd == RPMB_CMD_READ:
+            if off < 20 or off + RPMB_FRAME_SIZE > SB_LEN_RPMB:
+                mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 20)
+                self.log(f"[rpmb] read invalid off=0x{off:x}")
+                return
+            num_sec = a
+            if num_sec == 0 or 20 + num_sec * RPMB_FRAME_SIZE > SB_LEN_RPMB:
+                mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 20)
+                self.log(f"[rpmb] read invalid num_sec={num_sec}")
+                return
+            req_bytes = bytes(mm[off : min(SB_LEN_RPMB, off + max(1, (num_sec + self.max_blk_cnt - 1) // self.max_blk_cnt) * RPMB_FRAME_SIZE)])
+            _, addr, blk_cnt, _, req_resp = struct.unpack_from(">IHHHH", req_bytes, 500)
+            try:
+                rsp = self._read_frames(req_bytes, num_sec)
+            except Exception as exc:
+                mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 20)
+                self.log(
+                    f"[rpmb] read(sec={num_sec}, type=0x{req_resp:04x}, addr=0x{addr:04x}) -> err ({exc})"
+                )
+                return
+            r_wc, _, r_cnt, r_res, r_type = struct.unpack_from(">IHHHH", rsp, 500)
+            mm[0:16] = struct.pack("<IiII", cmd, 0, len(rsp), 20)
+            mm[20 : 20 + len(rsp)] = rsp
+            self.log(
+                f"[rpmb] read(sec={num_sec}, type=0x{req_resp:04x}, addr=0x{addr:04x}, cnt={blk_cnt}) "
+                f"-> len={len(rsp)} r_type=0x{r_type:04x} r_res=0x{r_res:04x} r_cnt={r_cnt} r_wc={r_wc}"
+            )
+            return
+
+        if cmd == RPMB_CMD_WRITE:
+            if off < 20 or off + RPMB_FRAME_SIZE > SB_LEN_RPMB:
+                mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 20)
+                return
+            req_frame = bytes(mm[off : off + RPMB_FRAME_SIZE])
+            wc, addr, blk_cnt, _, req_resp = struct.unpack_from(">IHHHH", req_frame, 500)
+            if self.mode == "virtual":
+                if self.virtual_backing:
+                    safe_mkdir_p(os.path.dirname(self.virtual_backing))
+                    with open(self.virtual_backing, "ab") as fh:
+                        fh.write(struct.pack("<IHH", wc, addr, blk_cnt) + req_frame[228:484])
+                rsp = bytearray(RPMB_FRAME_SIZE)
+                struct.pack_into(
+                    ">IHHHH", rsp, 500, wc + 1, addr, 0, 0x0000, RPMB_RESP_AUTH_WRITE
+                )
+                mm[0:16] = struct.pack("<IiII", cmd, 0, RPMB_FRAME_SIZE, 20)
+                mm[20 : 20 + RPMB_FRAME_SIZE] = rsp
+                self.log(
+                    f"[rpmb] write-virtual(sec={a}, type=0x{req_resp:04x}, addr=0x{addr:04x}, "
+                    f"cnt={blk_cnt}, wc={wc}) -> synthetic 0x0300 (no HW write)"
+                )
+                return
+            mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 20)
+            self.log(
+                f"[rpmb] write-refused(sec={a}, type=0x{req_resp:04x}, addr=0x{addr:04x}, "
+                f"cnt={blk_cnt}, wc={wc}) -> -1 (readonly)"
+            )
+            return
+
+        if cmd == RPMB_CMD_PARTI_CFG:
+            name = c_str(mm, 16, 32)
+            mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 16)
+            self.log(f"[rpmb] parti_cfg(sub={a}, dev={b}, name={name!r}) -> -1")
+            return
+
+        mm[0:16] = struct.pack("<IiII", cmd, -1, 0, 20)
+        self.log(f"[rpmb] unknown cmd=0x{cmd:x}")
+
+
 def suppl_recv(tee_fd: int) -> tuple[int, int, int]:
     """Call TEE_IOC_SUPPL_RECV -> (listener_id, req_gen, shm_id)."""
     arg = bytearray(8 + 64)
@@ -649,11 +899,23 @@ def suppl_send(tee_fd: int, ret: int, req_gen: int) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="QSEE FS/GPFS storage listener daemon")
+    ap = argparse.ArgumentParser(description="QSEE FS/GPFS/RPMB storage listener daemon")
     ap.add_argument("--device", default="/dev/teepriv0", help="TEE supplicant device")
     ap.add_argument("--root", default="/var/lib/goodixfp", help="Confined storage root")
     ap.add_argument("--fs-id", type=lambda x: int(x, 0), default=LISTENER_ID_FS)
     ap.add_argument("--gpfs-id", type=lambda x: int(x, 0), default=LISTENER_ID_GPFS)
+    ap.add_argument("--rpmb-id", type=lambda x: int(x, 0), default=LISTENER_ID_RPMB)
+    ap.add_argument(
+        "--rpmb-mode",
+        choices=("off", "readonly", "virtual"),
+        default="off",
+        help="RPMB (0x2000) mode: off, readonly (BSG read-only, writes refused), or virtual",
+    )
+    ap.add_argument(
+        "--rpmb-bsg",
+        default=RPMB_DEFAULT_BSG,
+        help=f"UFS RPMB BSG device path (default: {RPMB_DEFAULT_BSG})",
+    )
     ap.add_argument("--pidfile", help="Optional PID file path")
     ap.add_argument("--ready-file", help="Optional path touched once listeners register")
     ap.add_argument("-v", "--verbose", action="store_true", help="Log operations")
@@ -678,6 +940,15 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_sig)
 
     handler = QseeFsHandler(args.root, verbose=args.verbose)
+    rpmb_handler: QseeRpmbHandler | None = None
+    if args.rpmb_mode != "off":
+        vback = os.path.join(handler.root, "rpmb_virtual_writes.bin") if args.rpmb_mode == "virtual" else None
+        rpmb_handler = QseeRpmbHandler(
+            mode=args.rpmb_mode,
+            bsg_path=args.rpmb_bsg,
+            virtual_backing=vback,
+            verbose=args.verbose,
+        )
     tee_fd = os.open(args.device, os.O_RDWR | os.O_CLOEXEC)
     slots: dict[int, ListenerSlot] = {}
 
@@ -686,6 +957,11 @@ def main() -> int:
         slots[args.fs_id] = fs_slot
         gpfs_slot = ListenerSlot(tee_fd, args.gpfs_id, SB_LEN_GPFS)
         slots[args.gpfs_id] = gpfs_slot
+        rpmb_info = ""
+        if rpmb_handler is not None:
+            rpmb_slot = ListenerSlot(tee_fd, args.rpmb_id, SB_LEN_RPMB)
+            slots[args.rpmb_id] = rpmb_slot
+            rpmb_info = f" rpmb=0x{args.rpmb_id:x}(shm={rpmb_slot.shm_id},mode={args.rpmb_mode})"
 
         if args.pidfile:
             safe_mkdir_p(os.path.dirname(args.pidfile))
@@ -698,7 +974,7 @@ def main() -> int:
 
         print(
             f"Registered QSEE listeners: fs=0x{args.fs_id:x}(shm={fs_slot.shm_id}) "
-            f"gpfs=0x{args.gpfs_id:x}(shm={gpfs_slot.shm_id}) root={handler.root}",
+            f"gpfs=0x{args.gpfs_id:x}(shm={gpfs_slot.shm_id}){rpmb_info} root={handler.root}",
             flush=True,
         )
 
@@ -741,6 +1017,8 @@ def main() -> int:
                     handler.handle_fs(slot.mm)
                 elif func == args.gpfs_id:
                     handler.handle_gpfs(slot.mm)
+                elif rpmb_handler is not None and func == args.rpmb_id:
+                    rpmb_handler.handle_rpmb(slot.mm)
             except Exception as e:
                 ret_code = 1
                 print(
@@ -770,6 +1048,8 @@ def main() -> int:
             slot.close()
         os.close(tee_fd)
         handler.close_all()
+        if rpmb_handler is not None:
+            rpmb_handler.close()
         if args.ready_file and os.path.exists(args.ready_file):
             try:
                 os.unlink(args.ready_file)
