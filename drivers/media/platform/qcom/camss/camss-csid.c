@@ -777,9 +777,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 			return -ENOLINK;
 	}
 
-	if (csid->phy.need_vc_update || !enable) {
+	if (csid->phy.need_vc_update) {
 		csid->res->hw_ops->configure_stream(csid, enable);
-		csid->phy.need_vc_update = !enable;
+		csid->phy.need_vc_update = false;
 	}
 
 	return 0;
@@ -1292,7 +1292,6 @@ static int csid_link_setup(struct media_entity *entity,
 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
 			csid->phy.lane_cnt = lane_cfg->num_data;
 			csid->phy.lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
-			csid->phy.is_cphy = lane_cfg->is_cphy;
 			csid->tpg_linked = false;
 		}
 	}

@@ -33,13 +33,11 @@ struct csiphy_lane {
  * @num_data: number of data lanes
  * @data:     data lanes configuration
  * @clk:      clock lane configuration (only for D-PHY)
- * @is_cphy:  true when using MIPI CSI-2 C-PHY
  */
 struct csiphy_lanes_cfg {
 	int num_data;
 	struct csiphy_lane *data;
 	struct csiphy_lane clk;
-	bool is_cphy;
 };
 
 struct csiphy_csi2_cfg {
