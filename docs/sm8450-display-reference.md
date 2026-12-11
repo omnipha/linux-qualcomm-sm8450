@@ -119,3 +119,27 @@ Extracted from `qcom,mdss_dsi_oplus21631_samsung_1440_3216_dsc_cmd_t0`:
 ### Takeaway for Cont42 Next Steps
 1. For **Issue #13 (Display KMS)**: kernel config (`DRM_MSM=y`, `SM_DISPCC_8450=y`, `INTERCONNECT_QCOM_SM8450=y`, `ARM_SMMU=y`, `DRM_PANEL_SAMSUNG_S6E3HC3=y`) is **already built-in**. Blockers are DT/runtime only: (a) resolve `display-panel-avdd-regulator` `gpio64` `-517` (check DTBO collision + `output-high` pinctrl), (b) isolate `apps-smmu@15000000` vs the 4 NOCs cleanly in images D/E, (c) if panel init still stalls after `avdd=0` + `DRM_MSM` probe, test clearing `MIPI_DSI_MODE_LPM` (use HS mode) in `s6e3hc3_on()` per `sm-x800`'s Lesson (b) and check `gpio90` (`vout`).
 2. For **GPU (`Adreno 730`) & Issue #12 (WLAN/BT)**: enable `CONFIG_SM_GPUCC_8450=y` (plus `&gpu` + `a730_zap.mdt`), `CONFIG_FW_LOADER_COMPRESS_ZSTD=y`, and add `serial1 = &uart20;` in `sm8450-realme-gt2pro.dts` `aliases` alongside `pwrseq-qcom-wcn` + PCI pwrctl + `17cb:1103` (`board-2.bin`).
+
+---
+
+## 5. Optical Fingerprint HBM Illumination Path (`s6e3hc3`, Issue `#54`)
+
+### 5.1 Stock Path (`RMX3300` CN `odm` + `dtbo_ferrari`)
+
+- **Userspace HAL flow (`libgf_hal_G7.so` -> display):** `goodix::FingerprintCore::setHbmMode(uint32_t)` opens `/sys/kernel/oplus_display/hbm` (Oplus sysfs toggle, paired with `displaypanelfeature-service` `IDisplayPanelFeature::SetDisplayPanelHBM` / `/dev/oplus_display`), reads the current mode, and writes `1` / `0` when a state transition is needed; `setBrightness()` writes `/sys/class/backlight/panel0-backlight/brightness` (or `/sys/class/leds/lcd-backlight/brightness`).
+- **Stock kernel DSI sequences (`dtbo_ferrari.dts`, `timing@fhd_sdc_120`, L10521–10531):**
+  - Brightness range: `min = 1`, `default = 0x190` (`400`), `normal-max = 0x7ff` (`2047`), `max = 0xfff` (`4095`), big-endian 12-bit `0x51` (`qcom,mdss-dsi-bl-inverted-dbv`).
+  - HBM transitions use `"dsi_hs_mode"` (not LPM):
+    - **HBM ON (`qcom,mdss-dsi-normal-hbm-on-command` / `hbm-on-command`):** `0x53 0xe0` (`WRCTRLD` HBM bit) -> `0x51 0x0e 0xff` (`3839` DBV, 8 ms wait) -> unlock `0xf0 0x5a 0x5a` -> `0xb0 0x00 0x01 0xbd`, `0xbd 0x02` -> `0xb0 0x02 0xb9 0x65`, `0x65 0x00 0xac 0x00 0xac 0x00 0xac` -> `0xf7 0x0f` -> lock `0xf0 0xa5 0xa5` -> unlock `0xf0 0x5a 0x5a` -> `0xb0 0x00 0x0c 0x63`, `0x63 0x20` -> lock `0xf0 0xa5 0xa5`.
+    - **HBM OFF (`qcom,mdss-dsi-hbm-off-command`):** `0x53 0x28` -> `0x51 <saved_hi> <saved_lo>` -> `0xf0 0x5a 0x5a`, `0xb0 0x00 0x0c 0x63`, `0x63 0x00`, `0xf0 0xa5 0xa5` -> `0xf0 0x5a 0x5a`, `0xb0 0x00 0x01 0xbd`, `0xbd 0x02`, `0xb0 0x02 0xb9 0x65`, `0x65 0x01 0x5e 0x01 0x5e 0x01 0x5e`, `0xf7 0x0f`, `0xf0 0xa5 0xa5`.
+
+### 5.2 Mainline Implementation & `mb009` Verification (`2026-12-11`)
+
+- Because mainline `linux-7.3` has no userspace raw `mipi_dsi` TX/RX interface and `s6e3hc3_bl_update_status()` only wrote DCS `0x51` in LPM mode (without `0x53 0xe0` or gamma/ELVSS/dly writes), `drivers/gpu/drm/panel/panel-samsung-s6e3hc3.c` now exposes:
+  - `/sys/bus/mipi-dsi/devices/ae94000.dsi.0/hbm` (`0`/`1` RW): sends the 120 Hz HS-mode HBM ON/OFF sequences above while preserving and restoring `saved_brightness` (and disabling HBM automatically on panel blank/disable).
+  - `/sys/bus/mipi-dsi/devices/ae94000.dsi.0/panel_state` (RO): reads live DDIC registers over DSI (`0x0a` `RDDPM`, `0x54` `RDCTRLD`, `0x52` `RDDISBV`).
+- `tools/s6e3hc3_hbm.py` provides the reversible userspace hook (`status`, `on`, `off`, `pulse [--duration-ms N] [--exec ...]`, plus `HbmController` Python API).
+- **Measured on `mb009` (`RMX3300`, `7.3.0-g425db4ed8302-dirty`, `2026-12-11`):**
+  - Pre-HBM: `hbm=0`, `brightness=160`, `actual_brightness=160`, `rddpm=0x9f`, `rdctrld=0x28`, `rddisbv=0x00a0` (`160`).
+  - During `s6e3hc3_hbm.py pulse`: `hbm=1`, `brightness=160`, `actual_brightness=3839`, `rddpm=0x9f`, `rdctrld=0xe0`, `rddisbv=0x0eff` (`3839`).
+  - Restored: `hbm=0`, `brightness=160`, `actual_brightness=160`, `rddpm=0x9f`, `rdctrld=0x28`, `rddisbv=0x00a0` (`160`), with zero DSI/DPU errors in `dmesg`.
