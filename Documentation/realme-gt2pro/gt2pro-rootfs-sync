@@ -62,6 +62,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		gt2pro-kernel-update \
 		gt2pro-live-dmesg \
 		gt2pro-ufs-verify \
+		gt2pro-sensors-init \
 		gt2pro-rootfs-sync; do
 		install_if_present "${SRC}" "${sbin_helper}" "${ROOT}/usr/local/sbin" 0755
 	done
@@ -143,6 +144,9 @@ LINK
 fi
 if [ -d /opt/wifi-debs ] && ! command -v iw >/dev/null 2>&1; then
 	dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
+fi
+if [ -d /opt/ssc-debs ] && { ! command -v ssccli >/dev/null 2>&1 || [ ! -x /usr/libexec/hexagonrpc/hexagonrpcd ]; }; then
+	dpkg -i --force-confold /opt/ssc-debs/*.deb >/run/ssc-debs-dpkg.log 2>&1 || true
 fi
 if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
 	depmod -a >/run/depmod.log 2>&1 || true
@@ -329,6 +333,60 @@ EOF
 	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-tap-capture.service"
 	ln -sf ../gt2pro-tap-capture.service \
 		"${ROOT}/etc/systemd/system/graphical.target.wants/gt2pro-tap-capture.service"
+
+	cat > "${ROOT}/etc/systemd/system/gt2pro-sensors-init.service" <<'EOF'
+[Unit]
+Description=realme GT 2 Pro SLPI SSC sensor directory preparation
+After=local-fs.target systemd-udevd.service gt2pro-early-setup.service
+Before=hexagonrpcd.service
+ConditionPathExists=/usr/local/sbin/gt2pro-sensors-init
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gt2pro-sensors-init
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-sensors-init.service"
+	ln -sf ../gt2pro-sensors-init.service \
+		"${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-sensors-init.service"
+
+	install -d -m 0755 "${ROOT}/etc/systemd/system/hexagonrpcd.service.d"
+	cat > "${ROOT}/etc/systemd/system/hexagonrpcd.service.d/override.conf" <<'EOF'
+[Unit]
+After=systemd-modules-load.service systemd-udev-trigger.service gt2pro-early-setup.service gt2pro-sensors-init.service
+
+[Service]
+Environment="hexagonrpcd_device=/dev/fastrpc-sdsp"
+Environment="hexagonrpcd_dsp=sdsp"
+Environment="hexagonrpcd_fw_dir=/var/lib/droid-juicer/sensors/"
+ExecStartPre=/bin/sh -c 'w=0; while [ ! -r /dev/fastrpc-sdsp ] && [ "$w" -lt 50 ]; do sleep 0.2; w=$((w + 1)); done'
+ExecStartPost=/bin/sleep 2
+Restart=on-failure
+RestartSec=2
+EOF
+	chmod 0644 "${ROOT}/etc/systemd/system/hexagonrpcd.service.d/override.conf"
+
+	install -d -m 0755 "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d"
+	cat > "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" <<'EOF'
+[Unit]
+After=hexagonrpcd.service
+
+[Service]
+ExecStartPre=/bin/sh -c 'for i in 1 2; do ssccli --sensor compass --timeout 1 >/dev/null 2>&1 && exit 0; sleep 1; done; exit 0'
+Restart=on-failure
+RestartSec=3
+EOF
+	chmod 0644 "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf"
+fi
+
+if [ -d "${ROOT}/etc/udev/rules.d" ]; then
+	cat > "${ROOT}/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules" <<'EOF'
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}="ssc-accel ssc-light ssc-proximity ssc-compass"
+EOF
+	chmod 0644 "${ROOT}/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
 fi
 
 cat > "${ROOT}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf" <<'EOF'

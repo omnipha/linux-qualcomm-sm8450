@@ -223,6 +223,21 @@ EOF
 		sudo chown -R root:root "${mnt}/lib/firmware/qcom"
 		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom"
 	fi
+	if [ -d "${OUT_DIR}/ssc-debs" ] && ls "${OUT_DIR}/ssc-debs"/*.deb >/dev/null 2>&1; then
+		sudo mkdir -p "${mnt}/opt/ssc-debs"
+		sudo cp -a "${OUT_DIR}/ssc-debs/." "${mnt}/opt/ssc-debs/"
+		sudo chown -R root:root "${mnt}/opt/ssc-debs"
+		sudo chmod -R a+rX "${mnt}/opt/ssc-debs"
+		if [ -x "${mnt}/usr/bin/dpkg" ] && ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' hexagonrpcd 2>/dev/null | grep -q "install ok installed"; then
+			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/ssc-debs/*.deb' >/dev/null 2>&1 || true
+		fi
+	fi
+	if [ -d "${OUT_DIR}/sensors-config/sensors" ]; then
+		sudo mkdir -p "${mnt}/var/lib/droid-juicer/sensors/sensors"
+		sudo cp -a "${OUT_DIR}/sensors-config/sensors/." "${mnt}/var/lib/droid-juicer/sensors/sensors/"
+		sudo chown -R root:root "${mnt}/var/lib/droid-juicer"
+		sudo chmod -R a+rX "${mnt}/var/lib/droid-juicer"
+	fi
 
 	if [ -f "${mnt}/usr/local/bin/keel" ]; then
 		sudo python3 - "${mnt}/usr/local/bin/keel" <<'PY'
@@ -347,6 +362,7 @@ for f in \
 	gt2pro-kernel-update \
 	gt2pro-live-dmesg \
 	gt2pro-ufs-verify \
+	gt2pro-sensors-init \
 	gt2pro-rootfs-sync \
 	gt2pro-tap-capture.py \
 	gt2pro-tap-capture-start; do

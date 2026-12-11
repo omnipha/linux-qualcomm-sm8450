@@ -1,0 +1,85 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Idempotent SLPI/SSC sensor firmware directory preparer for realme GT 2 Pro
+# (SM8450 / mb009): populates socinfo and read-only extracts needed per-unit
+# sensor registry/calibration files from PARTLABEL=persist without enabling
+# ADSP/CDSP or touching persist.
+
+set -eu
+
+SENSORS_DIR="${SENSORS_DIR:-/var/lib/droid-juicer/sensors}"
+SOCINFO_DIR="${SENSORS_DIR}/socinfo"
+REG_ROOT="${SENSORS_DIR}/sensors/registry"
+REG_DIR="${REG_ROOT}/registry"
+CFG_DIR="${SENSORS_DIR}/sensors/config"
+PERSIST_DEV="/dev/disk/by-partlabel/persist"
+
+install -d -m 0755 "${SENSORS_DIR}" "${SOCINFO_DIR}" "${REG_ROOT}" "${REG_DIR}" "${CFG_DIR}"
+
+if [ -r /sys/devices/soc0/soc_id ]; then
+	cat /sys/devices/soc0/soc_id > "${SOCINFO_DIR}/soc_id"
+else
+	printf '457\n' > "${SOCINFO_DIR}/soc_id"
+fi
+if [ -r /sys/devices/soc0/revision ]; then
+	cat /sys/devices/soc0/revision > "${SOCINFO_DIR}/revision"
+else
+	printf '2.2\n' > "${SOCINFO_DIR}/revision"
+fi
+printf 'MTP\n' > "${SOCINFO_DIR}/hw_platform"
+printf '0\n' > "${SOCINFO_DIR}/platform_subtype"
+printf '0\n' > "${SOCINFO_DIR}/platform_subtype_id"
+printf '65536\n' > "${SOCINFO_DIR}/platform_version"
+
+if [ ! -f "${REG_DIR}/bmi26x_0_platform.config" ] && [ -b "${PERSIST_DEV}" ]; then
+	mnt_p="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-persist.XXXXXX")"
+	cleanup_persist() {
+		umount "${mnt_p}" 2>/dev/null || true
+		rmdir "${mnt_p}" 2>/dev/null || true
+	}
+	trap cleanup_persist EXIT INT TERM
+
+	if mount -o ro,noatime "${PERSIST_DEV}" "${mnt_p}" 2>/dev/null; then
+		if [ -f "${mnt_p}/sensors/registry/sns_reg_version" ]; then
+			cp -f "${mnt_p}/sensors/registry/sns_reg_version" "${REG_ROOT}/sns_reg_version"
+		fi
+		if [ -d "${mnt_p}/sensors/registry/registry" ]; then
+			for pat in \
+				sns_reg_config \
+				sns_reg_version \
+				sns_dynamic_libraries \
+				sns_diag_config \
+				sns_irq \
+				'sns_*' \
+				'default_sensors*' \
+				'devinfo.*' \
+				'bmi26x_*' \
+				'ak0991x_*' \
+				'alsps*' \
+				'sx933x_*' \
+				'cct_rear*' \
+				'ccd_*' \
+				'qsh_camera*'; do
+				for src_f in "${mnt_p}/sensors/registry/registry/"${pat}; do
+					[ -f "${src_f}" ] || continue
+					cp -f "${src_f}" "${REG_DIR}/"
+				done
+			done
+		fi
+		umount "${mnt_p}"
+	fi
+	rmdir "${mnt_p}" 2>/dev/null || true
+	trap - EXIT INT TERM
+fi
+
+if [ -f "${REG_ROOT}/sns_reg_version" ] && [ ! -e "${REG_DIR}/sns_reg_version" ]; then
+	ln -sf ../sns_reg_version "${REG_DIR}/sns_reg_version"
+fi
+
+if getent group fastrpc >/dev/null 2>&1; then
+	chown -R root:fastrpc "${SENSORS_DIR}"
+else
+	chown -R root:root "${SENSORS_DIR}"
+fi
+chmod -R a+rX "${SENSORS_DIR}"
