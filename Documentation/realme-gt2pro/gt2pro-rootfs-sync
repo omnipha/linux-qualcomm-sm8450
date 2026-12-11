@@ -87,6 +87,11 @@ chmod 0644 "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 printf 'qcom_q6v5_pas\nqrtr-smd\nqrtr-tun\nfastrpc\n' > "${ROOT}/etc/modules-load.d/gt2pro-slpi.conf"
 chmod 0644 "${ROOT}/etc/modules-load.d/gt2pro-slpi.conf"
 
+# Upstream kernels trust sforshee/wens keys (CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y), not Debian's key.
+if [ -f "${ROOT}/lib/firmware/regulatory.db-upstream" ] && command -v update-alternatives >/dev/null 2>&1; then
+	update-alternatives --root "${ROOT:-/}" --set regulatory.db /lib/firmware/regulatory.db-upstream >/dev/null 2>&1 || true
+fi
+
 mkdir -p "${ROOT}/var/log/journal"
 cat > "${ROOT}/etc/systemd/journald.conf.d/99-gt2pro-persistent.conf" <<'EOF'
 [Journal]
