@@ -67,11 +67,11 @@ struct oplus_sensor_hw {
 			u32 rsv1[10];
 			u32 para_matrix;
 			u32 rsv2[24];
+			u32 decoupled_driver;
 			u32 publish_sensors;
 			u32 is_ch_dri;
-			u32 fac_cali_sensor;
 			u32 timer_size;
-			u32 decoupled_driver;
+			u32 fac_cali_sensor;
 			u32 pad[5];
 		} __packed cct;
 	};
@@ -240,6 +240,12 @@ static int oplus_sensor_devinfo_probe(struct platform_device *pdev)
 	int ret, i;
 
 	static_assert(sizeof(struct oplus_sensor_hw) == 0xb8);
+	static_assert(offsetof(struct oplus_sensor_hw, cct.para_matrix) == 0x2c);
+	static_assert(offsetof(struct oplus_sensor_hw, cct.decoupled_driver) == 0x90);
+	static_assert(offsetof(struct oplus_sensor_hw, cct.publish_sensors) == 0x94);
+	static_assert(offsetof(struct oplus_sensor_hw, cct.is_ch_dri) == 0x98);
+	static_assert(offsetof(struct oplus_sensor_hw, cct.timer_size) == 0x9c);
+	static_assert(offsetof(struct oplus_sensor_hw, cct.fac_cali_sensor) == 0xa0);
 	static_assert(sizeof(struct oplus_sensor_type_info) == 0x174);
 	static_assert(offsetof(struct oplus_smem_sensor_info, virt) == 0x1000);
 	static_assert(sizeof(struct oplus_virt_sensor_info) == 0x54);
