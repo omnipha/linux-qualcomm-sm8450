@@ -142,7 +142,10 @@ class ListenerSlot:
         self.shm_fd = fcntl.ioctl(tee_fd, TEE_IOC_SHM_ALLOC, shm_arg, True)
         _, _, self.shm_id = struct.unpack("<QIi", shm_arg)
         self.mm = mmap.mmap(
-            self.shm_fd, sb_len, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED
+            self.shm_fd,
+            sb_len,
+            flags=mmap.MAP_SHARED,
+            prot=mmap.PROT_READ | mmap.PROT_WRITE,
         )
 
         open_arg = bytearray(56 + 64)
@@ -660,10 +663,16 @@ def main() -> int:
     _ = ctypes.sizeof(ctypes.c_uint64)
 
     stop = False
+    in_recv = False
+
+    class _StopRequested(BaseException):
+        pass
 
     def handle_sig(_signum, _frame):
         nonlocal stop
         stop = True
+        if in_recv:
+            raise _StopRequested()
 
     signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
@@ -695,7 +704,13 @@ def main() -> int:
 
         while not stop:
             try:
-                func, req_gen, shm_id = suppl_recv(tee_fd)
+                in_recv = True
+                try:
+                    func, req_gen, shm_id = suppl_recv(tee_fd)
+                finally:
+                    in_recv = False
+            except _StopRequested:
+                break
             except OSError as e:
                 if e.errno == errno.EINTR:
                     continue
