@@ -666,6 +666,93 @@ def patch_disable_stock_stubs(dts: str) -> str:
             aud_stub,
             lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
         )
+    # Unused stock dtb0 consumer stubs replaced by -ml nodes or out of current scope;
+    # keeping them disabled unblocks fw_devlink sync_state() on gcc/dispcc/camcc/qnoc.
+    for unused_stub in (
+        "/soc/interconnect@1700000",
+        "/soc/qcom,pcie@1c00000",
+        "/soc/qcom,pcie@1c08000",
+        "/soc/ufshc@1d84000",
+        "/soc/ufsphy_mem@1d87000",
+        "/soc/qcom,ipa@3e00000",
+        "/soc/remoteproc-mss@04080000",
+        "/soc/cx_sdpm@634000",
+        "/soc/mx_sdpm@636000",
+        "/soc/qcom,msm-eud@88e0000",
+        "/soc/hsphy@88e3000",
+        "/soc/ssphy@88e8000",
+        "/soc/qcom,qup_uart@894000",
+        "/soc/qcom,qupv3_2_geni_se@8c0000",
+        "/soc/i2c@990000",
+        "/soc/i2c@994000",
+        "/soc/qcom,qup_uart@99c000",
+        "/soc/i2c@a84000",
+        "/soc/i2c@a94000",
+        "/soc/i2c@a98000",
+        "/soc/qcom,vidc@aa00000",
+        "/soc/clock-controller@aaf0000",
+        "/soc/qcom,gdsc@aaf804c",
+        "/soc/qcom,gdsc@aaf8074",
+        "/soc/qcom,gdsc@aaf809c",
+        "/soc/qcom,gdsc@aaf80c0",
+        "/soc/qcom,cvp@ab00000",
+        "/soc/qcom,lx7",
+        "/soc/qcom,cam-cpas@ac13000",
+        "/soc/qcom,cpas-cdm0@ac24000",
+        "/soc/qcom,rt-cdm0@ac25000",
+        "/soc/qcom,rt-cdm1@ac26000",
+        "/soc/qcom,rt-cdm2@ac27000",
+        "/soc/qcom,jpegenc@ac2a000",
+        "/soc/qcom,jpegdma@ac2b000",
+        "/soc/qcom,bps@ac2c000",
+        "/soc/qcom,ipe0@ac42000",
+        "/soc/qcom,ife0@ac62000",
+        "/soc/qcom,ife1@ac71000",
+        "/soc/qcom,ife2@ac80000",
+        "/soc/qcom,sfe0@ac9e000",
+        "/soc/qcom,sfe1@aca6000",
+        "/soc/qcom,csid0@acb7000",
+        "/soc/qcom,csid1@acb9000",
+        "/soc/qcom,csid2@acbb000",
+        "/soc/qcom,csid-lite0@acc6000",
+        "/soc/qcom,ife-lite0@acc6000",
+        "/soc/qcom,csid-lite1@acca000",
+        "/soc/qcom,ife-lite1@acca000",
+        "/soc/qcom,csiphy0@ace4000",
+        "/soc/qcom,csiphy1@ace6000",
+        "/soc/qcom,csiphy2@ace8000",
+        "/soc/qcom,csiphy3@acea000",
+        "/soc/qcom,csiphy4@acec000",
+        "/soc/qcom,csiphy5@acee000",
+        "/soc/qcom,tpg13@acf6000",
+        "/soc/qcom,tpg14@acf7000",
+        "/soc/qcom,tpg15@acf8000",
+        "/soc/qcom,gdsc@adf0004",
+        "/soc/qcom,gdsc@adf0078",
+        "/soc/qcom,gdsc@adf00d0",
+        "/soc/qcom,gdsc@adf1004",
+        "/soc/qcom,gdsc@adf2004",
+        "/soc/qcom,gdsc@adf2050",
+        "/soc/qcom,gdsc@adf3050",
+        "/soc/qcom,gdsc@adf3098",
+        "/soc/qcom,gdsc@adf31dc",
+        "/soc/qcom,mdss_mdp@ae00000",
+        "/soc/qcom,dp_display@ae90000",
+        "/soc/qcom,mdss_dsi_ctrl0@ae94000",
+        "/soc/qcom,mdss_dsi_ctrl1@ae96000",
+        "/soc/qcom,gdsc@af09000",
+        "/soc/qcom,gdsc@af0b000",
+        "/soc/qcom,sde_rscc@af20000",
+        "/soc/qcom,cnss-qca6490@b0000000",
+        "/soc/clock-controller@0",
+        "/soc/qcom,dcvs",
+        "/soc/qcom,ddr-cdev",
+    ):
+        dts = replace_node_body(
+            dts,
+            unused_stub,
+            lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+        )
     dts = replace_node_body(
         dts,
         "/soc/qcom,smmu_sde_unsec_cb",
@@ -1134,6 +1221,16 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\tfirmware-name = "goodixfp";
 \t\tpinctrl-names = "default";
 \t\tpinctrl-0 = <0x900>;
+\t};
+
+\tdtbo-stubs {
+\t\tstub-clock-dispcc { };
+\t\tstub-qupv3-se13-i2c { };
+\t\tstub-qupv3-se14-i2c { };
+\t\tstub-qupv3-se4-i2c { };
+\t\tstub-qupv3-se9-i2c { };
+\t\tstub-ufshc-mem { };
+\t\tstub-ufsphy-mem { };
 \t};
 
 """
@@ -2631,6 +2728,27 @@ def patch_symbols(dts: str) -> str:
         ).replace(
             '"/soc/rsc@17a00000/rpmh-regulator-ldoc11/regulator-pm8350c-l11"',
             '"/soc/rsc@17a00000/regulators-1/ldo11"',
+        ).replace(
+            '"/soc/clock-controller@af00000"',
+            '"/dtbo-stubs/stub-clock-dispcc"',
+        ).replace(
+            '"/soc/ufshc@1d84000"',
+            '"/dtbo-stubs/stub-ufshc-mem"',
+        ).replace(
+            '"/soc/ufsphy_mem@1d87000"',
+            '"/dtbo-stubs/stub-ufsphy-mem"',
+        ).replace(
+            '"/soc/i2c@990000"',
+            '"/dtbo-stubs/stub-qupv3-se4-i2c"',
+        ).replace(
+            '"/soc/i2c@a84000"',
+            '"/dtbo-stubs/stub-qupv3-se9-i2c"',
+        ).replace(
+            '"/soc/i2c@a94000"',
+            '"/dtbo-stubs/stub-qupv3-se13-i2c"',
+        ).replace(
+            '"/soc/i2c@a98000"',
+            '"/dtbo-stubs/stub-qupv3-se14-i2c"',
         )
         return blk
 
