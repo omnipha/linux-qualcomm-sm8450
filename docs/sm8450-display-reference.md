@@ -143,3 +143,23 @@ Extracted from `qcom,mdss_dsi_oplus21631_samsung_1440_3216_dsc_cmd_t0`:
   - Pre-HBM: `hbm=0`, `brightness=160`, `actual_brightness=160`, `rddpm=0x9f`, `rdctrld=0x28`, `rddisbv=0x00a0` (`160`).
   - During `s6e3hc3_hbm.py pulse`: `hbm=1`, `brightness=160`, `actual_brightness=3839`, `rddpm=0x9f`, `rdctrld=0xe0`, `rddisbv=0x0eff` (`3839`).
   - Restored: `hbm=0`, `brightness=160`, `actual_brightness=160`, `rddpm=0x9f`, `rdctrld=0x28`, `rddisbv=0x00a0` (`160`), with zero DSI/DPU errors in `dmesg`.
+
+### 5.3 Optical Capture-Path Probe & TrustZone Image Boundary (`2026-12-11`)
+
+- **Command space (`libgf_hal_G7.so` + `goodixfp` TA `gf_modules_cmd_entry_point`):**
+  - Production `goodixfp` TA registers **5** target modules (and omits `1004` `GF_TARGET_DUMP` used by `HalDump::getDumpData` `0x64148` B):
+    - `1000` (`GF_TARGET_BIO` / fpcore): `0=SETACTIVITY_GROUP`, `1=AUTHENTICATE`, `2=PRE_ENROLL`, `3=ENROLL`, `4=POST_ENROLL`, `5=GET_ID`, `6=REMOVE`, `7=ENUMERATE`, `8=CANCEL`, `9=SAVE_TEMPLATES`, `10=SET_HMAC_KEY`, `11=SCREEN_STATE`, `12=POST_AUTHENTICATE`, `13=INIT_FINISHED`, `14=GENERATE_CHALLENGE`, `15=REVOKE_CHALLENGE`, `16=INVALIDATE_AUTH_ID`, `17=AUTHENTICATE_END`, `18=RESET_LOCKOUT`.
+    - `1001` (`GF_TARGET_ALGO`): `0=INIT`, `1=ENROLL`, `2=AUTHENTICATE`, `3=POST_AUTHENTICATE`, `4=KPI`, `14..18=ENROLL_GET_FEATURE_*`, `19=SKIN_DETECTION`, `20=GET_SKIN_THRESHOLD`, plus Delmar (`101..108`) and Customized (`201..203`) commands.
+    - `1002` (`GF_TARGET_SENSOR`): `0=PRE_DETECT`, `1=DETECT_SENSOR`, `2=INIT`, `3=CAPTURE_IMG` (min `192` B, HAL `360` B), `5=GET_IRQ_TYPE` (min `184` B), `6=SET_CONFIG`, `7=GET_LOGO_TIMES`, `8=SLEEP` (`48` B), `9=WAKEUP` (`184` B), `100=DELMAR_SENSOR_BASE`, `101=DELMAR_SENSOR_READ_IMAGE` (HAL `512` B), `102=DELMAR_SENSOR_NOTIFY_RESET`, `103=DELMAR_GET_CALI_LOAD_ERROR`.
+    - `1003` (`GF_TARGET_PRODUCT_TEST`): `1=PERFORMANCE_TESTING`, `2=LOCATION_CIRCLE_TESTING`, `3=SPI`, `4=RESET_INTERRUPT_PIN`, `5=OTP_FLASH`, `6=GET_SENSOR_INFO`, `7=GET_OTP_INFO`, `8=GAIN_TARGET`, `9=AGE_TEST`, `10=IMAGE_QUALITY`, `11=GET_VERSION`, `12=CAPTURE_IMAGE`, `13=MORPHOTYPE`, `14=SET_SAMPLING_CFG`.
+    - `1013` (`GF_TARGET_HEARTBEAT_RATE`): `0`, `1` (`>=464` B), `2`.
+- **HBM-capture sequence:** Userspace HAL (`FingerprintCore::setHbmMode(1/0)` around `DelmarSensor::captureImage` -> `getIrqEventType` -> `readImage`) drives display HBM; the TA never touches panel HBM.
+- **TrustZone raw-image boundary:** Static analysis of `goodixfp` TA shows `delmar_read_image` (`1002,101`) reads the `102x108` 16-bit (`22,032` B) SPI frame into a TA-internal buffer rather than copying raw pixels into the `512` B CA `MEMREF_INOUT` buffer; none of the 5 registered modules accepts/returns a `>=4096` B frame buffer, so enrollment/matching (`1001`/`1000`) consumes frames directly inside TZ.
+- **Measured on `mb009` (`RMX3300`, `7.3.0-g425db4ed8302-dirty`, `2026-12-11`) via `tools/goodix_g7_capture.py`:**
+  - `sensor_pre_detect` (`1002,0`), `sensor_detect` (`1002,1`, `102x108`), `sensor_init` (`1002,2`), `sensor_wakeup` (`1002,9`): all `ret=0x0`, `errno=0`.
+  - Under `tools/s6e3hc3_hbm.py pulse --wake --exec` (`rdctrld 0x28 -> 0xe0 -> 0x28`, `rddisbv 0x00a0 -> 0x0eff -> 0x00a0`):
+    - `sensor_capture_img` (`1002,3`, `360` B, `mode=4` and `mode=1`): `errno=0` (`netlink_rx=[]`, `sensor_get_irq_type` `1002,5` `irq_type=0xfffffc18` with no finger down).
+    - `delmar_sensor_read_image` (`1002,101`, `512` B, `sensor_id=1`): `errno=0` (only input `sensor_id=1` non-zero in REE buffer, confirming frame remains TZ-internal).
+    - `pt_capture_image` (`1003,12`, `256` B): `errno=0` (`0` non-zero body bytes).
+    - `dump_data_probe` (`1004,0`, `409928` B): `errno=0xdeadbeef` (target `1004` omitted in production TA).
+  - `sensor_sleep` (`1002,8`): `errno=0`; clean TA unload, IRQ/power off, listener SIGTERM, zero DSI/DPU/QSEE errors in `dmesg`.
