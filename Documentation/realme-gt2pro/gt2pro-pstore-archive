@@ -1,0 +1,80 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Early-boot pstore/ramoops archival and warm-reboot setup for realme GT 2 Pro
+# (SM8450 / mb009). Runs before systemd-pstore.service (which unlinks pstore
+# entries after moving them to /var/lib/systemd/pstore/) so every captured
+# ramoops log is preserved with history in /var/lib/pstore-archive/.
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+PSTORE_DIR="/sys/fs/pstore"
+ARCHIVE_BASE="/var/lib/pstore-archive"
+MAX_KEEP=50
+
+# Ensure PSCI SYSTEM_RESET2 warm reset is used across reboots/panics so DRAM at
+# 0xe8000000 remains in self-refresh rather than decaying under cold reset.
+if [ -w /sys/kernel/reboot/mode ]; then
+	printf 'warm\n' > /sys/kernel/reboot/mode 2>/dev/null || true
+fi
+
+if [ ! -d "${PSTORE_DIR}" ]; then
+	mkdir -p "${PSTORE_DIR}" 2>/dev/null || true
+fi
+if ! grep -q " ${PSTORE_DIR} pstore " /proc/mounts 2>/dev/null; then
+	mount -t pstore pstore "${PSTORE_DIR}" 2>/dev/null || true
+fi
+
+found=0
+for f in "${PSTORE_DIR}"/*; do
+	[ -e "${f}" ] || continue
+	found=$((found + 1))
+done
+
+if [ "${found}" -eq 0 ]; then
+	exit 0
+fi
+
+seq_file="${ARCHIVE_BASE}/.seq"
+mkdir -p "${ARCHIVE_BASE}"
+chmod 0755 "${ARCHIVE_BASE}"
+
+seq_num=0
+if [ -r "${seq_file}" ]; then
+	seq_num="$(tr -dc '0-9' < "${seq_file}" 2>/dev/null || echo 0)"
+	[ -n "${seq_num}" ] || seq_num=0
+fi
+seq_num=$((seq_num + 1))
+printf '%s\n' "${seq_num}" > "${seq_file}"
+
+ts="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo unknown)"
+boot_id="$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null || echo nobootid)"
+dest_dir="${ARCHIVE_BASE}/$(printf '%04d' "${seq_num}")-${ts}-${boot_id}"
+mkdir -p "${dest_dir}"
+chmod 0755 "${dest_dir}"
+
+for f in "${PSTORE_DIR}"/*; do
+	[ -f "${f}" ] || continue
+	name="${f##*/}"
+	cp -f "${f}" "${dest_dir}/${name}"
+	chmod 0644 "${dest_dir}/${name}"
+	sz="$(wc -c < "${dest_dir}/${name}" 2>/dev/null || echo 0)"
+	ecc_line="$(tail -n 5 "${dest_dir}/${name}" 2>/dev/null | grep -m1 '^ECC:' || true)"
+	echo "gt2pro-pstore-archive: archived ${name} (${sz} B) -> ${dest_dir}/${name} ${ecc_line}" > /dev/kmsg 2>/dev/null || true
+done
+
+if [ -s /run/pstore/live-dmesg.txt ]; then
+	cp -f /run/pstore/live-dmesg.txt "${dest_dir}/live-dmesg.txt" 2>/dev/null || true
+	chmod 0644 "${dest_dir}/live-dmesg.txt" 2>/dev/null || true
+fi
+
+ln -sfn "${dest_dir##*/}" "${ARCHIVE_BASE}/latest"
+
+# Prune older archive directories beyond MAX_KEEP.
+old_dirs="$(ls -1d "${ARCHIVE_BASE}"/[0-9]* 2>/dev/null | sort | head -n -"${MAX_KEEP}" || true)"
+if [ -n "${old_dirs}" ]; then
+	for d in ${old_dirs}; do
+		rm -rf "${d}"
+	done
+fi

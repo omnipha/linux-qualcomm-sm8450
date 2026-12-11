@@ -139,8 +139,10 @@ def validate_boot_v4(path: str, allow_no_panic_timeout: bool) -> tuple[int, str]
     if k_sz == 0:
         raise ValueError(f"{path}: kernel_size is 0")
     cmdline = hdr[44:1580].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-    if not allow_no_panic_timeout and "panic=600" not in cmdline:
-        raise ValueError(f"{path}: boot cmdline missing panic=600 safety return guard")
+    if not allow_no_panic_timeout:
+        pm = re.search(r"(?:^|\s)panic=(\d+)(?:\s|$)", cmdline)
+        if not pm or not (1 <= int(pm.group(1)) <= 600):
+            raise ValueError(f"{path}: boot cmdline missing bounded panic=<1..600> safety return guard")
     expected_min = 4096 + align_up(k_sz) + align_up(r_sz)
     if size < expected_min:
         raise ValueError(f"{path}: truncated ({size} < {expected_min})")
@@ -314,7 +316,7 @@ def main() -> int:
     p.add_argument("--no-reboot", action="store_true",
                    help="Flash and verify readback without rebooting")
     p.add_argument("--allow-no-panic-timeout", action="store_true",
-                   help="Allow flashing boot.img without panic=600 in cmdline")
+                   help="Allow flashing boot.img without bounded panic=<1..600> in cmdline")
     args = p.parse_args()
 
     if not args.boot and not args.vendor_boot:

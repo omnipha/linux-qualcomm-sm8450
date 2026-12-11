@@ -61,6 +61,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		gt2pro-reboot-fastboot \
 		gt2pro-kernel-update \
 		gt2pro-live-dmesg \
+		gt2pro-pstore-archive \
 		gt2pro-ufs-verify \
 		gt2pro-sensors-init \
 		gt2pro-rootfs-sync; do
@@ -76,6 +77,7 @@ fi
 
 install -d -m 0755 "${ROOT}/usr/local/sbin" "${ROOT}/etc/modules-load.d" \
 	"${ROOT}/etc/systemd/journald.conf.d" "${ROOT}/etc/systemd/timesyncd.conf.d" \
+	"${ROOT}/etc/systemd/system.conf.d" "${ROOT}/etc/systemd/pstore.conf.d" \
 	"${ROOT}/etc/systemd/network" "${ROOT}/etc/ssh/sshd_config.d"
 
 # Remove stale rootfs helpers superseded by gt2pro-early-setup or deferred ADSP.
@@ -112,6 +114,20 @@ NTP=192.168.178.1
 FallbackNTP=0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org
 EOF
 chmod 0644 "${ROOT}/etc/systemd/timesyncd.conf.d/99-gt2pro.conf"
+
+cat > "${ROOT}/etc/systemd/system.conf.d/99-gt2pro-watchdog.conf" <<'EOF'
+[Manager]
+RuntimeWatchdogSec=60s
+RebootWatchdogSec=120s
+EOF
+chmod 0644 "${ROOT}/etc/systemd/system.conf.d/99-gt2pro-watchdog.conf"
+
+cat > "${ROOT}/etc/systemd/pstore.conf.d/99-gt2pro.conf" <<'EOF'
+[PStore]
+Storage=external
+Unlink=yes
+EOF
+chmod 0644 "${ROOT}/etc/systemd/pstore.conf.d/99-gt2pro.conf"
 
 cat > "${ROOT}/usr/local/sbin/gt2pro-early-setup" <<'EOF'
 #!/bin/sh
@@ -213,6 +229,27 @@ if [ -d "${ROOT}/etc/systemd/system" ]; then
 		ln -sf /usr/lib/systemd/system/systemd-timesyncd.service \
 			"${ROOT}/etc/systemd/system/dbus-org.freedesktop.timesync1.service"
 	fi
+
+	cat > "${ROOT}/etc/systemd/system/gt2pro-pstore-archive.service" <<'EOF'
+[Unit]
+Description=realme GT 2 Pro early pstore archival and warm-reboot setup
+DefaultDependencies=no
+Conflicts=shutdown.target
+After=local-fs.target
+Before=systemd-pstore.service sysinit.target shutdown.target
+ConditionPathExists=/usr/local/sbin/gt2pro-pstore-archive
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gt2pro-pstore-archive
+
+[Install]
+WantedBy=sysinit.target
+EOF
+	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-pstore-archive.service"
+	ln -sf ../gt2pro-pstore-archive.service \
+		"${ROOT}/etc/systemd/system/sysinit.target.wants/gt2pro-pstore-archive.service"
 
 	cat > "${ROOT}/etc/systemd/system/gt2pro-early-setup.service" <<'EOF'
 [Unit]

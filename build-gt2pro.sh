@@ -590,6 +590,11 @@ log_msg() {
 
 log_msg "initramfs: mounted /proc /sys /dev /dev/pts"
 
+# Use PSCI SYSTEM_RESET2 warm reset so ramoops DRAM survives across reboots.
+if [ -w /sys/kernel/reboot/mode ]; then
+	echo warm > /sys/kernel/reboot/mode 2>/dev/null || true
+fi
+
 # Preserve any persistent pstore crash/console logs before gadget setup.
 mkdir -p /run/pstore
 pstore_count=0
@@ -622,21 +627,24 @@ dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
 if command -v httpd >/dev/null 2>&1; then
 	( cd /run/pstore && exec httpd -p 172.16.42.1:8080 -h . ) 2>/dev/null || true
 fi
+: > /run/.pre_switch_root
+live_dmesg_pid=""
 (
 	export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 	cd /run/pstore 2>/dev/null || exit 0
-	while :; do
-		sleep 5
+	while [ -e /run/.pre_switch_root ] && [ -x /bin/sleep ]; do
+		sleep 5 || exit 0
+		[ -e /run/.pre_switch_root ] || exit 0
 		if dmesg > .live-dmesg.tmp 2>/dev/null; then
 			mv .live-dmesg.tmp live-dmesg.txt 2>/dev/null || true
 		fi
 	done
 ) &
+live_dmesg_pid=$!
 
 # Optional magic cmdline timers for unattended return to fastboot:
 #   - gt2pro_autoreboot=<seconds>: bounded pre-switch_root timer (0 = disabled, default)
 #   - reboot_bootloader_after=<seconds>: unconditional timer
-: > /run/.pre_switch_root
 for arg in $(cat /proc/cmdline 2>/dev/null || true); do
 	case "${arg}" in
 		gt2pro_autoreboot=*)
@@ -710,6 +718,22 @@ switch_to_mnt() {
 		return 1
 	fi
 	rm -f /run/.pre_switch_root
+	if [ -n "${live_dmesg_pid}" ]; then
+		kill "${live_dmesg_pid}" 2>/dev/null || true
+		wait "${live_dmesg_pid}" 2>/dev/null || true
+		live_dmesg_pid=""
+	fi
+	# Persist any captured pstore files to rootfs before switch_root in case early userspace fails.
+	early_pstore_saved=0
+	for pf in /sys/fs/pstore/*; do
+		[ -f "${pf}" ] || continue
+		if [ "${early_pstore_saved}" -eq 0 ]; then
+			mkdir -p /mnt/var/lib/pstore-archive/initramfs-early 2>/dev/null || true
+			early_pstore_saved=1
+		fi
+		cp -f "${pf}" "/mnt/var/lib/pstore-archive/initramfs-early/${pf##*/}" 2>/dev/null || true
+	done
+	[ "${early_pstore_saved}" -eq 1 ] && sync || true
 	log_msg "initramfs: switching root to /mnt ${target_init}"
 	dmesg > /run/pstore/live-dmesg.txt 2>/dev/null || true
 	mkdir -p /mnt/proc /mnt/sys /mnt/dev /mnt/run
