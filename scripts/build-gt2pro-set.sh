@@ -136,7 +136,7 @@ def main():
     if not any(
         os.path.exists(f"/proc/device-tree/soc/{node}/status")
         and open(f"/proc/device-tree/soc/{node}/status", "rb").read().rstrip(b"\x00") == b"okay"
-        for node in ("remoteproc-adsp@03000000", "remoteproc-cdsp@32300000", "remoteproc-slpi@02400000")
+        for node in ("remoteproc-adsp@03000000", "remoteproc-cdsp@32300000")
     ):
         print("ADSP_REMOTEPROC_DISABLED")
         return

@@ -1262,6 +1262,11 @@
 	status = "disabled";
 };
 
+&remoteproc_slpi {
+	firmware-name = "qcom/sm8450/slpi.mdt";
+	status = "okay";
+};
+
 &uart7 {
 	status = "okay";
 };

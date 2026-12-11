@@ -2414,7 +2414,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x4e 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/slpi.mdt";
-\t\t\tstatus = "disabled";
+\t\t\tstatus = "okay";
 \t\t\tphandle = <0x51>;
 
 \t\t\tglink-edge {

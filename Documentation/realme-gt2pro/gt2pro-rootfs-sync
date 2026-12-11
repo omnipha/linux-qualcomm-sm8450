@@ -79,6 +79,8 @@ install -d -m 0755 "${ROOT}/usr/local/sbin" "${ROOT}/etc/modules-load.d" \
 
 printf 'pci-pwrctrl-pwrseq\nath11k_pci\nhci_uart\n' > "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 chmod 0644 "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
+printf 'qcom_q6v5_pas\nqrtr-smd\nqrtr-tun\nfastrpc\n' > "${ROOT}/etc/modules-load.d/gt2pro-slpi.conf"
+chmod 0644 "${ROOT}/etc/modules-load.d/gt2pro-slpi.conf"
 
 mkdir -p "${ROOT}/var/log/journal"
 cat > "${ROOT}/etc/systemd/journald.conf.d/99-gt2pro-persistent.conf" <<'EOF'
