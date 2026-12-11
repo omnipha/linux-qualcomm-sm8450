@@ -22,6 +22,8 @@ import argparse
 import ctypes
 from dataclasses import dataclass
 import fcntl
+import hashlib
+import hmac
 import mmap
 import os
 import select
@@ -108,6 +110,27 @@ PAY_HEADER_SIZE = 48
 MAX_FINGERS = 10
 GF_SHM_POOL_SIZE = 512 * 1024
 
+# Keymaster QSEECOM TA constants (keymaster64 on /dev/tee0)
+KEYMASTER_TA_NAME = b"keymaster64\x00"
+KM_CMD_GET_AUTH_TOKEN_KEY = 517  # 0x205: GET_AUTH_TOKEN_KEY
+KM_AUTH_TYPE_FINGERPRINT = 2     # HW_AUTH_FINGERPRINT -> qsee_cfg_getpropval("fpta_name") = "goodixfp"
+KM_HMAC_KEY_RSP_SIZE = 256
+KM_CMD_GK_ENROLL_TEE = 0x21001
+KM_CMD_GK_VERIFY_TEE = 0x21002
+
+# Hardware authentication token (hw_auth_token_t, 69 bytes packed)
+# Verified against goodixfp.elf (0x44b0, 0x5820, 0x8af8, 0x8ce8) and keymaster_a (0x21cc0):
+#   +0..+1   u8  version (0)
+#   +1..+9   u64 challenge (LE)
+#   +9..+17  u64 user_id (LE)
+#   +17..+25 u64 authenticator_id (LE)
+#   +25..+29 u32 authenticator_type (BE)
+#   +29..+37 u64 timestamp (BE, milliseconds since boot)
+#   +37..+69 u8  hmac[32] (HMAC-SHA256 over bytes [0:37])
+HW_AUTH_TOKEN_SIZE = 69
+HAT_PREFIX_LE_STRUCT = struct.Struct("<BQQQ")
+HAT_SUFFIX_BE_STRUCT = struct.Struct(">IQ")
+
 # Subset of TA gf_strerror() codes relevant to bio/sensor/algo paths
 GF_ERRORS: dict[int, str] = {
     0: "GF_SUCCESS",
@@ -147,6 +170,62 @@ GF_ERRORS: dict[int, str] = {
 def gf_strerror(err: int) -> str:
     """Return symbolic Goodix TA errno name if known."""
     return GF_ERRORS.get(err, f"GF_ERROR_{err}")
+
+
+@dataclass
+class HwAuthToken:
+    """69-byte Keymaster/Biometric ``hw_auth_token_t``."""
+
+    challenge: int = 0
+    user_id: int = 0
+    authenticator_id: int = 0
+    authenticator_type: int = KM_AUTH_TYPE_FINGERPRINT
+    timestamp_ms: int = 0
+    hmac_digest: bytes = b"\x00" * 32
+    version: int = 0
+
+    def payload_to_sign(self) -> bytes:
+        """Return the 37-byte header covered by the Keymaster HMAC-SHA256."""
+        if self.version != 0:
+            raise ValueError(f"unsupported hw_auth_token_t version {self.version}")
+        return HAT_PREFIX_LE_STRUCT.pack(
+            self.version, self.challenge, self.user_id, self.authenticator_id
+        ) + HAT_SUFFIX_BE_STRUCT.pack(self.authenticator_type, self.timestamp_ms)
+
+    def pack(self) -> bytes:
+        """Serialize into the exact 69-byte layout consumed by goodixfp."""
+        if len(self.hmac_digest) != 32:
+            raise ValueError(f"expected 32-byte HMAC digest, got {len(self.hmac_digest)}")
+        return self.payload_to_sign() + self.hmac_digest
+
+    @classmethod
+    def unpack(cls, data: bytes) -> "HwAuthToken":
+        """Deserialize 69 bytes into a HwAuthToken."""
+        if len(data) < HW_AUTH_TOKEN_SIZE:
+            raise ValueError(f"hw_auth_token_t requires {HW_AUTH_TOKEN_SIZE} bytes, got {len(data)}")
+        ver, chal, uid, auth_id = HAT_PREFIX_LE_STRUCT.unpack_from(data, 0)
+        auth_type, ts_ms = HAT_SUFFIX_BE_STRUCT.unpack_from(data, 25)
+        return cls(
+            version=ver,
+            challenge=chal,
+            user_id=uid,
+            authenticator_id=auth_id,
+            authenticator_type=auth_type,
+            timestamp_ms=ts_ms,
+            hmac_digest=bytes(data[37:69]),
+        )
+
+
+@dataclass
+class KeymasterProvisionResult:
+    """Numeric status returned by keymaster64 (517, 2) -> goodixfp (1000, 10) courier."""
+
+    km_ret: int
+    km_orig: int
+    km_status: int
+    key_offset: int
+    encap_key_len: int
+    ta_res: "TaResult"
 
 
 @dataclass
@@ -609,7 +688,7 @@ class GoodixG7Hal:
         challenge = struct.unpack_from("<Q", res.raw, 48)[0]
         return res, challenge
 
-    def fpcore_enroll(self, group_id: int = 0, hat_bytes: bytes = b"") -> TaResult:
+    def fpcore_enroll(self, group_id: int = 0, hat_bytes: bytes | HwAuthToken = b"") -> TaResult:
         raise NotImplementedError(
             "CMD_FPCORE_ENROLL (1000,3 len=256, +48 group_id, +53 hw_auth_token_t[69]) "
             "is disabled: no enrollment or template creation/persistence"
@@ -645,10 +724,53 @@ class GoodixG7Hal:
             "CMD_FPCORE_SAVE_TEMPLATES (1000,9 len=184) is disabled: template persistence is disabled"
         )
 
-    def fpcore_set_hmac_key(self, hmac_key: bytes) -> TaResult:
-        raise NotImplementedError(
-            "CMD_FPCORE_SET_HMAC_KEY (1000,10 len=432, +48 key[256]) requires keymaster HAL provisioning"
-        )
+    def fpcore_set_hmac_key(self, hmac_key_blob: bytes | bytearray | None = None) -> TaResult:
+        """Provision Keymaster HMAC key into goodixfp (1000, 10, len=432, +48 key[256]).
+
+        If ``hmac_key_blob`` is None, fetches the QSEE-encapsulated inter-app key
+        blob from ``keymaster64`` command ``(517, 2)`` over ``/dev/tee0`` and
+        forwards the 256-byte response untouched at payload offset +48.
+        """
+        owned_blob: bytearray | None = None
+        if hmac_key_blob is None:
+            _ret, _orig, _st, _off, _klen, owned_blob = fetch_goodixfp_hmac_key_blob()
+            blob_bytes = bytes(owned_blob)
+        else:
+            if len(hmac_key_blob) > KM_HMAC_KEY_RSP_SIZE:
+                raise ValueError(
+                    f"HMAC key blob length {len(hmac_key_blob)} exceeds {KM_HMAC_KEY_RSP_SIZE}"
+                )
+            blob_bytes = bytes(hmac_key_blob)
+        try:
+            return self.invoke(
+                TARGET_FPCORE,
+                CMD_FPCORE_SET_HMAC_KEY,
+                432,
+                fields={48: blob_bytes},
+            )
+        finally:
+            if owned_blob is not None:
+                for idx in range(len(owned_blob)):
+                    owned_blob[idx] = 0
+            if self._pay_mm is not None:
+                self._pay_mm[:432] = b"\x00" * 432
+
+    def provision_hmac_key(self) -> KeymasterProvisionResult:
+        """Fetch encapsulated HMAC key from keymaster64 (517, 2) and send 1000, 10."""
+        km_ret, km_orig, km_status, key_off, encap_len, blob = fetch_goodixfp_hmac_key_blob()
+        try:
+            ta_res = self.fpcore_set_hmac_key(blob)
+            return KeymasterProvisionResult(
+                km_ret=km_ret,
+                km_orig=km_orig,
+                km_status=km_status,
+                key_offset=key_off,
+                encap_key_len=encap_len,
+                ta_res=ta_res,
+            )
+        finally:
+            for idx in range(len(blob)):
+                blob[idx] = 0
 
     def fpcore_screen_state(self, state: int = 1, notify_flag: int = 0) -> TaResult:
         return self.invoke(
@@ -696,10 +818,18 @@ class GoodixG7Hal:
         lockout_ms = struct.unpack_from("<Q", res.raw, 64)[0]
         return res, lockout_ms
 
-    def fpcore_reset_lockout(self, hat_bytes: bytes = b"") -> TaResult:
-        raise NotImplementedError(
-            "CMD_FPCORE_RESET_LOCKOUT (1000,18 len=248, +48 hw_auth_token_t[69]) "
-            "requires a keymaster-signed HAT token"
+    def fpcore_reset_lockout(self, hat: HwAuthToken | bytes) -> TaResult:
+        """Invoke CMD_FPCORE_RESET_LOCKOUT (1000, 18, len=248, +48 hw_auth_token_t[69])."""
+        hat_bytes = hat.pack() if isinstance(hat, HwAuthToken) else bytes(hat)
+        if len(hat_bytes) != HW_AUTH_TOKEN_SIZE:
+            raise ValueError(
+                f"CMD_FPCORE_RESET_LOCKOUT requires {HW_AUTH_TOKEN_SIZE}-byte hw_auth_token_t, got {len(hat_bytes)}"
+            )
+        return self.invoke(
+            TARGET_FPCORE,
+            CMD_FPCORE_RESET_LOCKOUT,
+            248,
+            fields={48: hat_bytes},
         )
 
     # --- High-level HAL entry points ---
@@ -862,6 +992,267 @@ class GoodixG7Hal:
         )
 
 
+def _cbor_head(major: int, val: int) -> bytes:
+    """Encode a CBOR major-type header."""
+    prefix = major << 5
+    if val < 24:
+        return bytes([prefix | val])
+    if val < 256:
+        return bytes([prefix | 24, val])
+    if val < 65536:
+        return struct.pack(">BH", prefix | 25, val)
+    if val < (1 << 32):
+        return struct.pack(">BI", prefix | 26, val)
+    return struct.pack(">BQ", prefix | 27, val)
+
+
+def _cbor_encode_int_map(items: list[tuple[int, int | bytes | bytearray]]) -> bytes:
+    """Encode a deterministic integer-keyed CBOR map (uint/nint/bstr values)."""
+    out = bytearray(_cbor_head(5, len(items)))
+    for key, val in items:
+        out += _cbor_head(0, key)
+        if isinstance(val, int):
+            out += _cbor_head(0, val) if val >= 0 else _cbor_head(1, -1 - val)
+        elif isinstance(val, (bytes, bytearray)):
+            out += _cbor_head(2, len(val)) + val
+        else:
+            raise TypeError(f"unsupported CBOR value type: {type(val).__name__}")
+    return bytes(out)
+
+
+def _cbor_decode(buf: bytes, pos: int = 0) -> tuple[object, int]:
+    """Decode a minimal CBOR object (int, bstr, map, simple bool/null)."""
+    if pos >= len(buf):
+        raise ValueError("unexpected end of CBOR buffer")
+    initial = buf[pos]
+    pos += 1
+    major = initial >> 5
+    add = initial & 0x1F
+    if add < 24:
+        val = add
+    elif add == 24:
+        val = buf[pos]
+        pos += 1
+    elif add == 25:
+        val = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+    elif add == 26:
+        val = struct.unpack_from(">I", buf, pos)[0]
+        pos += 4
+    elif add == 27:
+        val = struct.unpack_from(">Q", buf, pos)[0]
+        pos += 8
+    else:
+        raise ValueError(f"unsupported CBOR additional info {add}")
+
+    if major == 0:
+        return val, pos
+    if major == 1:
+        return -1 - val, pos
+    if major == 2:
+        if pos + val > len(buf):
+            raise ValueError("truncated CBOR bstr")
+        return buf[pos : pos + val], pos + val
+    if major == 5:
+        out: dict[object, object] = {}
+        for _ in range(val):
+            k, pos = _cbor_decode(buf, pos)
+            v, pos = _cbor_decode(buf, pos)
+            out[k] = v
+        return out, pos
+    if major == 7:
+        if add == 20:
+            return False, pos
+        if add == 21:
+            return True, pos
+        return None, pos
+    raise ValueError(f"unsupported CBOR major type {major}")
+
+
+def keymaster_invoke(req_bytes: bytes, rsp_len: int = KM_HMAC_KEY_RSP_SIZE) -> tuple[int, int, bytes]:
+    """Invoke a command on the QSEE ``keymaster64`` TA over ``/dev/tee0``.
+
+    Caller is responsible for scrubbing sensitive response bytes after use.
+    """
+    tee_fd = os.open("/dev/tee0", os.O_RDWR)
+    sess: int | None = None
+    handles: list[tuple[int, mmap.mmap]] = []
+    try:
+        app_fd, app_id, app_mm = tee_shm_alloc(tee_fd, 4096)
+        handles.append((app_fd, app_mm))
+        app_mm[: len(KEYMASTER_TA_NAME)] = KEYMASTER_TA_NAME
+        sess, open_ret, open_orig = tee_open_session(tee_fd, app_id, KEYMASTER_TA_NAME)
+        if open_ret != 0 or sess == 0:
+            raise RuntimeError(
+                f"keymaster64 open_session failed: ret={open_ret:#x} orig={open_orig}"
+            )
+
+        req_len = len(req_bytes)
+        req_fd, req_id, req_mm = tee_shm_alloc(tee_fd, max(4096, req_len))
+        handles.append((req_fd, req_mm))
+        rsp_fd, rsp_id, rsp_mm = tee_shm_alloc(tee_fd, max(4096, rsp_len))
+        handles.append((rsp_fd, rsp_mm))
+
+        req_mm[:req_len] = req_bytes
+        rsp_mm[:rsp_len] = b"\x00" * rsp_len
+
+        arg = bytearray(24 + 2 * 32)
+        struct.pack_into("<IIIIII", arg, 0, 0, sess, 0, 0, 0, 2)
+        struct.pack_into("<QQQQ", arg, 24, TEE_ATTR_MEMREF_INPUT, 0, req_len, req_id)
+        struct.pack_into("<QQQQ", arg, 24 + 32, TEE_ATTR_MEMREF_OUTPUT, 0, rsp_len, rsp_id)
+        arg_buf = (ctypes.c_char * len(arg)).from_buffer(arg)
+        buf_data = bytearray(struct.pack("<QQ", ctypes.addressof(arg_buf), len(arg)))
+        fcntl.ioctl(tee_fd, TEE_IOC_INVOKE, buf_data)
+        _fn, _s, _cid, ret, orig, _np = struct.unpack_from("<IIIIII", arg, 0)
+        out = bytes(rsp_mm[:rsp_len])
+        req_mm[:req_len] = b"\x00" * req_len
+        rsp_mm[:rsp_len] = b"\x00" * rsp_len
+        return ret, orig, out
+    finally:
+        if sess is not None and sess != 0:
+            try:
+                fcntl.ioctl(tee_fd, TEE_IOC_CLOSE_SESSION, struct.pack("<I", sess))
+            except OSError:
+                pass
+        for sfd, mm in reversed(handles):
+            try:
+                mm.close()
+            except Exception:
+                pass
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        os.close(tee_fd)
+
+
+def fetch_goodixfp_hmac_key_blob() -> tuple[int, int, int, int, int, bytearray]:
+    """Fetch the QSEE-encapsulated HMAC session key from ``keymaster64`` (517, 2).
+
+    ``goodixfp`` must already be loaded via ``/dev/teepriv0``; otherwise
+    ``qsee_encapsulate_inter_app_message("goodixfp", ...)`` returns
+    ``status=0xff000ffc``. The returned 256-byte buffer holds opaque inter-app
+    ciphertext (never raw key material) formatted for ``CMD_FPCORE_SET_HMAC_KEY``.
+    """
+    req = struct.pack("<II", KM_CMD_GET_AUTH_TOKEN_KEY, KM_AUTH_TYPE_FINGERPRINT)
+    ret, orig, rsp = keymaster_invoke(req, rsp_len=KM_HMAC_KEY_RSP_SIZE)
+    if ret != 0:
+        raise RuntimeError(f"keymaster64 (517, 2) TEE invoke failed: ret={ret:#x} orig={orig}")
+    km_status, key_off, encap_len = struct.unpack_from("<III", rsp, 0)
+    if km_status != 0:
+        raise RuntimeError(
+            f"keymaster64 (517, 2) returned status={km_status:#x} off={key_off} len={encap_len} "
+            "(ensure goodixfp TA is loaded first)"
+        )
+    if key_off < 12 or encap_len == 0 or key_off + encap_len > KM_HMAC_KEY_RSP_SIZE:
+        raise RuntimeError(
+            f"keymaster64 (517, 2) invalid encapsulated blob header: off={key_off} len={encap_len}"
+        )
+    return ret, orig, km_status, key_off, encap_len, bytearray(rsp)
+
+
+def issue_hw_auth_token_via_keymaster(
+    uid: int = 0,
+    password: bytes = b"",
+    challenge: int = 0,
+) -> HwAuthToken:
+    """Attempt to mint a signed ``hw_auth_token_t`` via ``keymaster64`` GK commands.
+
+    On stock ``mb009`` (``keymaster_a``), standalone Gatekeeper TAs do not exist;
+    instead Gatekeeper runs inside ``keymaster64`` (``0x21001`` GK_ENROLL_TEE /
+    ``0x21002`` GK_VERIFY_TEE) and calls ``gk_storage_init()`` over RPMB/SFS.
+    Without an active Linux RPMB/storage listener (and to avoid persistent
+    Gatekeeper state mutations), ``0x21001`` returns ``status=-30 (0xffffffe2)``.
+    """
+    enroll_req = struct.pack("<I", KM_CMD_GK_ENROLL_TEE) + _cbor_encode_int_map(
+        [(3, uid), (8, password)]
+    )
+    e_ret, e_orig, e_rsp = keymaster_invoke(enroll_req, rsp_len=4096)
+    e_status, e_clen = struct.unpack_from("<iI", e_rsp, 0)
+    if e_ret != 0 or e_status != 0:
+        raise RuntimeError(
+            f"keymaster64 GK_ENROLL_TEE (0x{KM_CMD_GK_ENROLL_TEE:x}) failed: "
+            f"ret={e_ret:#x} orig={e_orig} status={e_status} ({e_status & 0xffffffff:#x}); "
+            "gk_storage_init requires active RPMB/SFS storage listener"
+        )
+    dec_e, _ = _cbor_decode(e_rsp[8 : 8 + e_clen])
+    if not isinstance(dec_e, dict) or not isinstance(dec_e.get(6), bytes):
+        raise RuntimeError("keymaster64 GK_ENROLL_TEE response missing handle")
+    handle = dec_e[6]
+
+    verify_req = struct.pack("<I", KM_CMD_GK_VERIFY_TEE) + _cbor_encode_int_map(
+        [(3, uid), (4, challenge), (6, handle), (9, password)]
+    )
+    v_ret, v_orig, v_rsp = keymaster_invoke(verify_req, rsp_len=4096)
+    v_status, v_clen = struct.unpack_from("<iI", v_rsp, 0)
+    if v_ret != 0 or v_status != 0:
+        raise RuntimeError(
+            f"keymaster64 GK_VERIFY_TEE (0x{KM_CMD_GK_VERIFY_TEE:x}) failed: "
+            f"ret={v_ret:#x} orig={v_orig} status={v_status} ({v_status & 0xffffffff:#x})"
+        )
+    dec_v, _ = _cbor_decode(v_rsp[8 : 8 + v_clen])
+    if not isinstance(dec_v, dict):
+        raise RuntimeError("invalid GK_VERIFY_TEE CBOR response")
+    hmac_bytes = dec_v.get(16)
+    if not isinstance(hmac_bytes, bytes) or len(hmac_bytes) != 32:
+        raise RuntimeError("GK_VERIFY_TEE response missing 32-byte HAT HMAC")
+    return HwAuthToken(
+        version=0,
+        challenge=int(dec_v[4]),  # type: ignore[arg-type]
+        user_id=int(dec_v[12]),  # type: ignore[arg-type]
+        authenticator_id=int(dec_v[13]),  # type: ignore[arg-type]
+        authenticator_type=int(dec_v[14]),  # type: ignore[arg-type]
+        timestamp_ms=int(dec_v[15]),  # type: ignore[arg-type]
+        hmac_digest=hmac_bytes,
+    )
+
+
+def issue_hw_auth_token(
+    challenge: int = 0,
+    user_id: int = 0,
+    authenticator_id: int = 0,
+    authenticator_type: int = KM_AUTH_TYPE_FINGERPRINT,
+    timestamp_ms: int | None = None,
+    *,
+    raw_hmac_key: bytes | None = None,
+    via_keymaster: bool = False,
+    gk_uid: int = 0,
+    gk_password: bytes = b"",
+) -> HwAuthToken:
+    """Construct and sign a 69-byte ``hw_auth_token_t``.
+
+    Keymaster TA ``(517, 2)`` only yields an inter-app ciphertext decryptable
+    inside ``goodixfp``, so REE userspace cannot compute a production Keymaster
+    HMAC unless provided ``raw_hmac_key`` (for test fixtures) or calling a TEE
+    Keymaster/Gatekeeper signer (``via_keymaster=True``).
+    """
+    if timestamp_ms is None:
+        timestamp_ms = int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000)
+    token = HwAuthToken(
+        version=0,
+        challenge=challenge,
+        user_id=user_id,
+        authenticator_id=authenticator_id,
+        authenticator_type=authenticator_type,
+        timestamp_ms=timestamp_ms,
+    )
+    if raw_hmac_key is not None:
+        digest = hmac.new(raw_hmac_key, token.payload_to_sign(), hashlib.sha256).digest()
+        token.hmac_digest = digest
+        return token
+    if via_keymaster:
+        return issue_hw_auth_token_via_keymaster(
+            uid=gk_uid,
+            password=gk_password,
+            challenge=challenge,
+        )
+    raise NotImplementedError(
+        "No REE Keymaster HAT signer available: keymaster64 (517, 2) returns an "
+        "opaque inter-app ciphertext for goodixfp (cannot extract raw HMAC key to REE), "
+        "and keymaster64 GK_ENROLL_TEE/GK_VERIFY_TEE require RPMB/SFS storage"
+    )
+
+
 def _print_init(init_info: dict[str, object], hal: GoodixG7Hal) -> None:
     print(f"HW_INIT: proto={hal.hw_proto} netlink_rx={hal.init_netlink_rx}")
     for key in (
@@ -934,12 +1325,45 @@ def main() -> int:
         action="store_true",
         help="Call CMD_FPCORE_AUTHENTICATE_END (updates auth_att.so lockout state)",
     )
+    sub.add_parser(
+        "set-hmac-key",
+        help="Run init, fetch keymaster64 (517, 2) blob, and provision goodixfp (1000, 10)",
+    )
+    p_rl = sub.add_parser(
+        "reset-lockout",
+        help="Run init + set-hmac-key + CMD_FPCORE_RESET_LOCKOUT (1000, 18) probe",
+    )
+    p_rl.add_argument(
+        "--try-keymaster-gk",
+        action="store_true",
+        help="Attempt HAT mint via keymaster64 GK_ENROLL_TEE/GK_VERIFY_TEE (read-only failure probe)",
+    )
+    p_rl.add_argument(
+        "--allow-unsigned-probe",
+        action="store_true",
+        help="Send a zeroed 69B HAT when no Keymaster signer is available (tests gf_config[28] gate only)",
+    )
+    sub.add_parser(
+        "issue-hat",
+        help="Probe Keymaster Gatekeeper HAT minting path from REE (no key material printed)",
+    )
     sub.add_parser("enroll", help="Honest stub (refuses enrollment/template creation)")
 
     args = parser.parse_args()
     if args.cmd == "enroll":
         print("enroll: NotImplementedError: no enrollment, no template creation or persistence")
         return 2
+    if args.cmd == "issue-hat":
+        try:
+            hat = issue_hw_auth_token(challenge=0, via_keymaster=True)
+            print(
+                f"issue_hat: version={hat.version} auth_type={hat.authenticator_type:#x} "
+                f"timestamp_ms={hat.timestamp_ms} hat_len={len(hat.pack())}"
+            )
+            return 0
+        except (NotImplementedError, RuntimeError) as exc:
+            print(f"issue_hat: {exc}")
+            return 1
 
     with GoodixG7Hal(
         listener_root=args.listener_root,
@@ -990,6 +1414,35 @@ def main() -> int:
                 print(auth.cancel_res.format("fpcore_cancel"))
             if auth.auth_end_res is not None:
                 print(auth.auth_end_res.format("fpcore_authenticate_end"))
+
+        elif args.cmd == "set-hmac-key":
+            prov = hal.provision_hmac_key()
+            print(
+                f"  km_get_auth_token_key(517,2): ret={prov.km_ret:#x} orig={prov.km_orig} "
+                f"status={prov.km_status:#x} off={prov.key_offset} len={prov.encap_key_len}"
+            )
+            print(prov.ta_res.format("fpcore_set_hmac_key"))
+
+        elif args.cmd == "reset-lockout":
+            prov = hal.provision_hmac_key()
+            print(
+                f"  km_get_auth_token_key(517,2): ret={prov.km_ret:#x} orig={prov.km_orig} "
+                f"status={prov.km_status:#x} off={prov.key_offset} len={prov.encap_key_len}"
+            )
+            print(prov.ta_res.format("fpcore_set_hmac_key"))
+            chal = int(init_info["challenge"])  # type: ignore[arg-type]
+            try:
+                hat = issue_hw_auth_token(
+                    challenge=chal,
+                    via_keymaster=args.try_keymaster_gk,
+                )
+            except (NotImplementedError, RuntimeError) as exc:
+                print(f"  issue_hw_auth_token: {exc}")
+                if not args.allow_unsigned_probe:
+                    return 1
+                hat = HwAuthToken(challenge=chal)
+            rl_res = hal.fpcore_reset_lockout(hat)
+            print(rl_res.format("fpcore_reset_lockout"))
 
         if args.verbose_listener:
             print("--- listener log ---")

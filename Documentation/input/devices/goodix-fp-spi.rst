@@ -160,3 +160,31 @@ Probed read-only with ``tools/goodix_g7_hal.py`` on ``mb009``
 init/group/enumerate/capture steps all return ``errno=0 (GF_SUCCESS)``, and
 ``algo_authenticate`` (``1001,2``) returns ``errno=1004 (GF_ERROR_BAD_PARAMS)``
 from ``algo_do_authenticate`` when the TZ finger list is empty.
+
+Keymaster HMAC Key Provisioning and ``hw_auth_token_t``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``keymaster64`` (``keymaster_a`` ELF64) command ``517`` (``0x205``,
+``GET_AUTH_TOKEN_KEY``) with ``auth_type=2`` (``HW_AUTH_FINGERPRINT``) is
+directly reachable from REE userspace over ``/dev/tee0`` provided ``goodixfp``
+is already loaded over ``/dev/teepriv0`` (otherwise ``keymaster64`` returns
+``status=0xff000ffc``). ``keymaster64`` resolves ``fpta_name="goodixfp"``,
+retrieves the 32-byte HMAC session key inside TZ, and wraps it with
+``qsee_encapsulate_inter_app_message("goodixfp", ...)`` into a 256-byte
+response (``+0 u32 status=0``, ``+4 u32 offset=12``, ``+8 u32 len=152``,
+opaque inter-app ciphertext). ``tools/goodix_g7_hal.py set-hmac-key`` forwards
+those 256 bytes untouched into ``CMD_FPCORE_SET_HMAC_KEY`` (``1000,10``, 432B,
+offset ``+48``), where ``goodixfp`` runs ``qsee_decapsulate_inter_app_message``
+and keeps the key strictly in TZ RAM (both steps return ``GF_SUCCESS`` on
+``mb009``).
+
+Because REE never receives plaintext HMAC key material from ``(517, 2)``,
+production ``hw_auth_token_t`` (69B: ``<BQQQ`` version/challenge/user_id/auth_id,
+``>IQ`` BE auth_type/timestamp_ms, ``hmac[32]`` over bytes ``[0:37]``) signatures
+must come from a TZ Keymaster key holder. Standalone Gatekeeper TAs do not
+exist on ``mb009``; Gatekeeper resides inside ``keymaster64`` (``0x21001``
+``GK_ENROLL_TEE`` / ``0x21002`` ``GK_VERIFY_TEE`` CBOR), which fails with
+``status=-30 (0xffffffe2)`` on ``mb009`` from ``gk_storage_init`` without an
+active Linux RPMB/SFS storage listener. On clean/non-locked config
+(``gf_config[28] == 0``), ``goodixfp`` skips ``fpcore_validate_auth_token``
+during ``CMD_FPCORE_RESET_LOCKOUT`` (``1000,18`` -> ``GF_SUCCESS``).
