@@ -4,6 +4,7 @@
 #ifndef _A6XX_GMU_H_
 #define _A6XX_GMU_H_
 
+#include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
@@ -116,6 +117,7 @@ struct a6xx_gmu {
 	bool initialized;
 	bool hung;
 	bool legacy; /* a618 or a630 */
+	atomic_t inject_oob_fault;
 
 	/* For power domain callback */
 	struct notifier_block pd_nb;

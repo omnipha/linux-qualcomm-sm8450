@@ -9,7 +9,10 @@
 #include "a6xx_gpu.h"
 #include "a6xx_gmu.xml.h"
 
+#include <drm/drm_file.h>
+
 #include <linux/bitfield.h>
+#include <linux/debugfs.h>
 #include <linux/devfreq.h>
 #include <linux/pm_domain.h>
 #include <linux/soc/qcom/llcc-qcom.h>
@@ -2792,6 +2795,76 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	return gpu;
 }
 
+#ifdef CONFIG_DEBUG_FS
+static atomic_t a6xx_gmu_oob_fault_fired = ATOMIC_INIT(0);
+
+static int a6xx_gmu_oob_fault_get(void *data, u64 *val)
+{
+	*val = atomic_read(&a6xx_gmu_oob_fault_fired);
+	return 0;
+}
+
+static int a6xx_gmu_oob_fault_set(void *data, u64 val)
+{
+	struct msm_gpu *gpu = data;
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	if (val != 1)
+		return -EINVAL;
+
+	if (adreno_has_gmu_wrapper(adreno_gpu) || adreno_has_rgmu(adreno_gpu))
+		return -ENODEV;
+
+	if (atomic_cmpxchg(&a6xx_gmu_oob_fault_fired, 0, 1) != 0)
+		return -EBUSY;
+
+	mutex_lock(&gpu->lock);
+	wait_event_timeout(gpu->retire_event,
+			   READ_ONCE(gpu->active_submits) == 0,
+			   msecs_to_jiffies(1000));
+
+	ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(&gpu->pdev->dev);
+		mutex_unlock(&gpu->lock);
+		return ret;
+	}
+
+	gpu->needs_hw_init = true;
+	reinit_completion(&adreno_gpu->fault_coredump_done);
+	atomic_set(&a6xx_gpu->gmu.inject_oob_fault, 1);
+	gpu->funcs->recover(gpu);
+	complete_all(&adreno_gpu->fault_coredump_done);
+
+	pm_runtime_mark_last_busy(&gpu->pdev->dev);
+	pm_runtime_put_autosuspend(&gpu->pdev->dev);
+	mutex_unlock(&gpu->lock);
+
+	return 0;
+}
+
+DEFINE_DEBUGFS_ATTRIBUTE(a6xx_gmu_oob_fault_fops,
+			 a6xx_gmu_oob_fault_get, a6xx_gmu_oob_fault_set,
+			 "%llu\n");
+
+static void a6xx_debugfs_init(struct msm_gpu *gpu, struct drm_minor *minor)
+{
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+
+	if (!minor || adreno_has_gmu_wrapper(adreno_gpu) ||
+	    adreno_has_rgmu(adreno_gpu))
+		return;
+
+	debugfs_create_file("gmu_oob_fault", 0600, minor->debugfs_root, gpu,
+			    &a6xx_gmu_oob_fault_fops);
+}
+#endif
+
 const struct adreno_gpu_funcs a6xx_gpu_funcs = {
 	.base = {
 		.get_param = adreno_get_param,
@@ -2821,6 +2894,9 @@ const struct adreno_gpu_funcs a6xx_gpu_funcs = {
 		.progress = a6xx_progress,
 		.sysprof_setup = a6xx_gmu_sysprof_setup,
 		.perfcntr_configure = a6xx_perfcntr_configure,
+#ifdef CONFIG_DEBUG_FS
+		.debugfs_init = a6xx_debugfs_init,
+#endif
 	},
 	.init = a6xx_gpu_init,
 	.get_timestamp = a6xx_gmu_get_timestamp,
@@ -2892,6 +2968,9 @@ const struct adreno_gpu_funcs a7xx_gpu_funcs = {
 		.progress = a6xx_progress,
 		.sysprof_setup = a6xx_gmu_sysprof_setup,
 		.perfcntr_configure = a6xx_perfcntr_configure,
+#ifdef CONFIG_DEBUG_FS
+		.debugfs_init = a6xx_debugfs_init,
+#endif
 	},
 	.init = a6xx_gpu_init,
 	.get_timestamp = a6xx_gmu_get_timestamp,

@@ -397,6 +397,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	int ret;
 	u32 val;
 	int request, ack;
+	bool inject_timeout;
 
 	WARN_ON_ONCE(!mutex_is_locked(&gmu->lock));
 
@@ -421,13 +422,16 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 		}
 	}
 
+	inject_timeout = atomic_cmpxchg(&gmu->inject_oob_fault, 1, 0) == 1;
+
 	/* Trigger the equested OOB operation */
-	gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, 1 << request);
+	if (!inject_timeout)
+		gmu_write(gmu, REG_A6XX_GMU_HOST2GMU_INTR_SET, 1 << request);
 
 	do {
 		/* Wait for the acknowledge interrupt */
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
-			val & (1 << ack), 100, 10000);
+			!inject_timeout && (val & (1 << ack)), 100, 10000);
 
 		if (!ret)
 			break;
