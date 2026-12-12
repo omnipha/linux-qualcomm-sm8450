@@ -5,6 +5,7 @@
 #define __A6XX_GPU_H__
 
 
+#include <linux/completion.h>
 #include "adreno_gpu.h"
 #include "a6xx_enums.xml.h"
 #include "a7xx_enums.xml.h"
@@ -277,6 +278,25 @@ bool a6xx_gmu_isidle(struct a6xx_gmu *gmu);
 
 int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
 void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
+
+/*
+ * Wait for a concurrent SMMU fault coredump before retrying a GMU/HFI poll.
+ * During recovery (a6xx_gpu->hung), recover_worker already holds gpu->lock,
+ * so an SMMU fault handler blocked on gpu->lock cannot complete
+ * fault_coredump_done; bound the wait to avoid an ABBA hung-task deadlock.
+ */
+static inline bool a6xx_wait_for_coredump_done(struct a6xx_gpu *a6xx_gpu)
+{
+	if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+		return false;
+
+	if (a6xx_gpu->hung)
+		return !!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+						     ADRENO_IDLE_TIMEOUT);
+
+	wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+	return true;
+}
 
 int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
 int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
