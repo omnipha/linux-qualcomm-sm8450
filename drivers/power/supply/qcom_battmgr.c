@@ -15,6 +15,7 @@
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/thermal.h>
 #include <linux/math.h>
 #include <linux/units.h>
 
@@ -318,10 +319,12 @@ struct qcom_battmgr {
 
 	enum qcom_battmgr_variant variant;
 
+	struct power_supply_desc bat_psy_desc;
 	struct power_supply *ac_psy;
 	struct power_supply *bat_psy;
 	struct power_supply *usb_psy;
 	struct power_supply *wls_psy;
+	struct thermal_zone_device *bat_tzd;
 
 	enum qcom_battmgr_unit unit;
 
@@ -1768,6 +1771,81 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 		qcom_battmgr_sm8350_callback(battmgr, data, len);
 }
 
+#ifdef CONFIG_THERMAL
+static int qcom_battmgr_read_temp(struct thermal_zone_device *tzd, int *temp)
+{
+	struct qcom_battmgr *battmgr = thermal_zone_device_priv(tzd);
+	union power_supply_propval val;
+	int ret;
+
+	ret = power_supply_get_property(battmgr->bat_psy,
+					POWER_SUPPLY_PROP_TEMP, &val);
+	if (ret)
+		return ret;
+
+	/* Convert tenths of degree Celsius to millidegree Celsius. */
+	*temp = val.intval * 100;
+
+	return 0;
+}
+
+static const struct thermal_zone_device_ops qcom_battmgr_tzd_ops = {
+	.get_temp = qcom_battmgr_read_temp,
+};
+
+static void qcom_battmgr_register_thermal(struct qcom_battmgr *battmgr)
+{
+	struct thermal_zone_params tzp = {
+		.no_hwmon = IS_ENABLED(CONFIG_POWER_SUPPLY_HWMON),
+	};
+	struct thermal_zone_device *tzd;
+	int ret;
+
+	if (battmgr->bat_tzd)
+		return;
+
+	tzd = thermal_tripless_zone_device_register(battmgr->bat_psy->desc->name,
+						    battmgr,
+						    &qcom_battmgr_tzd_ops,
+						    &tzp);
+	if (IS_ERR(tzd)) {
+		dev_warn(battmgr->dev,
+			 "failed to register battery thermal zone: %ld\n",
+			 PTR_ERR(tzd));
+		return;
+	}
+
+	ret = thermal_zone_device_enable(tzd);
+	if (ret) {
+		dev_warn(battmgr->dev,
+			 "failed to enable battery thermal zone: %d\n", ret);
+		thermal_zone_device_unregister(tzd);
+		return;
+	}
+
+	battmgr->bat_tzd = tzd;
+}
+
+static void qcom_battmgr_unregister_thermal(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	if (!battmgr->bat_tzd)
+		return;
+
+	thermal_zone_device_unregister(battmgr->bat_tzd);
+	battmgr->bat_tzd = NULL;
+}
+#else
+static void qcom_battmgr_register_thermal(struct qcom_battmgr *battmgr)
+{
+}
+
+static void qcom_battmgr_unregister_thermal(void *data)
+{
+}
+#endif
+
 static void qcom_battmgr_enable_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
@@ -1779,8 +1857,12 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	int ret;
 
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
-	if (ret)
+	if (ret) {
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+		return;
+	}
+
+	qcom_battmgr_register_thermal(battmgr);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -1855,18 +1937,30 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (IS_ERR(battmgr->usbin_v_chan))
 		return PTR_ERR(battmgr->usbin_v_chan);
 
+	if (battmgr->variant == QCOM_BATTMGR_X1E80100)
+		psy_desc = &x1e80100_bat_psy_desc;
+	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP)
+		psy_desc = &sc8280xp_bat_psy_desc;
+	else if (battmgr->variant == QCOM_BATTMGR_SM8550)
+		psy_desc = &sm8550_bat_psy_desc;
+	else
+		psy_desc = &sm8350_bat_psy_desc;
+
+	/*
+	 * Defer thermal zone registration until the pmic_glink charger service
+	 * comes online so thermal_core does not poll and disable an offline zone
+	 * while ADSP stays deferred.
+	 */
+	battmgr->bat_psy_desc = *psy_desc;
+	battmgr->bat_psy_desc.no_thermal = true;
+
+	battmgr->bat_psy = devm_power_supply_register(dev, &battmgr->bat_psy_desc, &psy_cfg);
+	if (IS_ERR(battmgr->bat_psy))
+		return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
+				     "failed to register battery power supply\n");
+
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 	    battmgr->variant == QCOM_BATTMGR_X1E80100) {
-		if (battmgr->variant == QCOM_BATTMGR_X1E80100)
-			psy_desc = &x1e80100_bat_psy_desc;
-		else
-			psy_desc = &sc8280xp_bat_psy_desc;
-
-		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
-		if (IS_ERR(battmgr->bat_psy))
-			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
-					     "failed to register battery power supply\n");
-
 		battmgr->ac_psy = devm_power_supply_register(dev, &sc8280xp_ac_psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->ac_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->ac_psy),
@@ -1882,16 +1976,6 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	} else {
-		if (battmgr->variant == QCOM_BATTMGR_SM8550)
-			psy_desc = &sm8550_bat_psy_desc;
-		else
-			psy_desc = &sm8350_bat_psy_desc;
-
-		battmgr->bat_psy = devm_power_supply_register(dev, psy_desc, &psy_cfg);
-		if (IS_ERR(battmgr->bat_psy))
-			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
-					     "failed to register battery power supply\n");
-
 		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->usb_psy),
@@ -1902,6 +1986,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	}
+
+	ret = devm_add_action_or_reset(dev, qcom_battmgr_unregister_thermal,
+				       battmgr);
+	if (ret)
+		return ret;
 
 	ret = devm_work_autocancel(dev, &battmgr->enable_work,
 				   qcom_battmgr_enable_worker);
