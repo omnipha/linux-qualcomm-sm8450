@@ -590,9 +590,9 @@ log_msg() {
 
 log_msg "initramfs: mounted /proc /sys /dev /dev/pts"
 
-# Use PSCI SYSTEM_RESET2 warm reset so ramoops DRAM survives across reboots.
+# Default to PSCI SYSTEM_RESET cold reset; warm SYSTEM_RESET2 is forbidden until proven safe.
 if [ -w /sys/kernel/reboot/mode ]; then
-	echo warm > /sys/kernel/reboot/mode 2>/dev/null || true
+	echo cold > /sys/kernel/reboot/mode 2>/dev/null || true
 fi
 
 # Preserve any persistent pstore crash/console logs before gadget setup.

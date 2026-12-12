@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
 #
-# Early-boot pstore/ramoops archival and warm-reboot setup for realme GT 2 Pro
+# Early-boot pstore/ramoops archival and cold-reboot setup for realme GT 2 Pro
 # (SM8450 / mb009). Runs before systemd-pstore.service (which unlinks pstore
 # entries after moving them to /var/lib/systemd/pstore/) so every captured
 # ramoops log is preserved with history in /var/lib/pstore-archive/.
@@ -13,10 +13,9 @@ PSTORE_DIR="/sys/fs/pstore"
 ARCHIVE_BASE="/var/lib/pstore-archive"
 MAX_KEEP=50
 
-# Ensure PSCI SYSTEM_RESET2 warm reset is used across reboots/panics so DRAM at
-# 0xe8000000 remains in self-refresh rather than decaying under cold reset.
+# Keep PSCI SYSTEM_RESET cold reset default; warm SYSTEM_RESET2 is forbidden until proven safe.
 if [ -w /sys/kernel/reboot/mode ]; then
-	printf 'warm\n' > /sys/kernel/reboot/mode 2>/dev/null || true
+	printf 'cold\n' > /sys/kernel/reboot/mode 2>/dev/null || true
 fi
 
 if [ ! -d "${PSTORE_DIR}" ]; then
