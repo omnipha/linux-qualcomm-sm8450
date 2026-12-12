@@ -563,7 +563,7 @@ static int qcom_battmgr_read_iio_channel(struct iio_channel *chan, int *val)
 static void qcom_battmgr_log_unavailable(struct qcom_battmgr *battmgr)
 {
 	dev_info_once(battmgr->dev,
-		      "pmic_glink charger service offline; using VADC fallback estimate for voltage/capacity/status and returning -ENODATA for firmware-backed properties\n");
+		      "pmic_glink charger service offline; using VADC fallback estimate for voltage/capacity (status Not charging on USB-in without ibat) and returning -ENODATA for firmware-backed properties\n");
 }
 
 static int qcom_battmgr_vbat_to_capacity(int uv)
@@ -654,7 +654,7 @@ static int qcom_battmgr_bat_fallback_get(struct qcom_battmgr *battmgr,
 		else if (usbin_uv >= BATTMGR_USBIN_ONLINE_MIN_UV)
 			val->intval = uv >= BATTMGR_VBAT_FULL_EST_UV ?
 				      POWER_SUPPLY_STATUS_FULL :
-				      POWER_SUPPLY_STATUS_CHARGING;
+				      POWER_SUPPLY_STATUS_NOT_CHARGING;
 		else
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 		return 0;
