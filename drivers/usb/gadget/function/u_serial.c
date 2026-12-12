@@ -815,8 +815,16 @@ static ssize_t gs_write(struct tty_struct *tty, const u8 *buf, size_t count)
 			port->port_num, tty, count);
 
 	spin_lock_irqsave(&port->port_lock, flags);
-	if (count)
-		count = kfifo_in(&port->port_write_buf, buf, count);
+	if (count) {
+		size_t written = 0;
+
+		if (kfifo_initialized(&port->port_write_buf))
+			written = kfifo_in(&port->port_write_buf, buf, count);
+		/* Do not stall TTY writers when no USB host is attached. */
+		if (!port->port_usb)
+			written = count;
+		count = written;
+	}
 
 	if (port->suspended) {
 		spin_unlock_irqrestore(&port->port_lock, flags);
@@ -846,7 +854,10 @@ static int gs_put_char(struct tty_struct *tty, u8 ch)
 		port->port_num, tty, ch, __builtin_return_address(0));
 
 	spin_lock_irqsave(&port->port_lock, flags);
-	status = kfifo_put(&port->port_write_buf, ch);
+	status = kfifo_initialized(&port->port_write_buf) ?
+		 kfifo_put(&port->port_write_buf, ch) : 0;
+	if (!status && !port->port_usb)
+		status = 1;
 	spin_unlock_irqrestore(&port->port_lock, flags);
 
 	return status;
@@ -885,7 +896,10 @@ static unsigned int gs_write_room(struct tty_struct *tty)
 
 	spin_lock_irqsave(&port->port_lock, flags);
 	if (port->port_usb)
-		room = kfifo_avail(&port->port_write_buf);
+		room = kfifo_initialized(&port->port_write_buf) ?
+		       kfifo_avail(&port->port_write_buf) : 0;
+	else
+		room = WRITE_BUF_SIZE;
 	spin_unlock_irqrestore(&port->port_lock, flags);
 
 	pr_vdebug("gs_write_room: (%d,%p) room=%u\n",
@@ -901,7 +915,8 @@ static unsigned int gs_chars_in_buffer(struct tty_struct *tty)
 	unsigned int	chars;
 
 	spin_lock_irqsave(&port->port_lock, flags);
-	chars = kfifo_len(&port->port_write_buf);
+	chars = (port->port_usb && kfifo_initialized(&port->port_write_buf)) ?
+		kfifo_len(&port->port_write_buf) : 0;
 	spin_unlock_irqrestore(&port->port_lock, flags);
 
 	pr_vdebug("gs_chars_in_buffer: (%d,%p) chars=%u\n",
