@@ -129,7 +129,10 @@ PY
 lock-enabled=false
 
 [org.gnome.desktop.session]
-idle-delay=0
+idle-delay=300
+
+[org.gnome.desktop.session:Phosh]
+idle-delay=300
 
 [mobi.phosh.shell.lockscreen]
 require-unlock=false
