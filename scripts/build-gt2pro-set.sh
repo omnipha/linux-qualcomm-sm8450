@@ -125,6 +125,12 @@ PY
 			sudo chmod 0644 "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override"
 		fi
 		sudo tee "${mnt}/usr/share/glib-2.0/schemas/99_gt2pro_lockscreen.gschema.override" >/dev/null <<'EOF'
+[org.gnome.desktop.interface]
+show-battery-percentage=true
+
+[org.gnome.desktop.interface:Phosh]
+show-battery-percentage=true
+
 [org.gnome.desktop.screensaver]
 lock-enabled=false
 
