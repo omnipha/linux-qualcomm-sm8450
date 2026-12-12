@@ -17,6 +17,15 @@ Host or self-hosted on-device (`mb009`) build tools (Ubuntu/Debian `forky`):
 
 On a self-hosted `mb009` Debian `arm64` rootfs, install the packaging tools with `sudo apt-get install -y mkbootimg lz4 file kmod busybox-static`.
 
+### Self-Hosted `mb009` Rescue-Build Toolchain Alignment (`#88`)
+
+To keep self-hosted on-device builds on `mb009` (`Debian forky`) aligned with the known-good Ubuntu `21.1.8-6ubuntu1` rescue build (`~/rescue/7.3.0-g28e5916c1944/`) without modifying Debian system packages:
+
+- **Ubuntu LLVM 21 toolchain**: [`build-gt2pro.sh`](../../build-gt2pro.sh) automatically prepends `/opt/ubuntu-llvm-21/bin` (`Ubuntu clang version 21.1.8 (6ubuntu1)`, `Ubuntu LLD 21.1.8`) to `PATH` when present (override with `LLVM_TOOLCHAIN_BIN=...`).
+- **Disable `pahole` / BTF metadata drift**: `PAHOLE=false` is passed by default (`CONFIG_PAHOLE_VERSION=0`), matching the rescue host build (`omnipha_sm8450_defconfig` does not enable `CONFIG_DEBUG_INFO_BTF`).
+- **Match cross-compile `CC_CAN_LINK` state**: `USERLDFLAGS=-fuse-ld=nonexistent` is passed by default during `Kconfig` (`scripts/cc-can-link.sh`) so native `arm64` keeps `# CONFIG_CC_CAN_LINK is not set`, avoiding the 3-byte `ikconfig` drift vs the `x86_64` cross-build (`0` differing bytes in `.text`/`.rodata`/`.data`/`ikconfig`; only the three 20-byte `NT_GNU_BUILD_ID` SHA-1 notes differ when `O=`/`srctree` paths change, verified on `28e5916c1944` `Image` size `22970376` B).
+- **Static BusyBox pinning**: when byte-identical `initramfs.cpio.lz4` vs rescue (`BusyBox v1.37.0` `1:1.37.0-7ubuntu1`) is required instead of Debian `busybox-static:arm64` (`1:1.38.0-3+b2`), pass `--busybox /path/to/busybox` (or `BUSYBOX=...`).
+
 ## 2. Build the Kernel, Modules, and Device Trees
 
 ```sh

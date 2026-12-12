@@ -174,8 +174,9 @@ Options:
 Environment overrides:
   OUT_DIR, DIST_DIR, JOBS, INITRAMFS, MINIMAL_INITRAMFS, VENDOR_RAMDISK,
   STOCK_VENDOR_BOOT, STOCK_DTB, BASE_VENDOR_BOOT, BUSYBOX, CMDLINE,
-  VENDOR_CMDLINE, SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP,
-  KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
+  VENDOR_CMDLINE, LLVM_TOOLCHAIN_BIN, PAHOLE, USERLDFLAGS,
+  SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP, KBUILD_BUILD_VERSION,
+  KBUILD_BUILD_USER, KBUILD_BUILD_HOST
 
 Owner flash commands (never executed by this script; bootloader untouched):
   fastboot flash boot <dist-dir>/boot.img
@@ -368,6 +369,17 @@ if m and m.group(1) != expected_cmdline:
         file=sys.stderr,
     )
 PYEOF
+}
+
+setup_toolchain_env() {
+	if [ -z "${LLVM_TOOLCHAIN_BIN:-}" ] && [ -x /opt/ubuntu-llvm-21/bin/clang ]; then
+		LLVM_TOOLCHAIN_BIN="/opt/ubuntu-llvm-21/bin"
+	fi
+	if [ -n "${LLVM_TOOLCHAIN_BIN:-}" ]; then
+		export PATH="${LLVM_TOOLCHAIN_BIN}:${PATH}"
+	fi
+	export PAHOLE="${PAHOLE:-false}"
+	export USERLDFLAGS="${USERLDFLAGS:--fuse-ld=nonexistent}"
 }
 
 require_tools() {
@@ -1084,6 +1096,7 @@ PYEOF
 	fi
 }
 
+setup_toolchain_env
 require_tools
 setup_reproducibility_env
 
@@ -1100,8 +1113,10 @@ if [ "${SKIP_KERNEL}" -eq 0 ]; then
 	stamp_file="${OUT_DIR}/.${DEFCONFIG}.sha256"
 
 	if [ "${SYNC_DEFCONFIG}" -eq 1 ] || [ ! -f "${OUT_DIR}/.config" ] || [ ! -f "${stamp_file}" ] || [ "$(cat "${stamp_file}")" != "${defconfig_sha}" ]; then
-		make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${DEFCONFIG}"
-		make -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 olddefconfig
+		make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 \
+			PAHOLE="${PAHOLE}" USERLDFLAGS="${USERLDFLAGS}" "${DEFCONFIG}"
+		make -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 \
+			PAHOLE="${PAHOLE}" USERLDFLAGS="${USERLDFLAGS}" olddefconfig
 		printf '%s\n' "${defconfig_sha}" > "${stamp_file}"
 	fi
 
@@ -1109,7 +1124,8 @@ if [ "${SKIP_KERNEL}" -eq 0 ]; then
 	if [ "${WITH_MODULES}" -eq 1 ]; then
 		targets+=(modules)
 	fi
-	make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 "${targets[@]}"
+	make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 \
+		PAHOLE="${PAHOLE}" USERLDFLAGS="${USERLDFLAGS}" "${targets[@]}"
 fi
 
 IMAGE_RAW="${OUT_DIR}/arch/arm64/boot/Image"
