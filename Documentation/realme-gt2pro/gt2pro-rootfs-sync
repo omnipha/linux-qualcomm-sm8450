@@ -174,7 +174,8 @@ if [ -d /opt/ssc-debs ] && { ! command -v ssccli >/dev/null 2>&1 || [ ! -x /usr/
 	dpkg -i --force-confold /opt/ssc-debs/*.deb >/run/ssc-debs-dpkg.log 2>&1 || true
 fi
 if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
-	depmod -a >/run/depmod.log 2>&1 || true
+	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
+	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
 if [ -d /sys/class/net/usb0 ]; then
 	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true

@@ -19,6 +19,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -286,6 +287,69 @@ def extract_vendor_boot_v4_dtb(path: str, out_dir: str) -> str | None:
     return None
 
 
+def chmod_tree_a_rx(root: str) -> None:
+    """Apply a+rX permissions across a directory tree without following symlinks."""
+    if os.path.islink(root) or not os.path.isdir(root):
+        return
+    for cur, _dirs, files in os.walk(root, followlinks=False):
+        cur_mode = stat.S_IMODE(os.lstat(cur).st_mode)
+        if (cur_mode | 0o555) != cur_mode:
+            os.chmod(cur, cur_mode | 0o555)
+        for name in files:
+            fpath = os.path.join(cur, name)
+            st = os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            fmode = stat.S_IMODE(st.st_mode)
+            new_mode = fmode | 0o444 | (0o111 if (fmode & 0o111) else 0)
+            if new_mode != fmode:
+                os.chmod(fpath, new_mode)
+
+
+def install_modules(modules_staged: str, modules_dir: str = "/lib/modules") -> list[str]:
+    """Extract modules_staged into modules_dir, run depmod, and enforce a+rX modes."""
+    old_umask = os.umask(0o022)
+    try:
+        st_mod_dir = os.lstat(modules_dir)
+        if stat.S_ISDIR(st_mod_dir.st_mode):
+            mod_dir_mode = stat.S_IMODE(st_mod_dir.st_mode)
+            if (mod_dir_mode | 0o555) != mod_dir_mode:
+                os.chmod(modules_dir, mod_dir_mode | 0o555)
+
+        subprocess.run(
+            ["tar", "-C", modules_dir, "--no-same-owner", "-xzf", modules_staged],
+            check=True,
+        )
+        kvers = sorted(
+            d for d in os.listdir(modules_dir)
+            if not os.path.islink(os.path.join(modules_dir, d))
+            and os.path.isdir(os.path.join(modules_dir, d))
+        )
+        depmod_bin = (
+            shutil.which("depmod")
+            or ("/usr/sbin/depmod" if os.path.exists("/usr/sbin/depmod") else None)
+            or ("/sbin/depmod" if os.path.exists("/sbin/depmod") else None)
+        )
+        abs_mod_dir = os.path.abspath(modules_dir)
+        if abs_mod_dir == "/lib/modules":
+            depmod_base: list[str] = []
+        elif abs_mod_dir.endswith("/lib/modules"):
+            base = abs_mod_dir[: -len("/lib/modules")] or "/"
+            depmod_base = ["-b", base]
+        else:
+            depmod_bin = None
+
+        for kv in kvers:
+            kv_dir = os.path.join(modules_dir, kv)
+            chmod_tree_a_rx(kv_dir)
+            if depmod_bin:
+                subprocess.run([depmod_bin, "-a", *depmod_base, kv], check=False)
+            chmod_tree_a_rx(kv_dir)
+    finally:
+        os.umask(old_umask)
+    return kvers
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--boot", help="Path or HTTP(S) URL to boot.img (v4)")
@@ -309,6 +373,8 @@ def main() -> int:
                    help="Directory for pre-flash partition backup (default: /boot/backup if writable, else /run/gt2pro-ota-backup)")
     p.add_argument("--boot-dir", default="/boot",
                    help="Persistent /boot directory to update with Image, initramfs, DTB, and images (default: /boot)")
+    p.add_argument("--modules-dir", default="/lib/modules",
+                   help="Target modules directory to extract modules.tar.gz into (default: /lib/modules)")
     p.add_argument("--work-dir", default="/run/gt2pro-ota-work",
                    help="Temporary staging directory (default: /run/gt2pro-ota-work)")
     p.add_argument("--dry-run", action="store_true",
@@ -455,14 +521,9 @@ def main() -> int:
                 os.chmod(sums_path, 0o644)
             print(f"[BOOT_DIR] updated {args.boot_dir}: {', '.join(boot_files)}")
 
-        if modules_staged and os.path.isdir("/lib/modules") and os.access("/lib/modules", os.W_OK):
-            subprocess.run(["tar", "-C", "/lib/modules", "-xzf", modules_staged], check=True)
-            kvers = [d for d in os.listdir("/lib/modules") if os.path.isdir(os.path.join("/lib/modules", d))]
-            depmod_bin = shutil.which("depmod") or ("/usr/sbin/depmod" if os.path.exists("/usr/sbin/depmod") else None)
-            if depmod_bin:
-                for kv in kvers:
-                    subprocess.run([depmod_bin, "-a", kv], check=False)
-            print(f"[MODULES]  installed into /lib/modules ({', '.join(sorted(kvers))})")
+        if modules_staged and os.path.isdir(args.modules_dir) and os.access(args.modules_dir, os.W_OK):
+            kvers = install_modules(modules_staged, args.modules_dir)
+            print(f"[MODULES]  installed into {args.modules_dir} ({', '.join(kvers)})")
 
         if not args.no_rootfs_sync and os.access("/etc/systemd/system", os.W_OK):
             if rootfs_sync_staged:
