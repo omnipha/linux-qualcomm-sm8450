@@ -21,6 +21,7 @@
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
 #define BATTMGR_VBAT_PRESENT_MIN_UV	2000000
+#define BATTMGR_VBAT_FULL_EST_UV	4350000
 #define BATTMGR_USBIN_ONLINE_MIN_UV	3500000
 
 enum qcom_battmgr_variant {
@@ -559,13 +560,65 @@ static int qcom_battmgr_read_iio_channel(struct iio_channel *chan, int *val)
 static void qcom_battmgr_log_unavailable(struct qcom_battmgr *battmgr)
 {
 	dev_info_once(battmgr->dev,
-		      "pmic_glink charger service offline; using VADC fallback where available and returning -ENODATA for firmware-backed properties\n");
+		      "pmic_glink charger service offline; using VADC fallback estimate for voltage/capacity/status and returning -ENODATA for firmware-backed properties\n");
+}
+
+static int qcom_battmgr_vbat_to_capacity(int uv)
+{
+	static const struct {
+		int uv;
+		int pct;
+	} table[] = {
+		{ BATTMGR_VBAT_FULL_EST_UV, 100 },
+		{ 4250000, 90 },
+		{ 4150000, 80 },
+		{ 4050000, 70 },
+		{ 3960000, 60 },
+		{ 3880000, 50 },
+		{ 3820000, 40 },
+		{ 3770000, 30 },
+		{ 3730000, 20 },
+		{ 3680000, 10 },
+		{ 3550000, 5 },
+		{ 3400000, 0 },
+	};
+	unsigned int i;
+
+	if (uv >= table[0].uv)
+		return table[0].pct;
+
+	for (i = 1; i < ARRAY_SIZE(table); i++) {
+		if (uv >= table[i].uv) {
+			int duv = table[i - 1].uv - table[i].uv;
+			int dpct = table[i - 1].pct - table[i].pct;
+
+			return table[i].pct +
+			       ((uv - table[i].uv) * dpct) / duv;
+		}
+	}
+
+	return 0;
+}
+
+static int qcom_battmgr_bat_fallback_read_vbat(struct qcom_battmgr *battmgr,
+						 int *uv)
+{
+	int ret;
+
+	ret = qcom_battmgr_read_iio_channel(battmgr->vbat_chan, uv);
+	if (ret < 0)
+		return ret;
+	if (*uv < BATTMGR_VBAT_PRESENT_MIN_UV)
+		return -ENODATA;
+
+	return 0;
 }
 
 static int qcom_battmgr_bat_fallback_get(struct qcom_battmgr *battmgr,
 					 enum power_supply_property psp,
 					 union power_supply_propval *val)
 {
+	int usbin_uv;
 	int uv;
 	int ret;
 
@@ -576,12 +629,34 @@ static int qcom_battmgr_bat_fallback_get(struct qcom_battmgr *battmgr,
 		return qcom_battmgr_read_iio_channel(battmgr->vbat_chan,
 						     &val->intval);
 	case POWER_SUPPLY_PROP_PRESENT:
-		ret = qcom_battmgr_read_iio_channel(battmgr->vbat_chan, &uv);
+		ret = qcom_battmgr_bat_fallback_read_vbat(battmgr, &uv);
 		if (ret < 0)
 			return ret;
-		if (uv < BATTMGR_VBAT_PRESENT_MIN_UV)
-			return -ENODATA;
 		val->intval = 1;
+		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		ret = qcom_battmgr_bat_fallback_read_vbat(battmgr, &uv);
+		if (ret < 0)
+			return ret;
+		val->intval = qcom_battmgr_vbat_to_capacity(uv);
+		return 0;
+	case POWER_SUPPLY_PROP_STATUS:
+		ret = qcom_battmgr_bat_fallback_read_vbat(battmgr, &uv);
+		if (ret < 0)
+			return ret;
+		ret = qcom_battmgr_read_iio_channel(battmgr->usbin_v_chan,
+						    &usbin_uv);
+		if (ret < 0)
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+		else if (usbin_uv >= BATTMGR_USBIN_ONLINE_MIN_UV)
+			val->intval = uv >= BATTMGR_VBAT_FULL_EST_UV ?
+				      POWER_SUPPLY_STATUS_FULL :
+				      POWER_SUPPLY_STATUS_CHARGING;
+		else
+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = "VADC-fallback estimate (no ADSP)";
 		return 0;
 	default:
 		return -ENODATA;
