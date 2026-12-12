@@ -283,19 +283,21 @@ void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
  * Wait for a concurrent SMMU fault coredump before retrying a GMU/HFI poll.
  * During recovery (a6xx_gpu->hung), recover_worker already holds gpu->lock,
  * so an SMMU fault handler blocked on gpu->lock cannot complete
- * fault_coredump_done; bound the wait to avoid an ABBA hung-task deadlock.
+ * fault_coredump_done; fail fast with ADRENO_IDLE_TIMEOUT. Outside recovery,
+ * callers holding gpu->lock or locks needed by suspend (df->lock, gmu->lock)
+ * can still hit the same ABBA deadlock before a6xx_gpu->hung is set, so keep
+ * the wait bounded well below khungtaskd's 120s threshold.
  */
 static inline bool a6xx_wait_for_coredump_done(struct a6xx_gpu *a6xx_gpu)
 {
+	unsigned long timeout;
+
 	if (completion_done(&a6xx_gpu->base.fault_coredump_done))
 		return false;
 
-	if (a6xx_gpu->hung)
-		return !!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
-						     ADRENO_IDLE_TIMEOUT);
-
-	wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
-	return true;
+	timeout = a6xx_gpu->hung ? ADRENO_IDLE_TIMEOUT : 5 * ADRENO_IDLE_TIMEOUT;
+	return !!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+					     timeout);
 }
 
 int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
