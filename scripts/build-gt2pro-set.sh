@@ -161,6 +161,15 @@ EOF
 			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/ssc-debs/*.deb' >/dev/null 2>&1 || true
 		fi
 	fi
+	if [ -d "${OUT_DIR}/ui-debs" ] && ls "${OUT_DIR}/ui-debs"/*.deb >/dev/null 2>&1; then
+		sudo mkdir -p "${mnt}/opt/ui-debs"
+		sudo cp -a "${OUT_DIR}/ui-debs/." "${mnt}/opt/ui-debs/"
+		sudo chown -R root:root "${mnt}/opt/ui-debs"
+		sudo chmod -R a+rX "${mnt}/opt/ui-debs"
+		if [ -x "${mnt}/usr/bin/dpkg" ] && ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' upower 2>/dev/null | grep -q "install ok installed"; then
+			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/ui-debs/*.deb' >/dev/null 2>&1 || true
+		fi
+	fi
 	if [ -d "${OUT_DIR}/sensors-config/sensors" ]; then
 		sudo mkdir -p "${mnt}/var/lib/droid-juicer/sensors/sensors"
 		sudo cp -a "${OUT_DIR}/sensors-config/sensors/." "${mnt}/var/lib/droid-juicer/sensors/sensors/"

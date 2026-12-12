@@ -118,6 +118,20 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
   )
   ```
 
+- **`out/ui-debs/*.deb`**: copied to `/opt/ui-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `upower` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback alongside `/opt/wifi-debs/` for `iw` and `rfkill`). Populate `out/ui-debs/` with `upower` and its direct runtime dependencies (plus `iw` / `rfkill` if not already in `/opt/wifi-debs/`):
+
+  ```sh
+  mkdir -p out/ui-debs
+  (
+    cd out/ui-debs
+    apt-get download \
+      upower:arm64 libupower-glib3:arm64 \
+      libgudev-1.0-0:arm64 libimobiledevice-1.0-6:arm64 \
+      libplist-2.0-12:arm64 libpolkit-gobject-1-0:arm64 \
+      iw:arm64 rfkill:arm64
+  )
+  ```
+
 - **`out/sensors-config/sensors/`**: copied to `/var/lib/droid-juicer/sensors/sensors/` inside `ROOTFS_IMG` for `hexagonrpcd` (`hexagonrpcd_fw_dir=/var/lib/droid-juicer/sensors/`). Populate it with `sns_reg.conf` and `config/*.json` from stock `vendor/etc/sensors/` (extracted from `super` / `vendor_a`) or from a provisioned unit's `/var/lib/droid-juicer/sensors/sensors/`:
 
   ```sh

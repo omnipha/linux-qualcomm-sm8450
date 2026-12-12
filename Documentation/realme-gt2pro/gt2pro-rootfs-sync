@@ -167,11 +167,14 @@ LINK
 		chmod 0644 /etc/systemd/network/10-gt2pro-wlan.link
 	fi
 fi
-if [ -d /opt/wifi-debs ] && ! command -v iw >/dev/null 2>&1; then
+if [ -d /opt/wifi-debs ] && { ! command -v iw >/dev/null 2>&1 || [ ! -x /usr/sbin/rfkill ]; }; then
 	dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
 fi
 if [ -d /opt/ssc-debs ] && { ! command -v ssccli >/dev/null 2>&1 || [ ! -x /usr/libexec/hexagonrpc/hexagonrpcd ]; }; then
 	dpkg -i --force-confold /opt/ssc-debs/*.deb >/run/ssc-debs-dpkg.log 2>&1 || true
+fi
+if [ -d /opt/ui-debs ] && [ ! -x /usr/libexec/upowerd ]; then
+	dpkg -i --force-confold /opt/ui-debs/*.deb >/run/ui-debs-dpkg.log 2>&1 || true
 fi
 if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
