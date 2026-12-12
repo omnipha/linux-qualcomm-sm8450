@@ -10,7 +10,7 @@ OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
 DIST_DIR="${DIST_DIR:-${OUT_DIR}/dist}"
 ROOTFS_IMG="${ROOTFS_IMG:-${DIST_DIR}/debian-rootfs-ui-arm64.img}"
 DEBIAN_URL="${DEBIAN_URL:-http://172.16.42.2:8081/$(basename "${ROOTFS_IMG}")}"
-DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=warm no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=${DEBIAN_URL}"
+DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=ttyGS0 console=ttyMSM0,115200n8 console=tty0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=warm no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=${DEBIAN_URL}"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
 sync_rootfs_helpers() {
