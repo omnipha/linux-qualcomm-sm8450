@@ -295,6 +295,7 @@ for f in \
 	gt2pro-kernel-update \
 	gt2pro-live-dmesg \
 	gt2pro-pstore-archive \
+	gt2pro-screenshot \
 	gt2pro-ufs-verify \
 	gt2pro-sensors-init \
 	gt2pro-rootfs-sync \

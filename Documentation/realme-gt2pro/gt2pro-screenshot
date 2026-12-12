@@ -1,0 +1,11 @@
+#!/bin/sh
+# Capture the deck session. keel cannot copy a blanked output, so wake it first.
+OUT="${1:-/tmp/gt2pro-screenshot.png}"
+export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+[ "$(id -u)" = 0 ] && exec su user -c "$0 $OUT"
+busctl --user call org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver SetActive b false >/dev/null 2>&1
+for i in 1 2 3; do
+  sleep 2
+  timeout 10 grim "$OUT" 2>/dev/null && { echo "$OUT"; exit 0; }
+done
+echo "grim failed (output blanked?)" >&2; exit 1
