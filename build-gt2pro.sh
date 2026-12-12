@@ -173,8 +173,9 @@ Options:
 
 Environment overrides:
   OUT_DIR, DIST_DIR, JOBS, INITRAMFS, MINIMAL_INITRAMFS, VENDOR_RAMDISK,
-  STOCK_VENDOR_BOOT, BUSYBOX, CMDLINE, VENDOR_CMDLINE, SOURCE_DATE_EPOCH,
-  KBUILD_BUILD_TIMESTAMP, KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
+  STOCK_VENDOR_BOOT, STOCK_DTB, BASE_VENDOR_BOOT, BUSYBOX, CMDLINE,
+  VENDOR_CMDLINE, SOURCE_DATE_EPOCH, KBUILD_BUILD_TIMESTAMP,
+  KBUILD_BUILD_VERSION, KBUILD_BUILD_USER, KBUILD_BUILD_HOST
 
 Owner flash commands (never executed by this script; bootloader untouched):
   fastboot flash boot <dist-dir>/boot.img
@@ -324,6 +325,8 @@ resolve_base_vendor_boot() {
 	for cand in \
 		/boot/vendor_boot.img \
 		"${OUT_DIR}/stock/vendor_boot.img" \
+		/boot/backup/vendor_boot_a.img \
+		/boot/backup/vendor_boot.img \
 		/boot/backup/prev-*/vendor_boot.img \
 		"${HOME}"/rescue/*/vendor_boot.img; do
 		if [ -r "${cand}" ] && validate_4dtb_vendor_boot "${cand}" 2>/dev/null; then
@@ -440,27 +443,36 @@ build_deterministic_cpio() {
 	esac
 }
 
-verify_busybox_aarch64() {
+is_busybox_aarch64() {
 	local bb_path="$1"
-	[ -f "${bb_path}" ] || { echo "ERROR: BUSYBOX not found: ${bb_path}" >&2; exit 1; }
+	local quiet="${2:-0}"
+	if [ ! -x "${bb_path}" ]; then
+		[ "${quiet}" -eq 1 ] || echo "ERROR: BUSYBOX not found or not executable: ${bb_path}" >&2
+		return 1
+	fi
 	if command -v file >/dev/null 2>&1; then
 		local bb_desc
 		bb_desc="$(file -b "${bb_path}")"
 		case "${bb_desc}" in
 			*aarch64*|*ARM\ aarch64*) ;;
 			*)
-				echo "ERROR: BUSYBOX does not appear to be an aarch64 binary: ${bb_desc}" >&2
-				exit 1
+				[ "${quiet}" -eq 1 ] || echo "ERROR: BUSYBOX does not appear to be an aarch64 binary: ${bb_desc}" >&2
+				return 1
 				;;
 		esac
 		case "${bb_desc}" in
 			*statically\ linked*) ;;
 			*)
-				echo "ERROR: BUSYBOX must be statically linked for initramfs: ${bb_desc}" >&2
-				exit 1
+				[ "${quiet}" -eq 1 ] || echo "ERROR: BUSYBOX must be statically linked for initramfs: ${bb_desc}" >&2
+				return 1
 				;;
 		esac
 	fi
+	return 0
+}
+
+verify_busybox_aarch64() {
+	is_busybox_aarch64 "$1" 0 || exit 1
 }
 
 resolve_busybox_aarch64() {
@@ -476,6 +488,14 @@ resolve_busybox_aarch64() {
 		printf '%s\n' "${cached_bb}"
 		return 0
 	fi
+
+	local local_bb
+	for local_bb in /usr/bin/busybox /bin/busybox "$(command -v busybox 2>/dev/null || true)"; do
+		if [ -n "${local_bb}" ] && is_busybox_aarch64 "${local_bb}" 1; then
+			printf '%s\n' "${local_bb}"
+			return 0
+		fi
+	done
 
 	for tool in apt-get ar tar; do
 		if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -1064,89 +1084,6 @@ PYEOF
 	fi
 }
 
-validate_4dtb_vendor_boot() {
-	local vboot_path="$1"
-	[ -r "${vboot_path}" ] || return 1
-	python3 - "${REPO_ROOT}/tools/mkvendorboot_dtb_inplace.py" "${vboot_path}" <<'PYEOF'
-import importlib.util
-import sys
-
-mod_path, img_path = sys.argv[1], sys.argv[2]
-spec = importlib.util.spec_from_file_location("mkvb", mod_path)
-mkvb = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mkvb)
-
-raw = open(img_path, "rb").read()
-info = mkvb.parse_vendor_boot_v4(raw)
-if info["page_size"] != 4096:
-    raise SystemExit(1)
-if info["vendor_ramdisk_size"] <= 0:
-    raise SystemExit(1)
-if info["dtb_size"] != 1972836:
-    raise SystemExit(1)
-blobs = mkvb.split_fdts(info["dtb_region"])
-if len(blobs) != 4:
-    raise SystemExit(1)
-PYEOF
-}
-
-resolve_base_vendor_boot() {
-	if [ -n "${BASE_VENDOR_BOOT}" ]; then
-		if validate_4dtb_vendor_boot "${BASE_VENDOR_BOOT}" 2>/dev/null; then
-			printf '%s\n' "${BASE_VENDOR_BOOT}"
-			return 0
-		fi
-		echo "ERROR: --base-vendor-boot is missing, unreadable, or not a valid 4-DTB v4 vendor_boot.img: ${BASE_VENDOR_BOOT}" >&2
-		return 1
-	fi
-
-	local cand
-	for cand in \
-		/boot/vendor_boot.img \
-		"${OUT_DIR}/stock/vendor_boot.img" \
-		/boot/backup/prev-*/vendor_boot.img \
-		"${HOME}"/rescue/*/vendor_boot.img; do
-		if [ -r "${cand}" ] && validate_4dtb_vendor_boot "${cand}" 2>/dev/null; then
-			printf '%s\n' "${cand}"
-			return 0
-		fi
-	done
-	return 1
-}
-
-extract_dtb0_from_4dtb_vendor_boot() {
-	local vboot_path="$1"
-	local out_dtb="$2"
-	local expected_cmdline="$3"
-	python3 - "${REPO_ROOT}/tools/gt2pro_hybrid_dtb.py" "${vboot_path}" "${out_dtb}" "${expected_cmdline}" <<'PYEOF'
-import importlib.util
-import subprocess
-import sys
-import tempfile
-
-mod_path, vboot_path, out_dtb, expected_cmdline = sys.argv[1:5]
-spec = importlib.util.spec_from_file_location("gthyb", mod_path)
-gthyb = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(gthyb)
-
-dtb0 = gthyb.extract_dtb0_from_vendor_boot(vboot_path)
-with open(out_dtb, "wb") as f:
-    f.write(dtb0)
-
-with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
-    subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, out_dtb], check=True)
-    dts_txt = open(tf.name, "r", encoding="utf-8", errors="replace").read()
-import re
-m = re.search(r'(?m)^\t\tbootargs\s*=\s*"([^"]*)";', dts_txt)
-if m and m.group(1) != expected_cmdline:
-    print(
-        f"WARNING: reused dtb#0 from {vboot_path} has /chosen/bootargs differing from CMDLINE; "
-        "boot.img --cmdline will still be passed by ABL.",
-        file=sys.stderr,
-    )
-PYEOF
-}
-
 require_tools
 setup_reproducibility_env
 
@@ -1216,7 +1153,8 @@ if [ -f "${STOCK_VENDOR_BOOT}" ]; then
 	else
 		cp "${DTB_IMG}" "${DIST_DIR}/${DTB_BASENAME}"
 	fi
-elif [ -n "${STOCK_DTB}" ] && [ -f "${STOCK_DTB}" ]; then
+elif [ -n "${STOCK_DTB}" ]; then
+	[ -r "${STOCK_DTB}" ] || { echo "ERROR: STOCK_DTB not found or unreadable: ${STOCK_DTB}" >&2; exit 1; }
 	if ! INPLACE_SOURCE="$(resolve_base_vendor_boot)"; then
 		echo "ERROR: STOCK_DTB (${STOCK_DTB}) requires a readable 4-DTB BASE_VENDOR_BOOT (e.g. /boot/vendor_boot.img)" >&2
 		exit 1

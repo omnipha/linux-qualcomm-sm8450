@@ -7,8 +7,38 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/out}"
-DIST_DIR="${DIST_DIR:-${OUT_DIR}/dist}"
-ROOTFS_IMG="${ROOTFS_IMG:-${DIST_DIR}/debian-rootfs-ui-arm64.img}"
+DIST_DIR_ENV="${DIST_DIR:-}"
+ROOTFS_IMG_ENV="${ROOTFS_IMG:-}"
+PASSTHROUGH_ARGS=()
+SHOW_HELP=0
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--out-dir)
+			OUT_DIR="$2"
+			shift 2
+			;;
+		--dist-dir)
+			DIST_DIR_ENV="$2"
+			shift 2
+			;;
+		--rootfs-img)
+			ROOTFS_IMG_ENV="$2"
+			shift 2
+			;;
+		-h|--help)
+			SHOW_HELP=1
+			PASSTHROUGH_ARGS+=("$1")
+			shift
+			;;
+		*)
+			PASSTHROUGH_ARGS+=("$1")
+			shift
+			;;
+	esac
+done
+
+DIST_DIR="${DIST_DIR_ENV:-${OUT_DIR}/dist}"
+ROOTFS_IMG="${ROOTFS_IMG_ENV:-${DIST_DIR}/debian-rootfs-ui-arm64.img}"
 DEBIAN_URL="${DEBIAN_URL:-http://172.16.42.2:8081/$(basename "${ROOTFS_IMG}")}"
 DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=ttyGS0 console=ttyMSM0,115200n8 console=tty0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=cold no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=${DEBIAN_URL}"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
@@ -236,7 +266,10 @@ if [ -f "${ROOTFS_IMG}" ]; then
 	EXTRA_ARGS+=(--rootfs-img "${ROOTFS_IMG}")
 fi
 
-"${REPO_ROOT}/build-gt2pro.sh" "${EXTRA_ARGS[@]}" "$@"
+"${REPO_ROOT}/build-gt2pro.sh" "${EXTRA_ARGS[@]}" "${PASSTHROUGH_ARGS[@]}"
+if [ "${SHOW_HELP}" -eq 1 ]; then
+	exit 0
+fi
 
 boot_payload_dir="${DIST_DIR}/boot-payload"
 mkdir -p "${boot_payload_dir}"
@@ -252,6 +285,7 @@ cp -f "${DIST_DIR}/sm8450-realme-gt2pro.dtb" "${boot_payload_dir}/sm8450-realme-
 )
 
 rootfs_sync_stage="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-rootfs-sync-pkg.XXXXXX")"
+chmod 0755 "${rootfs_sync_stage}"
 for f in \
 	gt2pro-bt-init \
 	gt2pro-wifi-init \
