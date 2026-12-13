@@ -34,11 +34,11 @@ All required drivers and console hooks are built into the kernel (`=y`) so the g
 Two reference files are provided in `Documentation/realme-gt2pro/`:
 
 - [`gadget-setup.sh`](gadget-setup.sh): POSIX `sh` script (BusyBox-compatible) that mounts `proc`/`sysfs`/`devtmpfs`/`configfs`, waits for `a600000.usb`, configures `gt2pro` (`1d6b:0104`) with `rndis.usb0` (or `ecm.usb0`/`ncm.usb0`) + `acm.usb0`, sets Microsoft OS descriptors for RNDIS, binds the UDC, and assigns `172.16.42.1/24` to `usb0`.
-- [`initramfs-init.example`](initramfs-init.example): minimal BusyBox `/init` example showing how `gadget-setup.sh`, an optional SSH server (`dropbear`), and an interactive shell on `/dev/ttyGS0` plug into `initramfs.cpio.gz`.
+- [`initramfs-init.example`](initramfs-init.example): minimal BusyBox `/init` example showing how `gadget-setup.sh`, an optional SSH server (`dropbear`), and an interactive shell on `/dev/ttyGS0` plug into `initramfs.cpio.lz4`.
 
 ### Option A: Packaged BusyBox Initramfs (`build-gt2pro.sh`, default)
 
-[`build-gt2pro.sh`](../../build-gt2pro.sh) packages a runnable `initramfs.cpio.gz` into `boot.img` automatically. It installs a static `aarch64` BusyBox binary at `/bin/busybox` with `/bin/sh -> busybox` and POSIX/bring-up symlinks (`mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.), copies [`gadget-setup.sh`](gadget-setup.sh) to `/sbin/gadget-setup.sh`, and writes a runnable POSIX `/init` that mounts `proc`/`sysfs`/`devtmpfs`/`devpts`, runs `/sbin/gadget-setup.sh`, and spawns an interactive shell on `/dev/ttyGS0`.
+[`build-gt2pro.sh`](../../build-gt2pro.sh) packages a runnable `initramfs.cpio.lz4` into `boot.img` automatically. It installs a static `aarch64` BusyBox binary at `/bin/busybox` with `/bin/sh -> busybox` and POSIX/bring-up symlinks (`mount`, `setsid`, `cat`, `ls`, `mkdir`, `grep`, `ln`, `sleep`, `ip`, etc.), copies [`gadget-setup.sh`](gadget-setup.sh) to `/sbin/gadget-setup.sh`, and writes a runnable POSIX `/init` that mounts `proc`/`sysfs`/`devtmpfs`/`devpts`, runs `/sbin/gadget-setup.sh`, and spawns an interactive shell on `/dev/ttyGS0`.
 
 To fetch the static `aarch64` BusyBox binary manually and reproducibly (Ubuntu `busybox-static:arm64`, e.g. `1:1.37.0-7ubuntu1`, ~1.98 MB; `build-gt2pro.sh` runs this automatically when `BUSYBOX` is unset):
 

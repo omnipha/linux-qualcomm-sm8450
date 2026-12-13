@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #
 # Example minimal BusyBox initramfs /init for realme GT 2 Pro (SM8450) bring-up.
-# Packaged into initramfs.cpio.gz alongside /sbin/gadget-setup.sh for boot.img.
+# Packaged into initramfs.cpio.lz4 alongside /sbin/gadget-setup.sh for boot.img.
 
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 

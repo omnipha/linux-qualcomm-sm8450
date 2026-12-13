@@ -8,12 +8,12 @@
 #   - Image                          (uncompressed arm64 Linux kernel packed into boot.img)
 #   - Image.gz                       (gzip-compressed arm64 kernel, kept for reference)
 #   - sm8450-realme-gt2pro.dtb       (device tree blob packed into vendor_boot.img)
-#   - initramfs.cpio.gz              (generic ramdisk packed into boot.img)
-#   - initramfs-minimal.cpio.gz      (Test-D minimal sh-only ramdisk, no gadget-setup.sh)
-#   - vendor_ramdisk.cpio.gz         (vendor ramdisk packed into vendor_boot.img)
+#   - initramfs.cpio.lz4             (generic ramdisk packed into boot.img)
+#   - initramfs-minimal.cpio.lz4     (Test-D minimal sh-only ramdisk, no gadget-setup.sh)
+#   - vendor_ramdisk.cpio.lz4        (vendor ramdisk packed into vendor_boot.img)
 #   - boot.img                       (Android Boot Image header v4)
 #   - boot-minimal.img               (Test-D Android Boot Image header v4 with minimal initramfs)
-#   - boot-e1.img                    (E1 bisect: new Image + initramfs.cpio.gz for stock vendor_boot)
+#   - boot-e1.img                    (E1 bisect: new Image + initramfs.cpio.lz4 for stock vendor_boot)
 #   - vendor_boot.img                (Android Vendor Boot Image header v4)
 #   - vendor_boot-e2.img             (E2 bisect: stock vendor_boot with only DTB swapped; when stock image available)
 #   - vendor_boot-e2.abgleich.txt    (E2 field-by-field and byte-level verification vs stock)
@@ -156,9 +156,9 @@ Options:
   --with-modules           Also build kernel modules (Image.gz modules ${DTB_REL})
   --hybrid-dtb             Generate stock-dtb0-based hybrid DTB via tools/gt2pro_hybrid_dtb.py
   --rootfs-img PATH        Install matching stripped /lib/modules/<ver> into ext4 rootfs image PATH (implies --with-modules)
-  --initramfs PATH         Use custom gzipped cpio initramfs for boot.img
+  --initramfs PATH         Use custom legacy-LZ4 cpio initramfs for boot.img
   --minimal-initramfs      Build boot.img with Test-D minimal /init (sh only, no gadget-setup.sh)
-  --vendor-ramdisk PATH    Use custom gzipped cpio vendor ramdisk for vendor_boot.img
+  --vendor-ramdisk PATH    Use custom legacy-LZ4 cpio vendor ramdisk for vendor_boot.img
   --stock-vendor-boot PATH Stock vendor_boot.img for in-place DTB0 swap (default: ~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img)
   --stock-dtb PATH         Raw stock dtb0 blob for --hybrid-dtb when STOCK_VENDOR_BOOT is absent
   --base-vendor-boot PATH  Verified 4-DTB vendor_boot.img fallback when STOCK_VENDOR_BOOT is absent (default: auto-probe /boot/vendor_boot.img)
