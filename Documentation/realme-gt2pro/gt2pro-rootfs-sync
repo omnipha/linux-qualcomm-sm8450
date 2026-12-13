@@ -330,6 +330,7 @@ EOF
 [Unit]
 Description=realme GT 2 Pro Bluetooth WCN6855 initialization
 After=gt2pro-early-setup.service systemd-modules-load.service
+Before=bluetooth.service
 ConditionPathExists=/usr/local/sbin/gt2pro-bt-init
 
 [Service]
@@ -343,6 +344,14 @@ EOF
 	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-bt-init.service"
 	ln -sf ../gt2pro-bt-init.service \
 		"${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-bt-init.service"
+
+	install -d -m 0755 "${ROOT}/etc/systemd/system/bluetooth.service.d"
+	cat > "${ROOT}/etc/systemd/system/bluetooth.service.d/10-gt2pro-deps.conf" <<'EOF'
+[Unit]
+After=gt2pro-bt-init.service
+Wants=gt2pro-bt-init.service
+EOF
+	chmod 0644 "${ROOT}/etc/systemd/system/bluetooth.service.d/10-gt2pro-deps.conf"
 
 	cat > "${ROOT}/etc/systemd/system/gt2pro-wifi-init.service" <<'EOF'
 [Unit]
