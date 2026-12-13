@@ -42,7 +42,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g758bbfec14b3` (`758bbf
 | ✅ | Bluetooth | `hci0` `UP RUNNING` (`HCI 5.3`), ordered init (`0` boot errors), RFCOMM/BNEP/HIDP, `deck` toggle ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | USB | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | NFC | NXP SN100T (`6-0028`), `/sys/class/nfc/nfc0` active, NCI reset/Netlink verified ([details](status-details.md#subsystem-matrix)) | |
-| 🟡 | Modem | MPSS + `rmtfs` (`-r`) up `>15 min` (`46` QMI QRTR services; kept `offline`); no `/dev/wwan*`, `IPA_VERSION_5_1` missing ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
+| 🟡 | Modem | MPSS + `rmtfs` (`-r`) up (`46` QMI QRTR services; kept `offline`); `mhi_wwan*` yields `0` `/dev/wwan*` (MHI bus vs MPSS RPMSG/QRTR), `IPA v5.1` missing ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 | ⚪ | GPS | Not measured | |
 
 ## 🔊 Media and sensors
