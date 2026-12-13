@@ -790,6 +790,11 @@ def patch_disable_stock_stubs(dts: str) -> str:
         )
         return blk
 
+    dts = replace_node(
+        dts,
+        "/soc/qcom,msm_fastrpc",
+        MSM_FASTRPC_STUB_TEMPLATE,
+    )
     dts = replace_node_body(dts, "/soc/rsc@af20000", _disp_rsc)
     return dts
 
@@ -2451,93 +2456,12 @@ def patch_add_mainline_nodes(dts: str) -> str:
 
 REMOTEPROC_STATUSES = {
     "/soc/remoteproc-adsp@03000000": "okay",
-    "/soc/remoteproc-cdsp@32300000": "disabled",
+    "/soc/remoteproc-cdsp@32300000": "okay",
     "/soc/remoteproc-mss@04080000": "okay",
     "/soc/remoteproc-slpi@02400000": "okay",
 }
 
-MPSS_ML_TEMPLATE = """\t\tremoteproc-mss@04080000 {
-\t\t\tcompatible = "qcom,sm8450-mpss-pas";
-\t\t\treg = <0x4080000 0x10000>;
-\t\t\tinterrupts-extended = <0x01 0x00 0x108 0x01 0x54 0x00 0x01 0x54 0x01 0x01 0x54 0x02 0x01 0x54 0x03 0x01 0x54 0x07 0x01>;
-\t\t\tinterrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack", "shutdown-ack";
-\t\t\tclocks = <0x1f 0x00>;
-\t\t\tclock-names = "xo";
-\t\t\tpower-domains = <0x572 0x00 0x572 0x0c>;
-\t\t\tpower-domain-names = "cx", "mss";
-\t\t\tmemory-region = <0x53>;
-\t\t\tqcom,qmp = <0x41>;
-\t\t\tqcom,smem-states = <0x55 0x00>;
-\t\t\tqcom,smem-state-names = "stop";
-\t\t\tfirmware-name = "qcom/sm8450/modem.mdt";
-\t\t\tstatus = "__MPSS_STATUS__";
-\t\t\tphandle = <0x315>;
-
-\t\t\tglink-edge {
-\t\t\t\tinterrupts-extended = <0x47 0x02 0x00 0x01>;
-\t\t\t\tmboxes = <0x47 0x02 0x00>;
-\t\t\t\tlabel = "modem";
-\t\t\t\tqcom,remote-pid = <0x01>;
-\t\t\t};
-\t\t};"""
-
-
-def render_mpss_ml(status: str) -> str:
-    return MPSS_ML_TEMPLATE.replace("__MPSS_STATUS__", status)
-
-
-def sync_remoteproc_statuses(dtb_path: str) -> None:
-    """Sync remoteproc node definitions and statuses in an extracted hybrid DTB."""
-    mpss_path = "/soc/remoteproc-mss@04080000"
-    compat = subprocess.run(
-        ["fdtget", dtb_path, mpss_path, "compatible"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if compat.returncode == 0 and compat.stdout.strip() != "qcom,sm8450-mpss-pas":
-        with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
-            subprocess.run(
-                ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, dtb_path],
-                check=True,
-            )
-            dts_txt = open(tf.name, "r", encoding="utf-8").read()
-            dts_txt = replace_node(
-                dts_txt, mpss_path, render_mpss_ml(REMOTEPROC_STATUSES[mpss_path])
-            )
-            with open(tf.name, "w", encoding="utf-8") as f:
-                f.write(dts_txt)
-            subprocess.run(
-                ["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", dtb_path, tf.name],
-                check=True,
-            )
-
-    for node_path, target in REMOTEPROC_STATUSES.items():
-        cur = subprocess.run(
-            ["fdtget", dtb_path, node_path, "status"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if cur.returncode == 0 and cur.stdout.strip() == target:
-            continue
-        subprocess.run(
-            ["fdtput", "-t", "s", dtb_path, node_path, "status", target],
-            check=True,
-        )
-
-
-def patch_remoteprocs(dts: str) -> str:
-    def _aoss(blk: str) -> str:
-        return set_prop(
-            blk,
-            "compatible",
-            '\t\t\tcompatible = "qcom,sm8450-aoss-qmp", "qcom,aoss-qmp";',
-        )
-
-    dts = replace_node_body(dts, "/soc/power-controller@c300000", _aoss)
-
-    adsp_ml = """\t\tremoteproc-adsp@03000000 {
+ADSP_ML_TEMPLATE = """\t\tremoteproc-adsp@03000000 {
 \t\t\tcompatible = "qcom,sm8450-adsp-pas";
 \t\t\treg = <0x3000000 0x10000>;
 \t\t\tinterrupts-extended = <0x3d 0x06 0x01 0x45 0x00 0x00 0x45 0x01 0x00 0x45 0x02 0x00 0x45 0x03 0x00>;
@@ -2617,14 +2541,37 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\t\t\t};
 \t\t\t\t\t};
 \t\t\t\t};
-\t\t\t};
-\t\t};""".replace(
-        "__ADSP_STATUS__",
-        REMOTEPROC_STATUSES["/soc/remoteproc-adsp@03000000"],
-    )
-    dts = replace_node(dts, "/soc/remoteproc-adsp@03000000", adsp_ml)
 
-    cdsp_ml = """\t\tremoteproc-cdsp@32300000 {
+\t\t\t\tfastrpc {
+\t\t\t\t\tcompatible = "qcom,fastrpc";
+\t\t\t\t\tqcom,glink-channels = "fastrpcglink-apps-dsp";
+\t\t\t\t\tlabel = "adsp";
+\t\t\t\t\tqcom,non-secure-domain;
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tcompute-cb@3 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <3>;
+\t\t\t\t\t\tiommus = <0x96 0x1803 0x0>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@4 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <4>;
+\t\t\t\t\t\tiommus = <0x96 0x1804 0x0>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@5 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <5>;
+\t\t\t\t\t\tiommus = <0x96 0x1805 0x0>;
+\t\t\t\t\t};
+\t\t\t\t};
+\t\t\t};
+\t\t};"""
+
+CDSP_ML_TEMPLATE = """\t\tremoteproc-cdsp@32300000 {
 \t\t\tcompatible = "qcom,sm8450-cdsp-pas";
 \t\t\treg = <0x32300000 0x10000>;
 \t\t\tinterrupts-extended = <0x01 0x00 0x242 0x01 0x4a 0x00 0x00 0x4a 0x01 0x00 0x4a 0x02 0x00 0x4a 0x03 0x00>;
@@ -2639,7 +2586,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x4b 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/cdsp.mdt";
-\t\t\tstatus = "disabled";
+\t\t\tstatus = "__CDSP_STATUS__";
 \t\t\tphandle = <0xa5>;
 
 \t\t\tglink-edge {
@@ -2655,9 +2602,214 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\t\t\tphandle = <0x313>;
 \t\t\t\t\t};
 \t\t\t\t};
+
+\t\t\t\tfastrpc {
+\t\t\t\t\tcompatible = "qcom,fastrpc";
+\t\t\t\t\tqcom,glink-channels = "fastrpcglink-apps-dsp";
+\t\t\t\t\tlabel = "cdsp";
+\t\t\t\t\tqcom,non-secure-domain;
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tcompute-cb@1 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <1>;
+\t\t\t\t\t\tiommus = <0x96 0x2161 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1021 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@2 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <2>;
+\t\t\t\t\t\tiommus = <0x96 0x2162 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1022 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@3 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <3>;
+\t\t\t\t\t\tiommus = <0x96 0x2163 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1023 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@4 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <4>;
+\t\t\t\t\t\tiommus = <0x96 0x2164 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1024 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@5 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <5>;
+\t\t\t\t\t\tiommus = <0x96 0x2165 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1025 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@6 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <6>;
+\t\t\t\t\t\tiommus = <0x96 0x2166 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1026 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@7 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <7>;
+\t\t\t\t\t\tiommus = <0x96 0x2167 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1027 0x1420>;
+\t\t\t\t\t};
+
+\t\t\t\t\tcompute-cb@8 {
+\t\t\t\t\t\tcompatible = "qcom,fastrpc-compute-cb";
+\t\t\t\t\t\treg = <8>;
+\t\t\t\t\t\tiommus = <0x96 0x2168 0x0400>,
+\t\t\t\t\t\t\t <0x96 0x1028 0x1420>;
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};"""
-    dts = replace_node(dts, "/soc/remoteproc-cdsp@32300000", cdsp_ml)
+
+MPSS_ML_TEMPLATE = """\t\tremoteproc-mss@04080000 {
+\t\t\tcompatible = "qcom,sm8450-mpss-pas";
+\t\t\treg = <0x4080000 0x10000>;
+\t\t\tinterrupts-extended = <0x01 0x00 0x108 0x01 0x54 0x00 0x01 0x54 0x01 0x01 0x54 0x02 0x01 0x54 0x03 0x01 0x54 0x07 0x01>;
+\t\t\tinterrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack", "shutdown-ack";
+\t\t\tclocks = <0x1f 0x00>;
+\t\t\tclock-names = "xo";
+\t\t\tpower-domains = <0x572 0x00 0x572 0x0c>;
+\t\t\tpower-domain-names = "cx", "mss";
+\t\t\tmemory-region = <0x53>;
+\t\t\tqcom,qmp = <0x41>;
+\t\t\tqcom,smem-states = <0x55 0x00>;
+\t\t\tqcom,smem-state-names = "stop";
+\t\t\tfirmware-name = "qcom/sm8450/modem.mdt";
+\t\t\tstatus = "__MPSS_STATUS__";
+\t\t\tphandle = <0x315>;
+
+\t\t\tglink-edge {
+\t\t\t\tinterrupts-extended = <0x47 0x02 0x00 0x01>;
+\t\t\t\tmboxes = <0x47 0x02 0x00>;
+\t\t\t\tlabel = "modem";
+\t\t\t\tqcom,remote-pid = <0x01>;
+\t\t\t};
+\t\t};"""
+
+
+MSM_FASTRPC_STUB_TEMPLATE = """\t\tqcom,msm_fastrpc {
+\t\t\tstatus = "disabled";
+\t\t\tphandle = <0x350>;
+\t\t};"""
+
+
+def render_adsp_ml(status: str) -> str:
+    return ADSP_ML_TEMPLATE.replace("__ADSP_STATUS__", status)
+
+
+def render_cdsp_ml(status: str) -> str:
+    return CDSP_ML_TEMPLATE.replace("__CDSP_STATUS__", status)
+
+
+def render_mpss_ml(status: str) -> str:
+    return MPSS_ML_TEMPLATE.replace("__MPSS_STATUS__", status)
+
+
+def sync_remoteproc_statuses(dtb_path: str) -> None:
+    """Sync remoteproc node definitions and statuses in an extracted hybrid DTB."""
+    adsp_path = "/soc/remoteproc-adsp@03000000"
+    cdsp_path = "/soc/remoteproc-cdsp@32300000"
+    mpss_path = "/soc/remoteproc-mss@04080000"
+
+    def _has_node(node_path: str) -> bool:
+        return (
+            subprocess.run(
+                ["fdtget", dtb_path, node_path, "compatible"],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+
+    compat = subprocess.run(
+        ["fdtget", dtb_path, mpss_path, "compatible"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    need_mpss = compat.returncode == 0 and compat.stdout.strip() != "qcom,sm8450-mpss-pas"
+    need_adsp_fastrpc = not _has_node(f"{adsp_path}/glink-edge/fastrpc")
+    need_cdsp_fastrpc = not _has_node(f"{cdsp_path}/glink-edge/fastrpc")
+    need_msm_fastrpc_stub = _has_node("/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb1")
+
+    if need_mpss or need_adsp_fastrpc or need_cdsp_fastrpc or need_msm_fastrpc_stub:
+        with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
+            subprocess.run(
+                ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, dtb_path],
+                check=True,
+            )
+            dts_txt = open(tf.name, "r", encoding="utf-8").read()
+            if need_mpss:
+                dts_txt = replace_node(
+                    dts_txt, mpss_path, render_mpss_ml(REMOTEPROC_STATUSES[mpss_path])
+                )
+            if need_adsp_fastrpc:
+                dts_txt = replace_node(
+                    dts_txt, adsp_path, render_adsp_ml(REMOTEPROC_STATUSES[adsp_path])
+                )
+            if need_cdsp_fastrpc:
+                dts_txt = replace_node(
+                    dts_txt, cdsp_path, render_cdsp_ml(REMOTEPROC_STATUSES[cdsp_path])
+                )
+            if need_msm_fastrpc_stub:
+                try:
+                    dts_txt = replace_node(
+                        dts_txt, "/soc/qcom,msm_fastrpc", MSM_FASTRPC_STUB_TEMPLATE
+                    )
+                except KeyError:
+                    pass
+            with open(tf.name, "w", encoding="utf-8") as f:
+                f.write(dts_txt)
+            subprocess.run(
+                ["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", dtb_path, tf.name],
+                check=True,
+            )
+
+    for node_path, target in REMOTEPROC_STATUSES.items():
+        cur = subprocess.run(
+            ["fdtget", dtb_path, node_path, "status"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cur.returncode == 0 and cur.stdout.strip() == target:
+            continue
+        subprocess.run(
+            ["fdtput", "-t", "s", dtb_path, node_path, "status", target],
+            check=True,
+        )
+
+
+def patch_remoteprocs(dts: str) -> str:
+    def _aoss(blk: str) -> str:
+        return set_prop(
+            blk,
+            "compatible",
+            '\t\t\tcompatible = "qcom,sm8450-aoss-qmp", "qcom,aoss-qmp";',
+        )
+
+    dts = replace_node_body(dts, "/soc/power-controller@c300000", _aoss)
+
+    dts = replace_node(
+        dts,
+        "/soc/remoteproc-adsp@03000000",
+        render_adsp_ml(REMOTEPROC_STATUSES["/soc/remoteproc-adsp@03000000"]),
+    )
+    dts = replace_node(
+        dts,
+        "/soc/remoteproc-cdsp@32300000",
+        render_cdsp_ml(REMOTEPROC_STATUSES["/soc/remoteproc-cdsp@32300000"]),
+    )
 
     slpi_ml = """\t\tremoteproc-slpi@02400000 {
 \t\t\tcompatible = "qcom,sm8450-slpi-pas";

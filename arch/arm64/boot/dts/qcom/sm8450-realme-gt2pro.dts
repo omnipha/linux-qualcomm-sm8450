@@ -1259,7 +1259,7 @@
 
 &remoteproc_cdsp {
 	firmware-name = "qcom/sm8450/cdsp.mdt";
-	status = "disabled";
+	status = "okay";
 };
 
 &remoteproc_mpss {
