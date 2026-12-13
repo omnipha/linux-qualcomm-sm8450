@@ -81,27 +81,31 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,sm8450.conf"
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,waipio-mtp.conf"
 	fi
-	install_if_present "${SRC}" "gt2pro-sensor-proxy-fix.c" "${ROOT}/usr/local/src" 0644
-	if [ -f "${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c" ]; then
+	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix; do
+		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
+	done
+	cc_bin=""
+	if [ "$(uname -m)" = "aarch64" ]; then
+		if command -v gcc >/dev/null 2>&1; then
+			cc_bin="gcc"
+		elif command -v clang >/dev/null 2>&1; then
+			cc_bin="clang"
+		fi
+	elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+		cc_bin="aarch64-linux-gnu-gcc"
+	fi
+	if [ -n "${cc_bin}" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
-		cc_bin=""
-		if [ "$(uname -m)" = "aarch64" ]; then
-			if command -v gcc >/dev/null 2>&1; then
-				cc_bin="gcc"
-			elif command -v clang >/dev/null 2>&1; then
-				cc_bin="clang"
+		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix; do
+			if [ -f "${ROOT}/usr/local/src/${preload_name}.c" ]; then
+				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
+					"${ROOT}/usr/local/src/${preload_name}.c" \
+					-o "${ROOT}/usr/local/lib/${preload_name}.so.tmp" -ldl -lpthread
+				chmod 0755 "${ROOT}/usr/local/lib/${preload_name}.so.tmp"
+				mv -f "${ROOT}/usr/local/lib/${preload_name}.so.tmp" \
+					"${ROOT}/usr/local/lib/${preload_name}.so"
 			fi
-		elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-			cc_bin="aarch64-linux-gnu-gcc"
-		fi
-		if [ -n "${cc_bin}" ]; then
-			"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
-				"${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c" \
-				-o "${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp" -ldl
-			chmod 0755 "${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp"
-			mv -f "${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp" \
-				"${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so"
-		fi
+		done
 	fi
 fi
 
@@ -228,14 +232,16 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
-if [ -f /usr/local/src/gt2pro-sensor-proxy-fix.c ] && [ ! -f /usr/local/lib/gt2pro-sensor-proxy-fix.so ]; then
-	mkdir -p /usr/local/lib
-	for cc_bin in gcc clang; do
-		if command -v "${cc_bin}" >/dev/null 2>&1; then
-			"${cc_bin}" -shared -fPIC -O2 /usr/local/src/gt2pro-sensor-proxy-fix.c -o /usr/local/lib/gt2pro-sensor-proxy-fix.so -ldl && chmod 0755 /usr/local/lib/gt2pro-sensor-proxy-fix.so && break
-		fi
-	done
-fi
+for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix; do
+	if [ -f "/usr/local/src/${preload_name}.c" ] && [ ! -f "/usr/local/lib/${preload_name}.so" ]; then
+		mkdir -p /usr/local/lib
+		for cc_bin in gcc clang; do
+			if command -v "${cc_bin}" >/dev/null 2>&1; then
+				"${cc_bin}" -shared -fPIC -O2 "/usr/local/src/${preload_name}.c" -o "/usr/local/lib/${preload_name}.so" -ldl -lpthread && chmod 0755 "/usr/local/lib/${preload_name}.so" && break
+			fi
+		done
+	fi
+done
 if [ -d /sys/class/net/usb0 ]; then
 	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
 	ip link set usb0 up 2>/dev/null || true
@@ -638,6 +644,22 @@ if [ -d "${ROOT}/etc/systemd" ]; then
 			fi
 		done
 	fi
+fi
+
+# Install PATH-preceding megapixels wrapper (#107) to preload the ordered
+# GL/pipeline teardown helper without touching the Debian /usr/bin/megapixels binary.
+if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || [ -x "${ROOT}/usr/bin/megapixels" ]; then
+	install -d -m 0755 "${ROOT}/usr/local/bin"
+	cat > "${ROOT}/usr/local/bin/megapixels" <<'EOF'
+#!/bin/sh
+set -eu
+fix="/usr/local/lib/gt2pro-megapixels-quit-fix.so"
+if [ -r "${fix}" ]; then
+	export LD_PRELOAD="${fix}${LD_PRELOAD:+:${LD_PRELOAD}}"
+fi
+exec /usr/bin/megapixels "$@"
+EOF
+	chmod 0755 "${ROOT}/usr/local/bin/megapixels"
 fi
 
 # Set a non-empty default postprocessor for megapixels (#107) so GSettings
