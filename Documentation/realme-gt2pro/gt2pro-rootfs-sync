@@ -176,6 +176,9 @@ fi
 if [ -d /opt/ui-debs ] && [ ! -x /usr/libexec/upowerd ]; then
 	dpkg -i --force-confold /opt/ui-debs/*.deb >/run/ui-debs-dpkg.log 2>&1 || true
 fi
+if [ -d /opt/audio-debs ] && { ! command -v aplay >/dev/null 2>&1 || [ ! -d /usr/share/alsa/ucm2 ]; }; then
+	dpkg -i --force-confold /opt/audio-debs/*.deb >/run/audio-debs-dpkg.log 2>&1 || true
+fi
 if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
@@ -438,6 +441,86 @@ if [ -d "${ROOT}/etc/udev/rules.d" ]; then
 SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}="ssc-accel ssc-light ssc-proximity ssc-compass"
 EOF
 	chmod 0644 "${ROOT}/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
+fi
+
+if [ -d "${ROOT}/usr/share/alsa/ucm2" ]; then
+	install -d -m 0755 \
+		"${ROOT}/usr/share/alsa/ucm2/Qualcomm/sm8450/HDK" \
+		"${ROOT}/usr/share/alsa/ucm2/conf.d/sm8450"
+	cat > "${ROOT}/usr/share/alsa/ucm2/Qualcomm/sm8450/HDK/SM8450-HDK.conf" <<'EOF'
+Syntax 4
+
+SectionUseCase."HiFi" {
+	File "/Qualcomm/sm8450/HDK/HiFi.conf"
+	Comment "HiFi quality Music."
+}
+
+BootSequence [
+	cset "name='HPHL Volume' 20"
+	cset "name='HPHR Volume' 20"
+	cset "name='ADC1 Volume' 10"
+	cset "name='ADC2 Volume' 10"
+]
+
+Include.card-init.File "/lib/card-init.conf"
+Include.ctl-remap.File "/lib/ctl-remap.conf"
+Include.wcd-init.File "/codecs/wcd938x/init.conf"
+Include.rxm-init.File "/codecs/qcom-lpass/rx-macro/init.conf"
+EOF
+	chmod 0644 "${ROOT}/usr/share/alsa/ucm2/Qualcomm/sm8450/HDK/SM8450-HDK.conf"
+	cat > "${ROOT}/usr/share/alsa/ucm2/Qualcomm/sm8450/HDK/HiFi.conf" <<'EOF'
+SectionVerb {
+	EnableSequence [
+		cset "name='RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 1"
+		cset "name='MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1"
+	]
+
+	DisableSequence [
+		cset "name='RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0"
+		cset "name='MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0"
+	]
+
+	Value {
+		TQ "HiFi"
+	}
+}
+
+SectionDevice."Headphones" {
+	Comment "WCD938x Analog Output"
+
+	Include.wcdhpe.File "/codecs/wcd938x/HeadphoneEnableSeq.conf"
+	Include.wcdhpd.File "/codecs/wcd938x/HeadphoneDisableSeq.conf"
+	Include.rxmhpe.File "/codecs/qcom-lpass/rx-macro/HeadphoneEnableSeq.conf"
+	Include.rxmhpd.File "/codecs/qcom-lpass/rx-macro/HeadphoneDisableSeq.conf"
+
+	Value {
+		PlaybackChannels 2
+		PlaybackPriority 200
+		PlaybackPCM "hw:${CardId},0"
+		PlaybackMixer "default:${CardId}"
+		PlaybackMixerElem "HP"
+	}
+}
+
+SectionDevice."Mic" {
+	Comment "WCD938x Analog Microphone"
+
+	Include.wcdmice.File "/codecs/wcd938x/AnalogMic1EnableSeq.conf"
+	Include.wcdmicd.File "/codecs/wcd938x/AnalogMic1DisableSeq.conf"
+	Include.txmhpe.File "/codecs/qcom-lpass/tx-macro/SoundwireMic0EnableSeq.conf"
+	Include.txmhpd.File "/codecs/qcom-lpass/tx-macro/SoundwireMicDisableSeq.conf"
+
+	Value {
+		CaptureChannels 2
+		CapturePriority 200
+		CapturePCM "hw:${CardId},2"
+		CaptureMixerElem "ADC1"
+	}
+}
+EOF
+	chmod 0644 "${ROOT}/usr/share/alsa/ucm2/Qualcomm/sm8450/HDK/HiFi.conf"
+	ln -sf ../../Qualcomm/sm8450/HDK/SM8450-HDK.conf \
+		"${ROOT}/usr/share/alsa/ucm2/conf.d/sm8450/SM8450-HDK.conf"
 fi
 
 cat > "${ROOT}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf" <<'EOF'

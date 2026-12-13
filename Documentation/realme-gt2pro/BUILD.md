@@ -132,6 +132,18 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
   )
   ```
 
+- **`out/audio-debs/*.deb`**: copied to `/opt/audio-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `alsa-ucm-conf` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback, and `gt2pro-rootfs-sync` staging the `SM8450-HDK` UCM2 profile so PipeWire exposes `Built-in Audio` sinks/sources). Populate `out/audio-debs/` with `alsa-utils`, `alsa-ucm-conf`, and their direct runtime dependencies:
+
+  ```sh
+  mkdir -p out/audio-debs
+  (
+    cd out/audio-debs
+    apt-get download \
+      alsa-utils:arm64 alsa-ucm-conf:all \
+      libatopology2t64:arm64 libsamplerate0:arm64
+  )
+  ```
+
 - **`out/sensors-config/sensors/`**: copied to `/var/lib/droid-juicer/sensors/sensors/` inside `ROOTFS_IMG` for `hexagonrpcd` (`hexagonrpcd_fw_dir=/var/lib/droid-juicer/sensors/`). Populate it with `sns_reg.conf` and `config/*.json` from stock `vendor/etc/sensors/` (extracted from `super` / `vendor_a`) or from a provisioned unit's `/var/lib/droid-juicer/sensors/sensors/`:
 
   ```sh
