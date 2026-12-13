@@ -604,6 +604,21 @@ EOF
 	chmod 0644 "${ROOT}/usr/local/share/dbus-1/services/sm.puri.OSK0.service"
 fi
 
+# Mask gsd-usb-protection in user sessions when usbguard is absent (#82).
+if [ -d "${ROOT}/etc/systemd" ]; then
+	if [ ! -x "${ROOT}/usr/sbin/usbguard-daemon" ] && [ -e "${ROOT}/usr/lib/systemd/user/org.gnome.SettingsDaemon.UsbProtection.service" ]; then
+		install -d -m 0755 "${ROOT}/etc/systemd/user"
+		ln -sf /dev/null "${ROOT}/etc/systemd/user/org.gnome.SettingsDaemon.UsbProtection.service"
+		ln -sf /dev/null "${ROOT}/etc/systemd/user/org.gnome.SettingsDaemon.UsbProtection.target"
+	elif [ -x "${ROOT}/usr/sbin/usbguard-daemon" ]; then
+		for unit in org.gnome.SettingsDaemon.UsbProtection.service org.gnome.SettingsDaemon.UsbProtection.target; do
+			if [ -L "${ROOT}/etc/systemd/user/${unit}" ] && [ "$(readlink "${ROOT}/etc/systemd/user/${unit}")" = "/dev/null" ]; then
+				rm -f "${ROOT}/etc/systemd/user/${unit}"
+			fi
+		done
+	fi
+fi
+
 if [ -z "${ROOT}" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
 	systemctl daemon-reload >/dev/null 2>&1 || true
 fi
