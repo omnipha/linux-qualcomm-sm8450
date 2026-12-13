@@ -8,6 +8,7 @@
 #include "msm_perfcntr.h"
 #include "a6xx_gpu.h"
 #include "a6xx_gmu.xml.h"
+#include "a6xx_preempt.h"
 
 #include <drm/drm_file.h>
 
@@ -1569,12 +1570,28 @@ static void a6xx_dump(struct msm_gpu *gpu)
 	adreno_dump(gpu);
 }
 
+/* Check whether preemption or GMU fault state still requires GPU recovery. */
+static bool a6xx_needs_recover(struct msm_gpu *gpu)
+{
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
+	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
+
+	if (atomic_read(&a6xx_gpu->preempt_state) == PREEMPT_FAULTED)
+		return true;
+
+	if (!adreno_has_gmu_wrapper(adreno_gpu) && !adreno_has_rgmu(adreno_gpu))
+		return a6xx_gpu->gmu.hung;
+
+	return false;
+}
+
 static void a6xx_recover(struct msm_gpu *gpu)
 {
 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
-	int active_submits;
+	int active_submits, ret;
+	bool was_active;
 
 	adreno_dump_info(gpu);
 
@@ -1593,6 +1610,9 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	 */
 
 	a6xx_gpu->hung = true;
+	if (!adreno_has_gmu_wrapper(adreno_gpu) && !adreno_has_rgmu(adreno_gpu) &&
+	    atomic_read(&a6xx_gpu->preempt_state) == PREEMPT_FAULTED)
+		gmu->hung = true;
 
 	pm_runtime_dont_use_autosuspend(&gpu->pdev->dev);
 
@@ -1615,6 +1635,8 @@ static void a6xx_recover(struct msm_gpu *gpu)
 		a6xx_gpu_sw_reset(gpu, false);
 	}
 
+	was_active = pm_runtime_active(&gpu->pdev->dev);
+
 	reinit_completion(&gmu->pd_gate);
 	dev_pm_genpd_add_notifier(gmu->cxpd, &gmu->pd_nb);
 	dev_pm_genpd_synced_poweroff(gmu->cxpd);
@@ -1626,22 +1648,29 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	/* And the final one from recover worker */
 	pm_runtime_put_sync(&gpu->pdev->dev);
 
-	if (!wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
+	if (was_active &&
+	    !wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
 		DRM_DEV_ERROR(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
 
 	dev_pm_genpd_remove_notifier(gmu->cxpd);
+
+	if (gpu->pdev->dev.power.runtime_error)
+		pm_runtime_set_suspended(&gpu->pdev->dev);
 
 	pm_runtime_use_autosuspend(&gpu->pdev->dev);
 
 	if (active_submits)
 		pm_runtime_get(&gpu->pdev->dev);
 
-	pm_runtime_get_sync(&gpu->pdev->dev);
+	ret = pm_runtime_get_sync(&gpu->pdev->dev);
 
 	gpu->active_submits = active_submits;
 	mutex_unlock(&gpu->active_lock);
 
-	msm_gpu_hw_init(gpu);
+	if (ret >= 0)
+		ret = msm_gpu_hw_init(gpu);
+	if (ret)
+		set_preempt_state(a6xx_gpu, PREEMPT_NONE);
 	a6xx_gpu->hung = false;
 }
 
@@ -2874,6 +2903,7 @@ const struct adreno_gpu_funcs a6xx_gpu_funcs = {
 		.pm_suspend = a6xx_gmu_pm_suspend,
 		.pm_resume = a6xx_gmu_pm_resume,
 		.recover = a6xx_recover,
+		.needs_recover = a6xx_needs_recover,
 		.submit = a6xx_submit,
 		.active_ring = a6xx_active_ring,
 		.irq = a6xx_irq,
@@ -2914,6 +2944,7 @@ const struct adreno_gpu_funcs a6xx_gmuwrapper_funcs = {
 		.pm_suspend = a6xx_pm_suspend,
 		.pm_resume = a6xx_pm_resume,
 		.recover = a6xx_recover,
+		.needs_recover = a6xx_needs_recover,
 		.submit = a6xx_submit,
 		.active_ring = a6xx_active_ring,
 		.irq = a6xx_irq,
@@ -2948,6 +2979,7 @@ const struct adreno_gpu_funcs a7xx_gpu_funcs = {
 		.pm_suspend = a6xx_gmu_pm_suspend,
 		.pm_resume = a6xx_gmu_pm_resume,
 		.recover = a6xx_recover,
+		.needs_recover = a6xx_needs_recover,
 		.submit = a7xx_submit,
 		.active_ring = a6xx_active_ring,
 		.irq = a6xx_irq,

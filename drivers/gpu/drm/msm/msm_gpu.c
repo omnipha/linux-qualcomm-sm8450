@@ -436,6 +436,7 @@ find_submit(struct msm_ringbuffer *ring, uint32_t fence)
 }
 
 static void retire_submits(struct msm_gpu *gpu);
+static void retire_failed_submits(struct msm_gpu *gpu, int err);
 
 static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **cmd)
 {
@@ -471,20 +472,40 @@ static void recover_worker(struct kthread_work *work)
 	char *comm = NULL, *cmd = NULL;
 	unsigned int noreclaim_flag;
 	struct task_struct *task;
-	int i;
+	int i, rpm_ret;
 
 	mutex_lock(&gpu->lock);
 
 	DRM_DEV_ERROR(dev->dev, "%s: hangcheck recover!\n", gpu->name);
 
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
+	if (!submit) {
+		for (i = 0; i < gpu->nr_rings; i++) {
+			struct msm_ringbuffer *ring = gpu->rb[i];
+
+			submit = find_submit(ring, ring->memptrs->fence + 1);
+			if (submit) {
+				cur_ring = ring;
+				break;
+			}
+		}
+	}
 
 	/*
 	 * If the submit retired while we were waiting for the worker to run,
-	 * or waiting to acquire the gpu lock, then nothing more to do.
+	 * or waiting to acquire the gpu lock, check whether the hardware/GMU
+	 * still requires recovery before bailing out.
 	 */
-	if (!submit)
+	if (!submit) {
+		if (gpu->needs_hw_init ||
+		    (gpu->funcs->needs_recover && gpu->funcs->needs_recover(gpu))) {
+			pm_runtime_get_sync(&gpu->pdev->dev);
+			priv->disable_err_irq = false;
+			gpu->funcs->recover(gpu);
+			pm_runtime_put(&gpu->pdev->dev);
+		}
 		goto out_unlock;
+	}
 
 	/* Increment the fault counts */
 	submit->queue->faults++;
@@ -526,8 +547,9 @@ static void recover_worker(struct kthread_work *work)
 	}
 
 	/* Record the crash state */
-	pm_runtime_get_sync(&gpu->pdev->dev);
-	msm_gpu_crashstate_capture(gpu, submit, NULL, comm, cmd);
+	rpm_ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	if (rpm_ret >= 0)
+		msm_gpu_crashstate_capture(gpu, submit, NULL, comm, cmd);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 
@@ -560,6 +582,17 @@ static void recover_worker(struct kthread_work *work)
 
 	/* retire completed submits, plus the one that hung: */
 	retire_submits(gpu);
+
+	/*
+	 * If recovery failed to re-initialize the GPU, do not replay submits
+	 * onto dead hardware; signal remaining fences with an error so waiting
+	 * clients are not blocked indefinitely.
+	 */
+	if (gpu->needs_hw_init) {
+		retire_failed_submits(gpu, -EIO);
+		pm_runtime_put(&gpu->pdev->dev);
+		goto out_unlock;
+	}
 
 	/*
 	 * Replay all remaining submits starting with highest priority
@@ -657,6 +690,19 @@ static void hangcheck_handler(struct timer_list *t)
 	struct drm_device *dev = gpu->dev;
 	struct msm_ringbuffer *ring = gpu->funcs->active_ring(gpu);
 	uint32_t fence = ring->memptrs->fence;
+	int i;
+
+	if (!fence_before(fence, ring->fctx->last_fence)) {
+		for (i = 0; i < gpu->nr_rings; i++) {
+			struct msm_ringbuffer *rb = gpu->rb[i];
+
+			if (fence_before(rb->memptrs->fence, rb->fctx->last_fence)) {
+				ring = rb;
+				fence = rb->memptrs->fence;
+				break;
+			}
+		}
+	}
 
 	if (fence != ring->hangcheck_fence) {
 		/* some progress has been made.. ya! */
@@ -678,8 +724,14 @@ static void hangcheck_handler(struct timer_list *t)
 	}
 
 	/* if still more pending work, reset the hangcheck timer: */
-	if (fence_after(ring->fctx->last_fence, ring->hangcheck_fence))
-		hangcheck_timer_reset(gpu);
+	for (i = 0; i < gpu->nr_rings; i++) {
+		struct msm_ringbuffer *rb = gpu->rb[i];
+
+		if (fence_after(rb->fctx->last_fence, rb->hangcheck_fence)) {
+			hangcheck_timer_reset(gpu);
+			break;
+		}
+	}
 
 	/* workaround for missing irq: */
 	msm_gpu_retire(gpu);
@@ -771,6 +823,30 @@ static void retire_submits(struct msm_gpu *gpu)
 	wake_up_all(&gpu->retire_event);
 }
 
+/* Signal and retire all queued submits with @err when GPU recovery fails. */
+static void retire_failed_submits(struct msm_gpu *gpu, int err)
+{
+	int i;
+
+	for (i = 0; i < gpu->nr_rings; i++) {
+		struct msm_ringbuffer *ring = gpu->rb[i];
+		struct msm_gem_submit *submit;
+		unsigned long flags;
+
+		spin_lock_irqsave(&ring->submit_lock, flags);
+		list_for_each_entry(submit, &ring->submits, node)
+			if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
+				      &submit->hw_fence->flags))
+				dma_fence_set_error(submit->hw_fence, err);
+		spin_unlock_irqrestore(&ring->submit_lock, flags);
+
+		ring->memptrs->fence = ring->fctx->last_fence;
+		msm_update_fence(ring->fctx, ring->fctx->last_fence);
+	}
+
+	retire_submits(gpu);
+}
+
 static void retire_worker(struct kthread_work *work)
 {
 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, retire_work);
@@ -794,14 +870,22 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 {
 	struct msm_ringbuffer *ring = submit->ring;
 	unsigned long flags;
+	int ret;
 
 	WARN_ON(!mutex_is_locked(&gpu->lock));
 
-	pm_runtime_get_sync(&gpu->pdev->dev);
-
-	msm_gpu_hw_init(gpu);
+	ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(&gpu->pdev->dev);
+	} else {
+		ret = msm_gpu_hw_init(gpu);
+		if (ret)
+			pm_runtime_put(&gpu->pdev->dev);
+	}
 
 	submit->seqno = submit->hw_fence->seqno;
+	if (ret)
+		dma_fence_set_error(submit->hw_fence, ret);
 
 	/*
 	 * ring->submits holds a ref to the submit, to deal with the case
@@ -817,10 +901,16 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 	mutex_lock(&gpu->active_lock);
 	if (!gpu->active_submits) {
 		pm_runtime_get(&gpu->pdev->dev);
-		msm_devfreq_active(gpu);
+		if (!ret)
+			msm_devfreq_active(gpu);
 	}
 	gpu->active_submits++;
 	mutex_unlock(&gpu->active_lock);
+
+	if (ret) {
+		kthread_queue_work(gpu->worker, &gpu->recover_work);
+		return;
+	}
 
 	gpu->funcs->submit(gpu, submit);
 	submit->ring->cur_ctx_seqno = submit->queue->ctx->seqno;

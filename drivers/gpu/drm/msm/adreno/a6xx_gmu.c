@@ -161,7 +161,8 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
 	u32 perf_index;
 	u32 bw_index = 0;
-	unsigned long gpu_freq;
+	u32 prev_perf_index;
+	unsigned long gpu_freq, prev_freq;
 	int ret = 0;
 
 	gpu_freq = dev_pm_opp_get_freq(opp);
@@ -204,6 +205,9 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 		}
 	}
 
+	prev_perf_index = gmu->current_perf_index;
+	prev_freq = gmu->freq;
+
 	gmu->current_perf_index = perf_index;
 	gmu->freq = gmu->gpu_freqs[perf_index];
 
@@ -219,7 +223,14 @@ void a6xx_gmu_set_freq(struct msm_gpu *gpu, struct dev_pm_opp *opp,
 		return;
 
 	if (!gmu->legacy) {
-		a6xx_hfi_set_freq(gmu, perf_index, bw_index);
+		ret = a6xx_hfi_set_freq(gmu, perf_index, bw_index);
+		if (ret) {
+			gmu->current_perf_index = prev_perf_index;
+			gmu->freq = prev_freq;
+			if (!gmu->hung && !a6xx_gpu->hung)
+				a6xx_gmu_fault(gmu);
+			return;
+		}
 		/* With Bandwidth voting, we now vote for all resources, so skip OPP set */
 		if (!bw_index)
 			dev_pm_opp_set_opp(&gpu->pdev->dev, opp);
@@ -431,7 +442,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	do {
 		/* Wait for the acknowledge interrupt */
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
-			!inject_timeout && (val & (1 << ack)), 100, 10000);
+			!inject_timeout && (val & (1 << ack)), 100, 50000);
 
 		if (!ret)
 			break;
@@ -444,11 +455,13 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 			break;
 	} while (true);
 
-	if (ret)
+	if (ret) {
+		gmu->hung = true;
 		DRM_DEV_ERROR(gmu->dev,
 			"Timeout waiting for GMU OOB set %s: 0x%x\n",
 				a6xx_gmu_oob_bits[state].name,
 				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+	}
 
 	/* Clear the acknowledge interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);
