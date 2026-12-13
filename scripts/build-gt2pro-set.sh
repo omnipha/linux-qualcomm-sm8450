@@ -118,7 +118,7 @@ def upsert_kv(lines_in, section, key, val):
     return out
 
 lines = upsert_kv(lines, "org.gnome.desktop.screensaver:Phosh", "lock-enabled", "false")
-lines = upsert_kv(lines, "org.gnome.desktop.session:Phosh", "idle-delay", "0")
+lines = upsert_kv(lines, "org.gnome.desktop.session:Phosh", "idle-delay", "300")
 lines = upsert_kv(lines, "mobi.phosh.shell.lockscreen:Phosh", "require-unlock", "false")
 open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PY
@@ -139,6 +139,12 @@ idle-delay=300
 
 [org.gnome.desktop.session:Phosh]
 idle-delay=300
+
+[org.gnome.desktop.screensaver]
+idle-activation-enabled=false
+
+[org.gnome.desktop.lockdown]
+disable-lock-screen=true
 
 [mobi.phosh.shell.lockscreen]
 require-unlock=false
@@ -246,7 +252,9 @@ if old in s and new not in s:
 
 lock_block = """if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
-    gsettings set org.gnome.desktop.session idle-delay 0 2>/dev/null || true
+    gsettings set org.gnome.desktop.session idle-delay 300 2>/dev/null || true
+    gsettings set org.gnome.desktop.screensaver idle-activation-enabled false 2>/dev/null || true
+    gsettings set org.gnome.desktop.lockdown disable-lock-screen true 2>/dev/null || true
     gsettings set mobi.phosh.shell.lockscreen require-unlock false 2>/dev/null || true
 fi
 if [ -x /usr/libexec/deck ]; then"""
