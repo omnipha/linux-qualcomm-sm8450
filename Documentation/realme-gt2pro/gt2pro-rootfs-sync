@@ -209,6 +209,21 @@ fi
 if [ -d /opt/audio-debs ] && { ! command -v aplay >/dev/null 2>&1 || [ ! -d /usr/share/alsa/ucm2 ]; }; then
 	dpkg -i --force-confold /opt/audio-debs/*.deb >/run/audio-debs-dpkg.log 2>&1 || true
 fi
+if [ -d /opt/camera-debs ] && { [ ! -x /usr/bin/megapixels ] || ! command -v convert >/dev/null 2>&1; }; then
+	dpkg -i --force-confold /opt/camera-debs/*.deb >/run/camera-debs-dpkg.log 2>&1 || true
+fi
+if [ -f /usr/share/glib-2.0/schemas/me.gapixels.Megapixels.gschema.xml ] && \
+	[ -x /usr/share/megapixels/postprocess.sh ] && \
+	[ ! -f /usr/share/glib-2.0/schemas/99_gt2pro_megapixels.gschema.override ]; then
+	cat > /usr/share/glib-2.0/schemas/99_gt2pro_megapixels.gschema.override <<'GSCHEMA'
+[me.gapixels.Megapixels]
+postprocessor='/usr/share/megapixels/postprocess.sh'
+GSCHEMA
+	chmod 0644 /usr/share/glib-2.0/schemas/99_gt2pro_megapixels.gschema.override
+	if command -v glib-compile-schemas >/dev/null 2>&1; then
+		glib-compile-schemas /usr/share/glib-2.0/schemas >/dev/null 2>&1 || true
+	fi
+fi
 if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ ! -f "/lib/modules/$(uname -r)/modules.dep" ]; then
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true

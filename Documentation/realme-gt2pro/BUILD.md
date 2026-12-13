@@ -93,7 +93,7 @@ In addition to `boot.img` and `vendor_boot.img` (using the stock-`dtb0`-based hy
 - `out/dist/rootfs-sync.tar.gz`: tarball of the `gt2pro-*` helper scripts (`gt2pro-bt-init`, `gt2pro-wifi-init`, `gt2pro-udhcpc-hook`, `gt2pro-wifi-connect`, `gt2pro-reboot-fastboot`, `gt2pro-kernel-update`, `gt2pro-live-dmesg`, `gt2pro-ufs-verify`, `gt2pro-sensors-init`, `gt2pro-rootfs-sync`, `gt2pro-tap-capture.py`, `gt2pro-tap-capture-start`) consumed automatically by [`gt2pro-kernel-update`](gt2pro-kernel-update).
 - `out/dist/modules.tar.gz`: stripped `/lib/modules/<kernelrelease>` archive (including `depmod` indices) and `<rootfs>.sha256` when `ROOTFS_IMG` exists; when `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) is absent (e.g. self-hosted on-device builds on `mb009`), `scripts/build-gt2pro-set.sh` stages `INSTALL_MOD_PATH` into a temporary directory, runs `depmod -a -b`, and emits `out/dist/modules.tar.gz` into `out/dist/SHA256SUMS`. Both `rootfs-sync.tar.gz` and `modules.tar.gz` are recorded in `out/dist/SHA256SUMS` for verified OTA updates.
 - When `STOCK_VENDOR_BOOT` (`~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img`, or `out/stock/vendor_boot_a_A12.img`) is absent on-device, `build-gt2pro.sh --hybrid-dtb` checks for `STOCK_DTB` + a verified 4-DTB `BASE_VENDOR_BOOT`, or reuses the verified 4-DTB hybrid `dtb#0` and `vendor_ramdisk` from `/boot/vendor_boot.img` (or `/boot/backup/vendor_boot_a.img`, maintained by `gt2pro-kernel-update`). If neither `STOCK_VENDOR_BOOT` nor a valid 4-DTB base image is available, `build-gt2pro.sh` refuses to silently emit an unbootable single-DTB stub `vendor_boot.img` (unless `--allow-stub-vendor-boot` is passed explicitly for non-device CI checks).
-- When `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) exists, `scripts/build-gt2pro-set.sh` also runs [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), syncs cached firmware / SSC `.deb` packages / sensor configs / UI overrides, installs stripped kernel modules + `depmod`, and updates `/boot/` inside the rootfs image.
+- When `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) exists, `scripts/build-gt2pro-set.sh` also runs [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), syncs cached firmware / offline `.deb` bundles (`ssc-debs`, `ui-debs`, `audio-debs`, `camera-debs`) / sensor configs / UI overrides, installs stripped kernel modules + `depmod`, and updates `/boot/` inside the rootfs image.
 
 #### Optional Non-Git `out/` Inputs for Clean Rootfs Rebuilds
 
@@ -142,6 +142,25 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
     apt-get download \
       alsa-utils:arm64 alsa-ucm-conf:all \
       libatopology2t64:arm64 libsamplerate0:arm64
+  )
+  ```
+
+- **`out/camera-debs/*.deb`**: copied to `/opt/camera-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `megapixels` or `imagemagick` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback + `99_gt2pro_megapixels.gschema.override` compilation if installed at boot, and `gt2pro-rootfs-sync` staging `/etc/megapixels/config/realme,gt2pro.conf` with `qcom,sm8450.conf` / `qcom,waipio-mtp.conf` symlinks). Populate `out/camera-debs/` from the same Debian `forky` snapshot as `ROOTFS_IMG` (noting `gir1.2-glib-2.0` / `libgirepository-2.0-0` pin `libglib2.0-0t64` exact version) with `megapixels`, `imagemagick`, and their non-base runtime dependencies (`25` `.deb`s, `6.8M`):
+
+  ```sh
+  mkdir -p out/camera-debs
+  (
+    cd out/camera-debs
+    apt-get download \
+      megapixels:arm64 libmegapixels1:arm64 libdng1:arm64 libconfig15:arm64 \
+      libraw-bin:arm64 libraw25:arm64 \
+      libzbar0t64:arm64 libv4l-0t64:arm64 libv4lconvert0t64:arm64 libjson-c5:arm64 \
+      python3-gi:arm64 gir1.2-gstreamer-1.0:arm64 \
+      gir1.2-girepository-3.0:arm64 gir1.2-glib-2.0:arm64 libgirepository-2.0-0:arm64 \
+      imagemagick:arm64 imagemagick-7.q16:arm64 imagemagick-7-common:all \
+      libmagickwand-7.q16-10:arm64 libmagickcore-7.q16-10:arm64 \
+      libfftw3-double3:arm64 liblqr-1-0:arm64 libltdl7:arm64 \
+      libwebpdemux2:arm64 libwebpmux3:arm64
   )
   ```
 

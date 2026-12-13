@@ -43,6 +43,39 @@ DEBIAN_URL="${DEBIAN_URL:-http://172.16.42.2:8081/$(basename "${ROOTFS_IMG}")}"
 DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=ttyGS0 console=ttyMSM0,115200n8 console=tty0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=cold no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=${DEBIAN_URL}"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
 
+stage_deb_bundle() {
+	local mnt="$1"
+	local name="$2"
+	shift 2
+	local src_dir="${OUT_DIR}/${name}"
+	local dst_dir="${mnt}/opt/${name}"
+	if [ ! -d "${src_dir}" ] || ! ls "${src_dir}"/*.deb >/dev/null 2>&1; then
+		return 0
+	fi
+	sudo install -d -m 0755 "${mnt}/opt" "${dst_dir}"
+	sudo cp -a "${src_dir}/." "${dst_dir}/"
+	sudo chown -R root:root "${dst_dir}"
+	sudo chmod -R a+rX "${dst_dir}"
+	if [ ! -x "${mnt}/usr/bin/dpkg" ]; then
+		return 0
+	fi
+	local need_install=0
+	local check
+	for check in "$@"; do
+		case "${check}" in
+			file:*)
+				[ -f "${mnt}${check#file:}" ] || need_install=1
+				;;
+			*)
+				sudo chroot "${mnt}" dpkg-query -W -f='${Status}' "${check}" 2>/dev/null | grep -q "install ok installed" || need_install=1
+				;;
+		esac
+	done
+	if [ "${need_install}" -eq 1 ]; then
+		sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c "dpkg -i --force-confold /opt/${name}/*.deb" >/dev/null 2>&1 || true
+	fi
+}
+
 sync_rootfs_helpers() {
 	local img="$1"
 	local mnt
@@ -161,33 +194,10 @@ EOF
 		sudo chown -R root:root "${mnt}/lib/firmware/qcom"
 		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom"
 	fi
-	if [ -d "${OUT_DIR}/ssc-debs" ] && ls "${OUT_DIR}/ssc-debs"/*.deb >/dev/null 2>&1; then
-		sudo mkdir -p "${mnt}/opt/ssc-debs"
-		sudo cp -a "${OUT_DIR}/ssc-debs/." "${mnt}/opt/ssc-debs/"
-		sudo chown -R root:root "${mnt}/opt/ssc-debs"
-		sudo chmod -R a+rX "${mnt}/opt/ssc-debs"
-		if [ -x "${mnt}/usr/bin/dpkg" ] && ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' hexagonrpcd 2>/dev/null | grep -q "install ok installed"; then
-			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/ssc-debs/*.deb' >/dev/null 2>&1 || true
-		fi
-	fi
-	if [ -d "${OUT_DIR}/ui-debs" ] && ls "${OUT_DIR}/ui-debs"/*.deb >/dev/null 2>&1; then
-		sudo mkdir -p "${mnt}/opt/ui-debs"
-		sudo cp -a "${OUT_DIR}/ui-debs/." "${mnt}/opt/ui-debs/"
-		sudo chown -R root:root "${mnt}/opt/ui-debs"
-		sudo chmod -R a+rX "${mnt}/opt/ui-debs"
-		if [ -x "${mnt}/usr/bin/dpkg" ] && { ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' upower 2>/dev/null | grep -q "install ok installed" || [ ! -f "${mnt}/usr/share/backgrounds/gnome/blobs-d.svg" ]; }; then
-			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/ui-debs/*.deb' >/dev/null 2>&1 || true
-		fi
-	fi
-	if [ -d "${OUT_DIR}/audio-debs" ] && ls "${OUT_DIR}/audio-debs"/*.deb >/dev/null 2>&1; then
-		sudo mkdir -p "${mnt}/opt/audio-debs"
-		sudo cp -a "${OUT_DIR}/audio-debs/." "${mnt}/opt/audio-debs/"
-		sudo chown -R root:root "${mnt}/opt/audio-debs"
-		sudo chmod -R a+rX "${mnt}/opt/audio-debs"
-		if [ -x "${mnt}/usr/bin/dpkg" ] && ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' alsa-ucm-conf 2>/dev/null | grep -q "install ok installed"; then
-			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/audio-debs/*.deb' >/dev/null 2>&1 || true
-		fi
-	fi
+	stage_deb_bundle "${mnt}" "ssc-debs" hexagonrpcd
+	stage_deb_bundle "${mnt}" "ui-debs" upower "file:/usr/share/backgrounds/gnome/blobs-d.svg"
+	stage_deb_bundle "${mnt}" "audio-debs" alsa-ucm-conf
+	stage_deb_bundle "${mnt}" "camera-debs" megapixels imagemagick
 	if [ -d "${OUT_DIR}/sensors-config/sensors" ]; then
 		sudo mkdir -p "${mnt}/var/lib/droid-juicer/sensors/sensors"
 		sudo cp -a "${OUT_DIR}/sensors-config/sensors/." "${mnt}/var/lib/droid-juicer/sensors/sensors/"
