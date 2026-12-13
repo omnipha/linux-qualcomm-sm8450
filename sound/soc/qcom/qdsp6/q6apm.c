@@ -145,20 +145,19 @@ static int q6apm_get_apm_state(struct q6apm *apm)
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
 								APM_CMD_GET_SPF_STATE, 0);
 	unsigned long deadline;
-	int rc;
+	int rc = 0;
 
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
 	mutex_lock(&apm->lock);
 	deadline = jiffies + 5 * HZ;
-
 	/*
 	 * Early audio_pd startup can lag behind GPR channel registration, so
 	 * poll in 250ms steps instead of waiting a single 5s timeout on a
 	 * dropped/unanswered probe request.
 	 */
-	while (1) {
+	do {
 		apm->result.opcode = 0;
 		apm->result.status = 0;
 
@@ -170,16 +169,13 @@ static int q6apm_get_apm_state(struct q6apm *apm)
 					(apm->result.opcode == APM_CMD_GET_SPF_STATE) ||
 					(apm->result.opcode == APM_CMD_RSP_GET_SPF_STATE),
 					msecs_to_jiffies(250));
-		if (rc)
+		if (rc > 0)
 			break;
+	} while (time_before(jiffies, deadline));
 
-		if (time_after_eq(jiffies, deadline)) {
-			dev_err(&apm->gdev->dev, "CMD timeout for [%x] opcode\n",
-				APM_CMD_GET_SPF_STATE);
-			break;
-		}
-	}
-
+	if (rc == 0)
+		dev_err(&apm->gdev->dev, "CMD timeout for [%x] opcode\n",
+			APM_CMD_GET_SPF_STATE);
 	mutex_unlock(&apm->lock);
 
 	return apm->state;
