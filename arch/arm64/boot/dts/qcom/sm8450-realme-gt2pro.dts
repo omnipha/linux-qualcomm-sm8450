@@ -35,6 +35,13 @@
 #include "pmk8350.dtsi"
 #include "pmr735a.dtsi"
 
+/*
+ * Upstream sm8450.dtsi places rmtfs_mem at 0x9fd00000, which is occupied by
+ * stock video_region (0x9fd00000..0xa0400000) on RMX3300/RE547F. Relocate it
+ * into the verified free 0xa0400000..0xa4efffff range below.
+ */
+/delete-node/ &rmtfs_mem;
+
 / {
 	model = "realme GT 2 Pro (RE547F, RMX3300/RMX3301)";
 	compatible = "realme,gt2pro", "qcom,sm8450";
@@ -236,6 +243,20 @@
 			pmsg-size = <0x200000>;
 			ecc-size = <16>;
 			no-map;
+		};
+
+		/*
+		 * 2.5 MiB rmtfs shared buffer at 0xa0400000..0xa0680000,
+		 * immediately above stock video_region (0x9fd00000..0xa0400000)
+		 * and inside the unreserved 0xa0400000..0xa4efffff RAM window.
+		 */
+		rmtfs_mem: memory@a0400000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0x0 0xa0400000 0x0 0x280000>;
+			no-map;
+
+			qcom,client-id = <1>;
+			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
 		};
 	};
 

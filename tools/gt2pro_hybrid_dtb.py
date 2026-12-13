@@ -202,6 +202,9 @@ def patch_chosen_and_reserved(dts: str, bootargs: str) -> str:
 \t\t\tphandle = <0x570>;
 \t\t};"""
     dts = replace_node(dts, "/reserved-memory/ramoops_region", ramoops_new)
+    dts = insert_after_node(
+        dts, "/reserved-memory/splash_region", "\n" + RMTFS_MEM_TEMPLATE
+    )
 
     def _aliases(blk: str) -> str:
         blk = re.sub(
@@ -2700,6 +2703,39 @@ MSM_FASTRPC_STUB_TEMPLATE = """\t\tqcom,msm_fastrpc {
 \t\t\tstatus = "disabled";
 \t\t\tphandle = <0x350>;
 \t\t};"""
+
+
+RMTFS_MEM_PATH = "/reserved-memory/memory@a0400000"
+# QCOM_SCM_VMID_MSS_MSA = 0x0f (include/dt-bindings/firmware/qcom,scm.h)
+RMTFS_MEM_TEMPLATE = """\t\tmemory@a0400000 {
+\t\t\tcompatible = "qcom,rmtfs-mem";
+\t\t\treg = <0x00 0xa0400000 0x00 0x280000>;
+\t\t\tno-map;
+\t\t\tqcom,client-id = <0x01>;
+\t\t\tqcom,vmid = <0x0f>;
+\t\t};"""
+
+
+def sync_rmtfs_mem(dtb_path: str) -> None:
+    """Ensure the relocated qcom,rmtfs-mem node exists in an extracted hybrid DTB."""
+    with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
+        subprocess.run(
+            ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, dtb_path],
+            check=True,
+        )
+        dts_txt = open(tf.name, "r", encoding="utf-8").read()
+        try:
+            dts_txt = replace_node(dts_txt, RMTFS_MEM_PATH, RMTFS_MEM_TEMPLATE)
+        except KeyError:
+            dts_txt = insert_after_node(
+                dts_txt, "/reserved-memory/splash_region", "\n" + RMTFS_MEM_TEMPLATE
+            )
+        with open(tf.name, "w", encoding="utf-8") as f:
+            f.write(dts_txt)
+        subprocess.run(
+            ["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", dtb_path, tf.name],
+            check=True,
+        )
 
 
 def render_adsp_ml(status: str) -> str:
