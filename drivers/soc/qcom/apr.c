@@ -367,9 +367,10 @@ static int apr_device_probe(struct device *dev)
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
 	int ret;
 
+	adev->svc.callback = adrv->gpr_callback;
 	ret = adrv->probe(adev);
-	if (!ret)
-		adev->svc.callback = adrv->gpr_callback;
+	if (ret)
+		adev->svc.callback = NULL;
 
 	return ret;
 }
@@ -382,6 +383,7 @@ static void apr_device_remove(struct device *dev)
 
 	if (adrv->remove)
 		adrv->remove(adev);
+	adev->svc.callback = NULL;
 	spin_lock(&apr->svcs_lock);
 	idr_remove(&apr->svcs_idr, adev->svc.id);
 	spin_unlock(&apr->svcs_lock);

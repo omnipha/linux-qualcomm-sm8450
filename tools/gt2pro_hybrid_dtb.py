@@ -2092,10 +2092,7 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t#clock-cells = <0>;
 \t\t\tclock-output-names = "fsgen";
 \t\t\t#sound-dai-cells = <1>;
-\t\t\tpinctrl-0 = <0x706 0x707>;
-\t\t\tpinctrl-names = "default";
 \t\t\tvdd-micb-supply = <0x600>;
-\t\t\tqcom,dmic-sample-rate = <600000>;
 \t\t\tstatus = "okay";
 \t\t\tphandle = <0x70e>;
 \t\t};
@@ -2118,19 +2115,19 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\tclocks = <0x708>;
 \t\t\tclock-names = "iface";
 \t\t\tlabel = "RX";
-\t\t\tqcom,din-ports = <0>;
+\t\t\tqcom,din-ports = <1>;
 \t\t\tqcom,dout-ports = <6>;
 \t\t\tpinctrl-0 = <0x705>;
 \t\t\tpinctrl-names = "default";
-\t\t\tqcom,ports-sinterval = /bits/ 16 <0x03 0x3f 0x1f 0x07 0x00 0x18f>;
-\t\t\tqcom,ports-offset1 = /bits/ 8 <0x00 0x00 0x0b 0x01 0x00 0x00>;
-\t\t\tqcom,ports-offset2 = /bits/ 8 <0x00 0x00 0x0b 0x00 0x00 0x00>;
-\t\t\tqcom,ports-hstart = /bits/ 8 <0xff 0x03 0xff 0xff 0xff 0x08>;
-\t\t\tqcom,ports-hstop = /bits/ 8 <0xff 0x06 0xff 0xff 0xff 0x08>;
-\t\t\tqcom,ports-word-length = /bits/ 8 <0x01 0x07 0x04 0xff 0xff 0x0f>;
-\t\t\tqcom,ports-block-pack-mode = /bits/ 8 <0xff 0x00 0x01 0xff 0xff 0x00>;
-\t\t\tqcom,ports-block-group-count = /bits/ 8 <0xff 0xff 0xff 0xff 0x00 0x00>;
-\t\t\tqcom,ports-lane-control = /bits/ 8 <0x01 0x00 0x00 0x00 0x00 0x00>;
+\t\t\tqcom,ports-sinterval = /bits/ 16 <0x03 0x3f 0x1f 0x07 0x00 0x18f 0xff>;
+\t\t\tqcom,ports-offset1 = /bits/ 8 <0x00 0x00 0x0b 0x01 0x00 0x00 0xff>;
+\t\t\tqcom,ports-offset2 = /bits/ 8 <0x00 0x00 0x0b 0x00 0x00 0x00 0xff>;
+\t\t\tqcom,ports-hstart = /bits/ 8 <0xff 0x03 0xff 0xff 0xff 0x08 0xff>;
+\t\t\tqcom,ports-hstop = /bits/ 8 <0xff 0x06 0xff 0xff 0xff 0x08 0xff>;
+\t\t\tqcom,ports-word-length = /bits/ 8 <0x01 0x07 0x04 0xff 0xff 0x0f 0xff>;
+\t\t\tqcom,ports-block-pack-mode = /bits/ 8 <0xff 0x00 0x01 0xff 0xff 0x00 0xff>;
+\t\t\tqcom,ports-block-group-count = /bits/ 8 <0xff 0xff 0xff 0xff 0x00 0x00 0xff>;
+\t\t\tqcom,ports-lane-control = /bits/ 8 <0x01 0x00 0x00 0x00 0x00 0x00 0xff>;
 \t\t\t#address-cells = <2>;
 \t\t\t#size-cells = <0>;
 \t\t\t#sound-dai-cells = <1>;
@@ -2224,14 +2221,6 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t"AMIC3", "MIC BIAS3",
 \t\t\t"AMIC4", "MIC BIAS3",
 \t\t\t"AMIC5", "MIC BIAS4",
-\t\t\t"VA DMIC0", "MIC BIAS3",
-\t\t\t"VA DMIC1", "MIC BIAS3",
-\t\t\t"VA DMIC2", "MIC BIAS1",
-\t\t\t"VA DMIC3", "MIC BIAS1",
-\t\t\t"TX DMIC0", "MIC BIAS3",
-\t\t\t"TX DMIC1", "MIC BIAS3",
-\t\t\t"TX DMIC2", "MIC BIAS1",
-\t\t\t"TX DMIC3", "MIC BIAS1",
 \t\t\t"TX SWR_INPUT0", "ADC1_OUTPUT",
 \t\t\t"TX SWR_INPUT1", "ADC2_OUTPUT",
 \t\t\t"TX SWR_INPUT0", "ADC3_OUTPUT",
@@ -2257,19 +2246,6 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t};
 \t\t\tcodec {
 \t\t\t\tsound-dai = <0x70f 1 0x70c 0 0x70b 0>;
-\t\t\t};
-\t\t\tplatform {
-\t\t\t\tsound-dai = <0x700>;
-\t\t\t};
-\t\t};
-
-\t\tva-dai-link {
-\t\t\tlink-name = "VA Capture";
-\t\t\tcpu {
-\t\t\t\tsound-dai = <0x701 110>;
-\t\t\t};
-\t\t\tcodec {
-\t\t\t\tsound-dai = <0x70e 0>;
 \t\t\t};
 \t\t\tplatform {
 \t\t\t\tsound-dai = <0x700>;
@@ -2354,6 +2330,107 @@ def sync_remoteproc_statuses(dtb_path: str) -> None:
             continue
         subprocess.run(
             ["fdtput", "-t", "s", dtb_path, node_path, "status", target],
+            check=True,
+        )
+
+
+AUDIO_ROUTING_LINE = (
+    '\t\taudio-routing = "IN1_HPHL", "HPHL_OUT", "IN2_HPHR", "HPHR_OUT", '
+    '"AMIC1", "MIC BIAS1", "AMIC2", "MIC BIAS2", "AMIC3", "MIC BIAS3", '
+    '"AMIC4", "MIC BIAS3", "AMIC5", "MIC BIAS4", '
+    '"TX SWR_INPUT0", "ADC1_OUTPUT", "TX SWR_INPUT1", "ADC2_OUTPUT", '
+    '"TX SWR_INPUT0", "ADC3_OUTPUT", "TX SWR_INPUT1", "ADC4_OUTPUT";'
+)
+
+
+def sync_audio_nodes(dtb_path: str) -> None:
+    """Sync soundwire@3210000 din-ports/ports-* and strip unpopulated VA DMIC route."""
+    with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
+        subprocess.run(
+            ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, dtb_path],
+            check=True,
+        )
+        dts_txt = open(tf.name, "r", encoding="utf-8").read()
+
+        def _va_macro(blk: str) -> str:
+            blk = del_prop(blk, "pinctrl-0")
+            blk = del_prop(blk, "pinctrl-names")
+            blk = del_prop(blk, "qcom,dmic-sample-rate")
+            return blk
+
+        def _swr1(blk: str) -> str:
+            blk = set_prop(blk, "qcom,din-ports", "\t\t\tqcom,din-ports = <1>;")
+            blk = set_prop(
+                blk,
+                "qcom,ports-sinterval",
+                "\t\t\tqcom,ports-sinterval = /bits/ 16 <0x03 0x3f 0x1f 0x07 0x00 0x18f 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-offset1",
+                "\t\t\tqcom,ports-offset1 = /bits/ 8 <0x00 0x00 0x0b 0x01 0x00 0x00 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-offset2",
+                "\t\t\tqcom,ports-offset2 = /bits/ 8 <0x00 0x00 0x0b 0x00 0x00 0x00 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-hstart",
+                "\t\t\tqcom,ports-hstart = /bits/ 8 <0xff 0x03 0xff 0xff 0xff 0x08 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-hstop",
+                "\t\t\tqcom,ports-hstop = /bits/ 8 <0xff 0x06 0xff 0xff 0xff 0x08 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-word-length",
+                "\t\t\tqcom,ports-word-length = /bits/ 8 <0x01 0x07 0x04 0xff 0xff 0x0f 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-block-pack-mode",
+                "\t\t\tqcom,ports-block-pack-mode = /bits/ 8 <0xff 0x00 0x01 0xff 0xff 0x00 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-block-group-count",
+                "\t\t\tqcom,ports-block-group-count = /bits/ 8 <0xff 0xff 0xff 0xff 0x00 0x00 0xff>;",
+            )
+            blk = set_prop(
+                blk,
+                "qcom,ports-lane-control",
+                "\t\t\tqcom,ports-lane-control = /bits/ 8 <0x01 0x00 0x00 0x00 0x00 0x00 0xff>;",
+            )
+            return blk
+
+        def _sound(blk: str) -> str:
+            return set_prop(blk, "audio-routing", AUDIO_ROUTING_LINE)
+
+        try:
+            dts_txt = replace_node_body(dts_txt, "/soc/codec@33f0000", _va_macro)
+        except KeyError:
+            pass
+        try:
+            dts_txt = replace_node_body(dts_txt, "/soc/soundwire@3210000", _swr1)
+        except KeyError:
+            pass
+        try:
+            dts_txt = replace_node_body(dts_txt, "/sound", _sound)
+        except KeyError:
+            pass
+        try:
+            dts_txt = delete_node(dts_txt, "/sound/va-dai-link")
+        except KeyError:
+            pass
+
+        with open(tf.name, "w", encoding="utf-8") as f:
+            f.write(dts_txt)
+        subprocess.run(
+            ["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", dtb_path, tf.name],
             check=True,
         )
 

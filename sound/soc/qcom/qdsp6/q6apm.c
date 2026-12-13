@@ -144,10 +144,43 @@ static int q6apm_get_apm_state(struct q6apm *apm)
 {
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
 								APM_CMD_GET_SPF_STATE, 0);
+	unsigned long deadline;
+	int rc;
+
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+	mutex_lock(&apm->lock);
+	deadline = jiffies + 5 * HZ;
+
+	/*
+	 * Early audio_pd startup can lag behind GPR channel registration, so
+	 * poll in 250ms steps instead of waiting a single 5s timeout on a
+	 * dropped/unanswered probe request.
+	 */
+	while (1) {
+		apm->result.opcode = 0;
+		apm->result.status = 0;
+
+		rc = gpr_send_pkt(apm->gdev, pkt);
+		if (rc < 0)
+			break;
+
+		rc = wait_event_timeout(apm->wait,
+					(apm->result.opcode == APM_CMD_GET_SPF_STATE) ||
+					(apm->result.opcode == APM_CMD_RSP_GET_SPF_STATE),
+					msecs_to_jiffies(250));
+		if (rc)
+			break;
+
+		if (time_after_eq(jiffies, deadline)) {
+			dev_err(&apm->gdev->dev, "CMD timeout for [%x] opcode\n",
+				APM_CMD_GET_SPF_STATE);
+			break;
+		}
+	}
+
+	mutex_unlock(&apm->lock);
 
 	return apm->state;
 }
@@ -325,9 +358,11 @@ static int __q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int gr
 	struct apm_cmd_shared_mem_unmap_regions *cmd;
 	struct q6apm *apm = dev_get_drvdata(dev->parent);
 	struct audioreach_graph_info *info;
+	uint32_t pos_mask = is_pos_buf ? APM_MMAP_TOKEN_MAP_TYPE_POS_BUF : 0;
 	uint32_t mem_map_handle;
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(sizeof(*cmd),
-						APM_CMD_SHARED_MEM_UNMAP_REGIONS, graph_id);
+						APM_CMD_SHARED_MEM_UNMAP_REGIONS,
+						(graph_id | pos_mask));
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -924,6 +959,9 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	const struct gpr_hdr *hdr = &data->hdr;
 	int graph_id, is_pos_buf;
 
+	if (!apm)
+		return 0;
+
 	result = data->payload;
 
 	switch (hdr->opcode) {
@@ -952,14 +990,19 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 			wake_up(&apm->wait);
 			break;
 		case APM_CMD_SHARED_MEM_UNMAP_REGIONS:
-			apm->result.opcode = hdr->opcode;
-			apm->result.status = 0;
-			rsp = data->payload;
+			apm->result.opcode = result->opcode;
+			apm->result.status = result->status;
+			graph_id = hdr->token & APM_MMAP_TOKEN_GID_MASK;
+			is_pos_buf = hdr->token & APM_MMAP_TOKEN_MAP_TYPE_POS_BUF;
 
-			info = idr_find(&apm->graph_info_idr, hdr->token);
-			if (info)
-				info->mem_map_handle = 0;
-			else
+			info = idr_find(&apm->graph_info_idr, graph_id);
+			if (info) {
+				if (is_pos_buf)
+					info->pos_buf_mem_map_handle = 0;
+				else
+					info->mem_map_handle = 0;
+			}
+			if (result->status)
 				dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
 					result->opcode);
 

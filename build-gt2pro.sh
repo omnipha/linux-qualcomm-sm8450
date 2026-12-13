@@ -357,6 +357,7 @@ dtb0 = gthyb.extract_dtb0_from_vendor_boot(vboot_path)
 with open(out_dtb, "wb") as f:
     f.write(dtb0)
 gthyb.sync_remoteproc_statuses(out_dtb)
+gthyb.sync_audio_nodes(out_dtb)
 
 with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
     subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, out_dtb], check=True)
