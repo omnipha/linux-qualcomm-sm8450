@@ -16,6 +16,16 @@
  *    three floats "X Y Z" (m/s^2), substitutes those values into the real
  *    iio-sensor-proxy callback. When the file is absent, real SLPI samples
  *    flow through untouched.
+ *
+ * 3. Corrects the SLPI accelerometer axes (#104). Measured on mb009
+ *    (2026-12-13, device held upright by the owner): the SLPI sample is
+ *    X=+0.8, Y=+9.7, Z=+2.6 m/s^2 and iio-sensor-proxy reports
+ *    AccelerometerOrientation=bottom-up, so the UI is upside down. The same
+ *    proxy maps a simulated Y=-9.81 to "normal" and Y=+9.81 to "bottom-up"
+ *    (X=+9.81 -> left-up, X=-9.81 -> right-up). The sensor's X and Y are
+ *    therefore both inverted relative to what the proxy expects. Negate both
+ *    before handing the sample to the proxy. The simulation file is applied
+ *    first and is not negated, so the #102 test vectors keep their meaning.
  */
 
 #define _GNU_SOURCE
@@ -271,6 +281,15 @@ static void wrapped_accel_cb(void *sensor, float x, float y, float z, void *user
 			z = sz;
 		}
 		fclose(f);
+	}
+
+	/* #104: SLPI reports X and Y with the opposite sign of what
+	 * iio-sensor-proxy's orientation mapping expects. A simulated
+	 * vector (file present and parsed) is already in proxy space.
+	 */
+	if (!f) {
+		x = -x;
+		y = -y;
 	}
 
 	if (real_accel_cb)
