@@ -118,7 +118,7 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
   )
   ```
 
-- **`out/ui-debs/*.deb`**: copied to `/opt/ui-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `upower` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback alongside `/opt/wifi-debs/` for `iw` and `rfkill`). Populate `out/ui-debs/` with `upower` and its direct runtime dependencies (plus `iw` / `rfkill` if not already in `/opt/wifi-debs/`):
+- **`out/ui-debs/*.deb`**: copied to `/opt/ui-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `upower` or `gnome-backgrounds` (`blobs-d.svg`) is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback alongside `/opt/wifi-debs/` for `iw` and `rfkill`). Populate `out/ui-debs/` with `upower`, its direct runtime dependencies, and `gnome-backgrounds` (plus `iw` / `rfkill` if not already in `/opt/wifi-debs/`):
 
   ```sh
   mkdir -p out/ui-debs
@@ -128,6 +128,7 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
       upower:arm64 libupower-glib3:arm64 \
       libgudev-1.0-0:arm64 libimobiledevice-1.0-6:arm64 \
       libplist-2.0-12:arm64 libpolkit-gobject-1-0:arm64 \
+      gnome-backgrounds:all \
       iw:arm64 rfkill:arm64
   )
   ```

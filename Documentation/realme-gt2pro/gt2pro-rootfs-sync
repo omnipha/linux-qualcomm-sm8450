@@ -197,7 +197,7 @@ fi
 if [ -d /opt/ssc-debs ] && { ! command -v ssccli >/dev/null 2>&1 || [ ! -x /usr/libexec/hexagonrpc/hexagonrpcd ]; }; then
 	dpkg -i --force-confold /opt/ssc-debs/*.deb >/run/ssc-debs-dpkg.log 2>&1 || true
 fi
-if [ -d /opt/ui-debs ] && [ ! -x /usr/libexec/upowerd ]; then
+if [ -d /opt/ui-debs ] && { [ ! -x /usr/libexec/upowerd ] || [ ! -f /usr/share/backgrounds/gnome/blobs-d.svg ]; }; then
 	dpkg -i --force-confold /opt/ui-debs/*.deb >/run/ui-debs-dpkg.log 2>&1 || true
 fi
 if [ -d /opt/audio-debs ] && { ! command -v aplay >/dev/null 2>&1 || [ ! -d /usr/share/alsa/ucm2 ]; }; then
@@ -582,6 +582,18 @@ PasswordAuthentication no
 PubkeyAuthentication yes
 EOF
 chmod 0644 "${ROOT}/etc/ssh/sshd_config.d/99-gt2pro-usb0.conf"
+
+# Provide D-Bus session activation for sm.puri.OSK0 so early deck startup calls queue for rudder (#78).
+if [ -x "${ROOT}/usr/bin/rudder" ] && [ -e "${ROOT}/usr/lib/systemd/user/mobi.phosh.OSK.service" ]; then
+	install -d -m 0755 "${ROOT}/usr/local/share/dbus-1/services"
+	cat > "${ROOT}/usr/local/share/dbus-1/services/sm.puri.OSK0.service" <<'EOF'
+[D-BUS Service]
+Name=sm.puri.OSK0
+Exec=/usr/bin/rudder --allow-replacement
+SystemdService=mobi.phosh.OSK.service
+EOF
+	chmod 0644 "${ROOT}/usr/local/share/dbus-1/services/sm.puri.OSK0.service"
+fi
 
 if [ -z "${ROOT}" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
 	systemctl daemon-reload >/dev/null 2>&1 || true

@@ -175,7 +175,7 @@ EOF
 		sudo cp -a "${OUT_DIR}/ui-debs/." "${mnt}/opt/ui-debs/"
 		sudo chown -R root:root "${mnt}/opt/ui-debs"
 		sudo chmod -R a+rX "${mnt}/opt/ui-debs"
-		if [ -x "${mnt}/usr/bin/dpkg" ] && ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' upower 2>/dev/null | grep -q "install ok installed"; then
+		if [ -x "${mnt}/usr/bin/dpkg" ] && { ! sudo chroot "${mnt}" dpkg-query -W -f='${Status}' upower 2>/dev/null | grep -q "install ok installed" || [ ! -f "${mnt}/usr/share/backgrounds/gnome/blobs-d.svg" ]; }; then
 			sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c 'dpkg -i --force-confold /opt/ui-debs/*.deb' >/dev/null 2>&1 || true
 		fi
 	fi
