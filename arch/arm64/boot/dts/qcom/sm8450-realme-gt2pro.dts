@@ -1262,6 +1262,11 @@
 	status = "disabled";
 };
 
+&remoteproc_mpss {
+	firmware-name = "qcom/sm8450/modem.mdt";
+	status = "okay";
+};
+
 &remoteproc_slpi {
 	firmware-name = "qcom/sm8450/slpi.mdt";
 	status = "okay";

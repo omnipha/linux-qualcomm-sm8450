@@ -92,7 +92,9 @@ def find_node_span(text: str, path: str) -> tuple[int, int]:
         sub = text[cur_start:cur_end]
         # Match child node directly inside current block at exact indentation depth_idx tabs
         indent = "\t" * depth_idx
-        pat = re.compile(rf'(?m)^{indent}{re.escape(part)}\s*\{{')
+        pat = re.compile(
+            rf'(?m)^{indent}(?:[A-Za-z_][A-Za-z0-9_]*:\s+)?{re.escape(part)}\s*\{{'
+        )
         m = pat.search(sub)
         if not m:
             raise KeyError(f"Node '{part}' not found while resolving '{path}'")
@@ -675,7 +677,6 @@ def patch_disable_stock_stubs(dts: str) -> str:
         "/soc/ufshc@1d84000",
         "/soc/ufsphy_mem@1d87000",
         "/soc/qcom,ipa@3e00000",
-        "/soc/remoteproc-mss@04080000",
         "/soc/cx_sdpm@634000",
         "/soc/mx_sdpm@636000",
         "/soc/qcom,msm-eud@88e0000",
@@ -2282,12 +2283,66 @@ def patch_add_mainline_nodes(dts: str) -> str:
 REMOTEPROC_STATUSES = {
     "/soc/remoteproc-adsp@03000000": "okay",
     "/soc/remoteproc-cdsp@32300000": "disabled",
+    "/soc/remoteproc-mss@04080000": "okay",
     "/soc/remoteproc-slpi@02400000": "okay",
 }
 
+MPSS_ML_TEMPLATE = """\t\tremoteproc-mss@04080000 {
+\t\t\tcompatible = "qcom,sm8450-mpss-pas";
+\t\t\treg = <0x4080000 0x10000>;
+\t\t\tinterrupts-extended = <0x01 0x00 0x108 0x01 0x54 0x00 0x01 0x54 0x01 0x01 0x54 0x02 0x01 0x54 0x03 0x01 0x54 0x07 0x01>;
+\t\t\tinterrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack", "shutdown-ack";
+\t\t\tclocks = <0x1f 0x00>;
+\t\t\tclock-names = "xo";
+\t\t\tpower-domains = <0x572 0x00 0x572 0x0c>;
+\t\t\tpower-domain-names = "cx", "mss";
+\t\t\tmemory-region = <0x53>;
+\t\t\tqcom,qmp = <0x41>;
+\t\t\tqcom,smem-states = <0x55 0x00>;
+\t\t\tqcom,smem-state-names = "stop";
+\t\t\tfirmware-name = "qcom/sm8450/modem.mdt";
+\t\t\tstatus = "__MPSS_STATUS__";
+\t\t\tphandle = <0x315>;
+
+\t\t\tglink-edge {
+\t\t\t\tinterrupts-extended = <0x47 0x02 0x00 0x01>;
+\t\t\t\tmboxes = <0x47 0x02 0x00>;
+\t\t\t\tlabel = "modem";
+\t\t\t\tqcom,remote-pid = <0x01>;
+\t\t\t};
+\t\t};"""
+
+
+def render_mpss_ml(status: str) -> str:
+    return MPSS_ML_TEMPLATE.replace("__MPSS_STATUS__", status)
+
 
 def sync_remoteproc_statuses(dtb_path: str) -> None:
-    """Sync remoteproc node statuses in an extracted hybrid DTB blob."""
+    """Sync remoteproc node definitions and statuses in an extracted hybrid DTB."""
+    mpss_path = "/soc/remoteproc-mss@04080000"
+    compat = subprocess.run(
+        ["fdtget", dtb_path, mpss_path, "compatible"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if compat.returncode == 0 and compat.stdout.strip() != "qcom,sm8450-mpss-pas":
+        with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
+            subprocess.run(
+                ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, dtb_path],
+                check=True,
+            )
+            dts_txt = open(tf.name, "r", encoding="utf-8").read()
+            dts_txt = replace_node(
+                dts_txt, mpss_path, render_mpss_ml(REMOTEPROC_STATUSES[mpss_path])
+            )
+            with open(tf.name, "w", encoding="utf-8") as f:
+                f.write(dts_txt)
+            subprocess.run(
+                ["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", dtb_path, tf.name],
+                check=True,
+            )
+
     for node_path, target in REMOTEPROC_STATUSES.items():
         cur = subprocess.run(
             ["fdtget", dtb_path, node_path, "status"],
@@ -2479,6 +2534,12 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t};
 \t\t};"""
     dts = replace_node(dts, "/soc/remoteproc-slpi@02400000", slpi_ml)
+
+    dts = replace_node(
+        dts,
+        "/soc/remoteproc-mss@04080000",
+        render_mpss_ml(REMOTEPROC_STATUSES["/soc/remoteproc-mss@04080000"]),
+    )
 
     pmic_glink_ml = """\t\tqcom,pmic_glink {
 \t\t\tcompatible = "qcom,sm8450-pmic-glink", "qcom,pmic-glink";
