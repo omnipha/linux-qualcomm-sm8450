@@ -1,44 +1,59 @@
-# Hardware & Bring-Up Status — realme GT 2 Pro (`SM8450` / `RE547F`)
+<div align="center">
 
-Measured status for the `realme GT 2 Pro` test unit (`mb009`, `RMX3300` CN hardware, device `RE547F`, serial `b45e5986`, unlocked bootloader `orange`, active slot `a`).
+# 📱 realme GT 2 Pro · `RE547F`
 
-## Verified Baseline
+![Model](https://img.shields.io/badge/model-RMX3300%20%2F%20RMX3301-FFBB00)
+![SoC](https://img.shields.io/badge/SoC-Snapdragon%208%20Gen%201%20(SM8450)-325EA8)
+![State](https://img.shields.io/badge/state-mostly%20working-brightgreen)
+![Units](https://img.shields.io/badge/measured%20on-1%20unit-lightgrey)
 
-- **Date measured:** `2026-12-11`
-- **Repository commit:** `28e5916c1` (`omnipha/linux-qualcomm-sm8450`, `main`; `mb009` runs the matching clean build `7.3.0-g28e5916c1944` with identical `/boot/{Image,boot.img,vendor_boot.img,initramfs.cpio.lz4}` SHA-256 to `out/dist/SHA256SUMS`)
-- **Running kernel:** `7.3.0-g28e5916c1944 #1 SMP PREEMPT Sun Dec 06 10:52:05 UTC 2026 aarch64` (Clang 21.1.8 / LLD 21.1.8)
-- **Flashed images (slot `a`, verified `/boot` SHA-256 against `out/dist/SHA256SUMS`):**
-  - `boot_a` (`out/dist/boot.img`, `24,166,400` B): `48991d027152d28f836c0a16dcac58e38267daa60ca4141b430381c82adfda37`
-  - `vendor_boot_a` (`out/dist/vendor_boot.img`, `14,602,240` B): `3d65c121e1a05cf46a36ca4979818eddbf7f4adfabbeb2b3057bfad97d661447`
-- **Userspace (`PARTLABEL=linux` on `/dev/sda15`, `207.8G` `ext4`):**
-  - `Debian GNU/Linux forky/sid` (`aarch64`), `0` failed systemd units (`systemctl --failed`).
-  - UI stack running under `deck.service` as `user` (`uid 1000`):
-    - `deck` `0.59.0-1omnipha8` (`/usr/libexec/deck`)
-    - `keel` `0.59.0-1omnipha7` (`/usr/bin/keel`)
-    - `rudder` `0.59.0-1omnipha8` (`/usr/bin/rudder --allow-replacement`, `omnipha/rudder` `673aff6`)
+[⬅ Back to overview](../../README.md) · [🔬 Full measurements](status-details.md) · [🛠️ Build](BUILD.md) · [💿 OTA updates](ota-kernel-update.md)
 
-## Subsystem Matrix (`mb009`, `7.3.0-g28e5916c1944` / `28e5916c1`)
+</div>
 
-| Subsystem | Status | Observed Evidence on `mb009` |
-|---|---|---|
-| Boot / UFS (`ufshc@1d84000`) | Working | `sda` (`234.6G`, `sda15` mounted `/`) and `sde` (`boot_a`/`vendor_boot_a`) active; OTA via [`gt2pro-kernel-update`](gt2pro-kernel-update) verified |
-| CPU Frequency Scaling (`17d91000.qcom,cpufreq-hw`) | Working | `qcom-cpufreq-hw` probes `0`; `schedutil` active across all 3 clusters (`policy0` `0.31-1.79 GHz`, `policy4` `0.63-2.50 GHz`, `policy7` `0.81-2.84 GHz`), load scaling verified (`7.3.0-gf166856e8264-dirty`, `2026-12-11`) |
-| USB-C Gadget (`1d6b:0104`) | Working | `usb0` (`172.16.42.1/24`) + `ttyGS0` + SSH (`root@172.16.42.1`) active |
-| Display (`ae01000.display-controller`) | Working | `card1-DSI-1` connected (`ae94000.dsi.0` backlight, `hbm` & `panel_state` sysfs), DSC 1.2 RC matched; HBM pulse (`rdctrld=0x28 -> 0xe0 -> 0x28`, `rddisbv=0x00a0 -> 0x0eff -> 0x00a0`) verified via `tools/s6e3hc3_hbm.py` (`7.3.0-g425db4ed8302-dirty`, `2026-12-11`) |
-| GPU (`3d00000.gpu` / Adreno 730) | Working | `renderD128` active; early fbdev open skips premature firmware load (`#60`); `3d6a000.gmu` loads `qcom/a730_sqe.fw` and `qcom/gmu_gen70000.bin` (`GMU v4.0.5`) cleanly on first userspace DRM open with 0 errors |
-| Touchscreen & Keys | Working | `event0` (`pmic_pwrkey`), `event1` (`pmic_resin`), `event2` (`uinput-goodix`), `event3` (`Synaptics TCM Oncell Touchscreen`), `event4` (`gpio-keys`), `event5` (`qcom-hv-haptics`) |
-| WLAN (`ath11k_pci` / WCN6855) | Working | `gt2pro-wifi-init.service` active; `wlp1s0` up with deterministic MAC provisioning |
-| Bluetooth (`hci_uart` / WCN6855, RFCOMM/BNEP/HIDP) | Working | `gt2pro-bt-init.service` active; `hci0` `UP RUNNING` (`HCI 5.3`, `Class 0x6c0000`); `rfcomm`, `bnep`, `hidp`, `uhid` modules active; `rfcomm listen` succeeds; `bluetoothd` logs 0 protocol 93/BNEP errors |
-| Flash LEDs & Battery (`qcom-battmgr`) | Partial (LEDs working; `qcom-battmgr` VADC fallback while ADSP deferred `#64`) | `/sys/class/leds/{amber:flash,white:flash}` active; `qcom-battmgr-{bat,usb,wls}` bound; while `pmic_glink` `charger_pd` is offline (ADSP deferred), `pmk8350_vadc` IIO fallback provides `bat/present` (`1`), `bat/voltage_now` (`4354215` uV), `usb/online` (`1`), and `usb/voltage_now` (`4984768` uV), while ADSP-backed properties (`bat/status`, `bat/capacity`, `wls/online`) return `-ENODATA` (`No data available`) instead of `-EAGAIN` and `uevent` succeeds (`mb009`, `7.3.0-g7f3d55169cdc-dirty`, `2026-12-11`) |
-| Cameras (`camcc-sm8450`, `i2c-qcom-cci`, `qcom-camss`, `at24`, `ak7375`) | Partial (sensors, EEPROMs, AK7377 VCM working; BU63169 OIS blocked) | `/dev/media0`, `/dev/video0..16`, `/dev/v4l-subdev0..32`; sensors `imx766 9-0010` (`msm_csiphy1`), `s5kjn1 10-0010` (`msm_csiphy3`), `gc02m1 7-0037` (`msm_csiphy5`), `imx615 8-0010` (`msm_csiphy4`), EEPROMs `at24 9-0050` (`24c128`), `10-0050` (`24c256`), `7-0052` (`24c64`), `8-0054` (`24c64`), and rear main VCM `ak7377 9-000c` (`asahi-kasei,ak7377`, `/dev/v4l-subdev32`, `focus_absolute 0..4095`, `pm8010i_l6` `2.8V`, I²C readback `0x1230` at `291`) probe `0` |
-| QSEECOM TEE (`qcom_scm`, `qcom_qseecom_tee`) | Working (out-of-tree ABI) | `qcom_scm` logs `qseecom: found qseecom with version 0x1402000`; `qcom_qseecom` probes (`qcom.tz.uefisecapp`); `/dev/tee0` (`impl_id=5`) and `/dev/teepriv0` (`gen_caps=0x2`) active; ELF64 `goodixfp.mdt` loads as `app 6`, client open/invoke and listener register/unregister verified |
-| Goodix G7 Fingerprint (`goodix_fp_spi`, `pm8350c_l11`, `goodixfp` TA) | Partial (transport, HW IRQ, Oplus G7 TA identify/init/capture, QSEE FS/GPFS & read-only RPMB storage, optical HBM hook, read-only HAL auth skeleton & `keymaster64 (517,2)` -> `goodixfp (1000,10)` HMAC provisioning verified; enrollment disabled / no templates; HAT minting disabled / `blocked-at-0x21001` without hardware RPMB `#58`) | `goodix_fp fingerprint: probed (irq=178, firmware=goodixfp)`, `/dev/goodix_fp`, `uinput-goodix` (`event2`); `GF_IOC_ENABLE_POWER` (`pm8350c_l11` `3008mV` / `100mA`) + `GF_IOC_RESET` (`gpio41`) + `GF_NETLINK_PROTO 25` (`32`B `0100` RX on `gpio40` IRQ `178`, stops on `GF_IOC_DISABLE_IRQ`) + `GF_IOC_INPUT_KEY_EVENT` (`[(1, 212, 1), (0, 0, 0), (1, 212, 0), (0, 0, 0)]`); `tools/qseecom_fs_listener.py` (`fs=0xa` `20480`B, `gpfs=0x7000` `516096`B, optional `rpmb=0x2000` `28672`B read-only over `/dev/bsg/0:0:0:49476`) + `tools/goodix_g7_identify.py` via `/dev/teepriv0` + `/dev/tee0` (`40B` envelope + `48B` module header): `sensor_pre_detect` (`1002,0` `errno=0`), `sensor_detect` (`1002,1` `errno=0`, `sensor_type=3`, `chip_type=0x103`, `102x108`), `sensor_init` (`1002,2` `errno=0`, cold GPFS writes `gf_otp_0.so`/`gf_otp_0.so_bak` `100`B + FS write `gf_otp_0.so.unlocked` `176`B, warm GPFS readback `4`B+`100`B & FS `open`/`lseek`), `sensor_get_irq_type` (`1002,5` `errno=0`), `sensor_wakeup`/`sleep` (`1002,9/8` `errno=0`), `fpcore_gen_challenge` (`1000,14` `errno=0`); optical HBM illumination hook (`panel-samsung-s6e3hc3` `hbm`/`panel_state` sysfs + `tools/s6e3hc3_hbm.py` on `7.3.0-g425db4ed8302-dirty`, `2026-12-11`) verified (`0x53 0xe0`, `0x51 0x0e 0xff`, `rdctrld 0x28 -> 0xe0 -> 0x28`); end-to-end TA capture probe (`tools/goodix_g7_capture.py`, `7.3.0-g425db4ed8302-dirty`, `2026-12-11`) under HBM pulse verified `sensor_capture_img` (`1002,3` `errno=0`), `delmar_sensor_read_image` (`1002,101` `errno=0`), `pt_capture_image` (`1003,12` `errno=0`) and confirmed production `goodixfp` TA keeps `102x108` (`22,032`B) raw frames TZ-internal (`1004` `GF_TARGET_DUMP` omitted); HAL skeleton (`tools/goodix_g7_hal.py`, `7.3.0-g425db4ed8302-dirty`, `2026-12-11`) verified `algo_init` (`1001,0` `errno=0`, `cali_flags=0x10`), `fpcore_init_finished` (`1000,13` `errno=0`), `algo_get_version_oppo` (`1001,203` `errno=0`, `'v03.02.00.34.07'`), `fpcore_set_active_group` (`1000,0` `errno=0`), `fpcore_enumerate` (`1000,7` `errno=0`, `[]`), `fpcore_screen_state` (`1000,11` `errno=0`), `fpcore_authenticate` (`1000,1` `errno=0`), HBM capture (`1001,101` + `1002,3` + `1002,101` `errno=0`), read-only zero-template `algo_authenticate` (`1001,2` `errno=1004` `GF_ERROR_BAD_PARAMS` — TA `algo_do_authenticate` `"no finger is available"`), Keymaster/HAT provisioning (`keymaster64` `(517,2)` `ret=0x0 status=0x0 off=12 len=152` -> `fpcore_set_hmac_key` `(1000,10 len=432)` `errno=0 (GF_SUCCESS)`, `fpcore_reset_lockout` `(1000,18 len=248)` `errno=0 (GF_SUCCESS)` with `gf_config[28]==0`), and Gatekeeper storage readback (`rpmb=0x2000` `0x102` reads `addr=0x006c` `cnt=34` + `addr=0x008e` `cnt=14` -> `gk_storage_init` succeeds; `GK_ENROLL_TEE` `0x21001` stops at `0x103` write `addr=0x006e` `cnt=2` `wc=37241` with `status=-1` `0xffffffff` in `readonly` mode or `status=-9` `0xfffffff7` in `virtual` mode; `#58` confirmed no non-RPMB backend exists in `keymaster_a`); `spi@*` remain `disabled` (TZ-owned) |
-| Sensors & SLPI (`2400000.remoteproc-slpi`, `fastrpc`, `qrtr-smd`/`qrtr-tun`, `oplus-sensor-devinfo`) | Working (accel, gyro, mag, compass, SAR, front light/proximity + rear `cct_rear`/`tcs3408` on SLPI/SSC; `gt2pro-sensor-proxy-fix.so` D-Bus `PropertiesChanged` broadcast + `gt2pro-accel-test` sim hook for `#102`; mount matrix `#81` & upstream `iio-sensor-proxy` race `#73` open) | `/sys/class/remoteproc/remoteproc1` (`name=slpi`, `state=running`, `qcom/sm8450/slpi.mdt`); `/dev/fastrpc-sdsp`, `/dev/qrtr-tun`, `/dev/rpmsg_ctrl0..1` active; `qrtr-lookup` lists `svc=400` (`node=9, port=12`, Snapdragon Sensor Core); `oplus-sensor-devinfo` (`soc:oplus_sensor`) populates SMEM `130` (`4684` B: `als(name=2 bus=2 irq=14) ps(name=2 bus=2 irq=14) cct_rear(name=1 bus=4 pub=7)`); Debian `forky` packages (`qrtr-tools`, `libssc2`/`libssc-bin`, `iio-sensor-proxy`, `hexagonrpcd`, `protection-domain-mapper`, `tqftpserv`), vendor/ODM/persist sensor configs, `gt2pro-sensors-init`, `gt2pro-sensor-proxy-fix.so`, `gt2pro-accel-test`, and `gt2pro-rootfs-sync` installed; `ssccli` streams `accelerometer`, `gyroscope`, `magnetometer`, `compass`, `light`, `proximity` live (mount matrix all-0 fallback tracked in `#81`); `monitor-sensor` exposes accel (`face-up`), ALS (`0.0 lux`), proximity (`near: 0`), compass (`#68`, `7.3.0-gbeb31b53b71a-dirty`, `2026-12-13`); simulated `left-up`/`right-up`/`bottom-up`/`normal` -> `keel` transforms `1`/`3`/`2`/`0` and flat/locked no-op verified (`#102`, `2026-12-13`) |
-| Audio (`remoteproc-adsp`, SoundWire, `snd-sc8280xp`, `wcd938x`, `tfa98xx`) | Working (`SM8450-HDK` card + PipeWire `WCD938x` analog output/mic + dual `tfa9874` stereo speakers on `TERT_MI2S_RX` working via UCM2 with `0` `CMD timeout` / `din-ports` mismatch warnings `#98`/`#99`, `/dev/fastrpc-adsp`/CDSP active `#100`, and short-buffer `snd_pcm_drain()` returning `0` `#101`) | `remoteproc0` (`adsp`, `qcom/sm8450/adsp.mdt`) and `remoteproc1` (`cdsp`, `qcom/sm8450/cdsp.mdt`) `running`, `/dev/fastrpc-{adsp,cdsp,cdsp-secure}` active (`#100`); `devices_deferred` empty; `/proc/asound/cards` shows `0 [SM8450HDK]: sm8450 - SM8450-HDK` (`MultiMedia1..4`); `wcd938x` bound on `swr1`/`swr2` (`soundwire@3210000` `qcom,din-ports = <1>`, unused `va-dai-link` / VA DMIC route removed `#99`); `a94000.i2c-ml` (`i2c-7`) probes `tfa98xx` `7-0034` (`SpkrLeft`) & `7-0035` (`SpkrRight`, rev `0x0c74` TFA9874) with `/lib/firmware/tfa98xx.cnt` in `no_dsp` (`ext_dsp=0`) mode (`#98`); `TERT_MI2S_RX` (`dai@20`, `S24_LE`, `LPASS_CLK_ID_TER_MI2S_IBIT=3072000` Hz) drives both amps (`PLLS=1`, `CLKS=1`, `TDMSTAT=1`, `SWS=1`, `MANSTATE=9`, `VDDPS` boost `4.19V->5.59V`/`4.18V->6.07V` on stereo tone and `5.64V`/`5.26V` on per-channel L/R isolation); `alsa-utils`, `alsa-ucm-conf`, `SM8450-HDK-tplg.bin` (`device20`), and `SM8450-HDK` UCM2 profile installed (`gt2pro-rootfs-sync`); `wpctl status` exposes `Built-in Audio TFA9874 Stereo Speakers` (`hw:0,1`, default sink, priority `250`), `Built-in Audio WCD938x Analog Output` (`hw:0,0`, priority `200`; disabled/unrouted by UCM2 `HeadphoneDisableSeq.conf` when `Speaker` is active until `Headphones` is enabled), & `Built-in Audio WCD938x Analog Microphone` (`hw:0,2`); `aplay -D hw:0,0`/`hw:0,1`/`pipewire` (`EXIT=0`), `arecord -D hw:0,2` (`rms0=4236.28`, `EXIT=0`), and single-buffer `snd_pcm_set_params(..., latency=100000)` + `snd_pcm_writei(4800)` + `snd_pcm_drain()` (`drain=0` in `98.1ms` cold / `100.1ms` warm on `hw:0,0` with `Headphones` enabled, `99.7ms` / `100.8ms` on `hw:0,1`; `7.3.0-g758bbfec14b3` / `758bbfec1`, `mb009`, `2026-12-13`, `#101`) verified |
+✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-## Open / Blocked Items
+Measured on one unit, kernel `7.3.0-g28e5916c1944` and later. Results do not transfer to other units or models.
 
-- **Audio / ADSP / CDSP (`#98`, `#99`, `#100`, `#101` closed)**: `remoteproc0` (`adsp`) and `remoteproc1` (`cdsp`) run with `/dev/fastrpc-{adsp,cdsp,cdsp-secure}` active (`#100`), `SM8450-HDK` sound card (`wcd938x` + `rx_macro`/`tx_macro`/`va_macro` + dual `tfa9874` stereo speakers on `i2c@a94000` / `TERT_MI2S_RX` `#98`) is registered with `devices_deferred` empty, `qcom-apm` `1001021`/`100100d` timeouts, `soundwire@3210000` `din-ports` mismatch, and unpopulated `VA_CODEC_DMA_TX_0` route are resolved (`#99`), PipeWire `Built-in Audio` (`TFA9874 Stereo Speakers` / `WCD938x Analog Output` / `Analog Microphone`) works via UCM2 (`#68`, `#98`), and `q6apm-dai` hardware pointer wrap at `buffer_size` fixes short single-buffer `snd_pcm_drain()` `-EIO` (`#101`, `7.3.0-g758bbfec14b3`, `mb009`, `2026-12-13`; note UCM2 keeps `hw:0,0` unrouted when `Speaker` priority `250` is active unless `Headphones` is enabled).
-- **Issue `#68` / `#73` / `#81` (SLPI SSC)**: SLPI (`qcom/sm8450/slpi.mdt`), `/dev/fastrpc-sdsp`, QRTR `svc=400`, `hexagonrpcd` (`-d sdsp`), `iio-sensor-proxy`, `oplus-sensor-devinfo` (SMEM `130`), and sensor registry/configs are active (`ssccli` streams accel/gyro/mag/compass/light/proximity live; `monitor-sensor` exposes accel/ALS/proximity/compass). Remaining sensor gaps are tracked in `#73` (Debian packaging/`PropertiesChanged` race) and `#81` (all-0 firmware mount matrix).
-- **Issue `#25` / `#53` (ROHM `BU63169` OIS, upstream CAMSS gap)**: Blocked — `#53` supersedes the OIS sub-item of closed `#33`; `BU63169` requires proprietary DSP firmware blobs (`.prog`/`.coeff`) and an upstream OIS subsystem does not exist (`linux-next` checked `2026-12-10`); `linux-next` also still lacks `qcom,sm8450-camss` (upstream `linux-media` has only an unmerged `changes-requested` v1 Waipio series, while local SM8450 CAMSS support works on `mb009`). Rear main `AK7377` VCM (`asahi-kasei,ak7377` at `9-000c`) is now wired and verified.
-- **Issue `#26` / `#54` / `#55` / `#56` / `#57` / `#58` (Goodix optical G7 fingerprint)**: Partial (`#54` out-of-tree QSEECOM TEE ABI, ELF64 `goodixfp.mdt` load/invoke/listener, `goodix_fp_spi` `/dev/goodix_fp` + `pm8350c_l11` + `GF_NETLINK_PROTO 25` hardware IRQ + `uinput-goodix`, Oplus `G_OPTICAL_G7` TA init/capture/storage/HBM hooks via `tools/goodix_g7_identify.py`, `tools/goodix_g7_capture.py`, `tools/qseecom_fs_listener.py`, and `tools/s6e3hc3_hbm.py` verified; `#55` `tools/goodix_g7_hal.py` read-only HAL skeleton & `1000`/`1001`/`1002` authenticate path verified up to the zero-template `1001,2` `errno=1004` `GF_ERROR_BAD_PARAMS` boundary on `mb009`, `7.3.0-g425db4ed8302-dirty`, `2026-12-11`; `#56` Keymaster `(517,2)` -> `goodixfp` `(1000,10)` HMAC provisioning and `69B` `hw_auth_token_t` packing/issuer wired in `tools/goodix_g7_hal.py` and probed read-only; `#57` read-only `0x2000` (`28,672`B 4K-aligned) UFS BSG RPMB listener added to `tools/qseecom_fs_listener.py`, unblocking `gk_storage_init()` via `0x102` readback of `GK22` (`0x006c`/`0x008e`, `12,288`B) so `GK_ENROLL_TEE` no longer returns `-30`; `#58` decision (`2026-12-11`): `keymaster_a` RE confirmed no non-RPMB Gatekeeper backend exists (`open_storage_platform` `0x1a028` hardcodes `qsee_stor_device_init(3, ...)` -> `GK22`, `qsee_sfs_open("gk_sfs_file")` never hits `0xa`/`0x7000`, and stock `gk_*` always runs with `persist.vendor.rpmb.enable.state=1` + `qseecomd` `librpmb.so`); Gatekeeper HAT minting stays disabled without hardware RPMB `0x103` writes authenticated by the fused hardware RPMB key, and the `goodixfp` HAT chain is `blocked-at-0x21001`) — `/dev/spidev*` is not exposed because SPI buses are TrustZone/QSEE-owned (`spi@*` `disabled`), production TA keeps raw frames TZ-internal (`1004` omitted), `keymaster64 GK_ENROLL_TEE` (`0x21001`) HAT minting is `blocked-at-0x21001` (`0x103` `RPMB_WRITE`, `addr=0x006e`, `wc=37241`) unless an explicit future policy permits hardware RPMB writes, and template enrollment + system bio daemon integration remain out of scope/unimplemented.
+## 🧱 Core
+
+| | Area | State | Open |
+|---|---|---|---|
+| ✅ | Boot, storage | Boots from flashed boot images, UFS, OTA kernel updates | |
+| ✅ | CPU frequency | 3 clusters, schedutil, load scaling | |
+| 🟡 | Persistent rootfs | Debian `forky`, deck session, 0 failed units | |
+
+## 🖥️ Display and input
+
+| | Area | State | Open |
+|---|---|---|---|
+| ✅ | Display | DSI panel with backlight and HBM control | |
+| ✅ | GPU | Adreno 730, GMU firmware loads cleanly | |
+| ✅ | Touch, keys | Synaptics TCM, power and volume keys | |
+| ✅ | Haptics | `qcom-hv-haptics` | |
+
+## 📡 Connectivity
+
+| | Area | State | Open |
+|---|---|---|---|
+| ✅ | Wi-Fi | WCN6855, deterministic MAC | |
+| ✅ | Bluetooth | `hci0` up, RFCOMM, BNEP, HIDP | |
+| ✅ | USB | Composite gadget, SSH over `usb0` | |
+| ⚪ | Modem, GPS, NFC | Not measured | |
+
+## 🔊 Media and sensors
+
+| | Area | State | Open |
+|---|---|---|---|
+| ✅ | Audio | Headphone and mic via WCD938x, dual speakers | |
+| 🟡 | Cameras | 4 sensors, EEPROMs, VCM | OIS blocked |
+| ✅ | Sensors | Accel, gyro, magnetometer, light, proximity | |
+| 🟡 | Fingerprint | Goodix G7 transport, TA load, capture | Enrollment, key minting |
+| 🟡 | Battery, charger | VADC fallback readings | ADSP charger |
+| ✅ | Flash LEDs | Amber and white | |
+
+## 🔗 Evidence
+
+[Full measurements](status-details.md) · [Build](BUILD.md) · [OTA updates](ota-kernel-update.md) · [USB gadget](USB-GADGET.md) · [Open issues](https://github.com/omnipha/linux-qualcomm-sm8450/issues)
+
+Firmware comes from the device's own partitions and the Linux firmware archive. Not an installer: flashing can brick the phone or erase data.
