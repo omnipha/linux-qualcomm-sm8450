@@ -77,6 +77,69 @@ if [ -f "${REG_ROOT}/sns_reg_version" ] && [ ! -e "${REG_DIR}/sns_reg_version" ]
 	ln -sf ../sns_reg_version "${REG_DIR}/sns_reg_version"
 fi
 
+# Stock persist and waipio_qrd_*.json leave .placement all-zero while SLPI
+# already applies .orient (-x,-y,+z on bmi26x; +x,+y,+z on ak0991x) to samples.
+# Populate the 3x3 identity rotation in placement[0..8] whenever all-zero so
+# libssc does not log the all-0 fallback warning while preserving any calibrated
+# non-zero placement.
+ensure_identity_placement() {
+	reg_name="$1"
+	owner="$2"
+	reg_file="${REG_DIR}/${reg_name}"
+
+	if [ -f "${reg_file}" ] && grep -Eq '"[0-8]":[[:space:]]*\{[^}]*"data":[[:space:]]*"[^"}]*[1-9]' "${reg_file}"; then
+		return 0
+	fi
+
+	printf '{"%s":{"owner":"%s","0":{"type":"flt","ver":"0","data":"1"},"1":{"type":"flt","ver":"0","data":"0"},"2":{"type":"flt","ver":"0","data":"0"},"3":{"type":"flt","ver":"0","data":"0"},"4":{"type":"flt","ver":"0","data":"1"},"5":{"type":"flt","ver":"0","data":"0"},"6":{"type":"flt","ver":"0","data":"0"},"7":{"type":"flt","ver":"0","data":"0"},"8":{"type":"flt","ver":"0","data":"1"},"9":{"type":"flt","ver":"0","data":"0"},"10":{"type":"flt","ver":"0","data":"0"},"11":{"type":"flt","ver":"0","data":"0"}}}\n' \
+		"${reg_name}" "${owner}" > "${reg_file}"
+}
+
+ensure_cfg_identity_placement() {
+	cfg_file="${CFG_DIR}/$1"
+	[ -f "${cfg_file}" ] || return 0
+
+	if awk '
+		/"\.placement":[[:space:]]*\{/ { in_p=1; depth=0 }
+		in_p {
+			if (/"[0-8]":[[:space:]]*\{/) key=1
+			if (key && /"data":/) {
+				key=0
+				if ($0 ~ /"data":[[:space:]]*"[^"]*[1-9]/) found=1
+			}
+			t=$0; o=gsub(/\{/, "{", t); c=gsub(/\}/, "}", t)
+			depth += o - c
+			if (depth <= 0) in_p=0
+		}
+		END { exit(found ? 0 : 1) }
+	' "${cfg_file}"; then
+		return 0
+	fi
+
+	tmp_cfg="$(mktemp "${TMPDIR:-/tmp}/gt2pro-cfg.XXXXXX")"
+	awk '
+		/"\.placement":[[:space:]]*\{/ { in_p=1; depth=0 }
+		in_p {
+			if (/"[048]":[[:space:]]*\{/) diag=1
+			if (diag && /"data":[[:space:]]*"0(\.0)?"/) {
+				sub(/"0(\.0)?"/, "\"1.0\"")
+				diag=0
+			}
+			t=$0; o=gsub(/\{/, "{", t); c=gsub(/\}/, "}", t)
+			depth += o - c
+			if (depth <= 0) { in_p=0; diag=0 }
+		}
+		{ print }
+	' "${cfg_file}" > "${tmp_cfg}"
+	touch -r "${cfg_file}" "${tmp_cfg}"
+	mv -f "${tmp_cfg}" "${cfg_file}"
+}
+
+ensure_identity_placement "bmi26x_0_platform.placement" "sns_bmi26x"
+ensure_identity_placement "ak0991x_0_platform.placement" "sns_ak0991x"
+ensure_cfg_identity_placement "waipio_qrd_bmi26x.json"
+ensure_cfg_identity_placement "waipio_qrd_ak0991x.json"
+
 if getent group fastrpc >/dev/null 2>&1; then
 	chown -R root:fastrpc "${SENSORS_DIR}"
 else
