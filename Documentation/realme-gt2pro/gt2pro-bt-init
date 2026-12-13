@@ -1,5 +1,7 @@
 #!/bin/sh
-# Configure WCN6855 hci0 public BD address and power on (LE + BR/EDR) on boot.
+# Configure WCN6855 hci0 public BD address and enable LE before bluetoothd starts.
+# Leave hci0 powered off so bluetoothd can configure Wideband Speech (0x0047)
+# and Privacy (0x002f) before powering the controller on via AutoEnable.
 set -u
 
 BDADDR="${GT2PRO_BT_ADDR:-02:00:00:84:50:10}"
@@ -15,6 +17,9 @@ done
 
 i=0
 while [ "$i" -lt 40 ]; do
+	if btmgmt --index 0 info 2>/dev/null | grep -q "addr ${BDADDR}"; then
+		break
+	fi
 	btmgmt --index 0 public-addr "${BDADDR}" >>"${LOG}" 2>&1 || true
 	if btmgmt --index 0 info 2>/dev/null | grep -q "addr ${BDADDR}"; then
 		break
@@ -25,9 +30,12 @@ done
 
 i=0
 while [ "$i" -lt 40 ]; do
+	if btmgmt --index 0 info 2>/dev/null | grep -qE "current settings:.*\bpowered\b"; then
+		btmgmt --index 0 power off >>"${LOG}" 2>&1 || true
+	fi
 	btmgmt --index 0 le on >>"${LOG}" 2>&1 || true
-	btmgmt --index 0 power on >>"${LOG}" 2>&1 || true
-	if hciconfig hci0 2>/dev/null | grep -q "UP RUNNING"; then
+	if btmgmt --index 0 info 2>/dev/null | grep -qE "current settings:.*\ble\b" && \
+	   ! btmgmt --index 0 info 2>/dev/null | grep -qE "current settings:.*\bpowered\b"; then
 		break
 	fi
 	sleep 0.5
