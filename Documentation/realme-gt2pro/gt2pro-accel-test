@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Inject simulated accelerometer vectors into iio-sensor-proxy's live SSC
+# measurement callback (/run/gt2pro-accel-sim) without disabling or blocking
+# the real SLPI sensor source.
+# Installed into Debian rootfs at /usr/local/bin/gt2pro-accel-test.
+
+set -eu
+
+SIM_FILE="/run/gt2pro-accel-sim"
+
+usage() {
+	cat >&2 <<'EOF'
+Usage: gt2pro-accel-test <normal|left-up|right-up|bottom-up|flat|raw X Y Z|off|status>
+EOF
+	exit 2
+}
+
+write_vec() {
+	tmp="$(mktemp /run/gt2pro-accel-sim.XXXXXX)"
+	printf '%s %s %s\n' "$1" "$2" "$3" > "${tmp}"
+	chmod 0644 "${tmp}"
+	mv -f "${tmp}" "${SIM_FILE}"
+	printf 'sim: %s %s %s\n' "$1" "$2" "$3"
+}
+
+show_status() {
+	if [ -r "${SIM_FILE}" ]; then
+		printf 'sim_file: %s\n' "$(cat "${SIM_FILE}")"
+	else
+		printf 'sim_file: off (live SLPI)\n'
+	fi
+	gdbus call --system --dest net.hadess.SensorProxy \
+		--object-path /net/hadess/SensorProxy \
+		--method org.freedesktop.DBus.Properties.GetAll net.hadess.SensorProxy || true
+	DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/1000/bus}" \
+		gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
+		--object-path /org/gnome/Mutter/DisplayConfig \
+		--method org.gnome.Mutter.DisplayConfig.GetCurrentState || true
+}
+
+[ "$#" -ge 1 ] || usage
+
+case "$1" in
+	normal)    write_vec "0.0" "-9.81" "0.0" ;;
+	left-up)   write_vec "9.81" "0.0" "0.0" ;;
+	right-up)  write_vec "-9.81" "0.0" "0.0" ;;
+	bottom-up) write_vec "0.0" "9.81" "0.0" ;;
+	flat)      write_vec "0.0" "0.0" "9.81" ;;
+	raw)
+		[ "$#" -eq 4 ] || usage
+		write_vec "$2" "$3" "$4"
+		;;
+	off)
+		rm -f "${SIM_FILE}"
+		printf 'sim: off (live SLPI)\n'
+		;;
+	status)
+		show_status
+		;;
+	*)
+		usage
+		;;
+esac
