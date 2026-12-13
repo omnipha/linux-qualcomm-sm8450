@@ -75,6 +75,12 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		gt2pro-tap-capture-start; do
 		install_if_present "${SRC}" "${bin_helper}" "${ROOT}/usr/local/bin" 0755
 	done
+	if [ -f "${SRC}/realme,gt2pro.conf" ]; then
+		install_if_present "${SRC}" "realme,gt2pro.conf" "${ROOT}/etc/megapixels/config" 0644
+		# Upstream DTS uses realme,gt2pro / qcom,sm8450; live ABL + stock dtbo_ferrari sets qcom,waipio-mtp.
+		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,sm8450.conf"
+		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,waipio-mtp.conf"
+	fi
 	install_if_present "${SRC}" "gt2pro-sensor-proxy-fix.c" "${ROOT}/usr/local/src" 0644
 	if [ -f "${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
