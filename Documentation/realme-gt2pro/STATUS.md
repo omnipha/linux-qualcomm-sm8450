@@ -13,44 +13,48 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit, kernel `7.3.0-g28e5916c1944` and later. Results do not transfer to other units or models.
+Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g758bbfec14b3` (`758bbfec1`, `2026-12-13`). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Boot, storage | Boots from flashed boot images, UFS, OTA kernel updates | |
-| ✅ | CPU frequency | 3 clusters, schedutil, load scaling | |
-| 🟡 | Persistent rootfs | Debian `forky`, deck session, 0 failed units | |
+| ✅ | Boot, storage, reboot | UFS (`sda15`), OTA (`gt2pro-kernel-update`), hostless `ttyGS0` boot/shutdown, cold mode ([details](status-details.md#subsystem-matrix)) | |
+| 🔴 | Recovery, pstore | Failed boots need fastboot; `ramoops` ECC unrecoverable (parked) ([details](status-details.md#open--blocked-items)) | [#87](https://github.com/omnipha/linux-qualcomm-sm8450/issues/87), [#91](https://github.com/omnipha/linux-qualcomm-sm8450/issues/91) |
+| ✅ | CPU frequency | 3 clusters (`1.79` / `2.50` / `2.84` GHz), `schedutil`, load scaling ([details](status-details.md#subsystem-matrix)) | |
+| 🟡 | Persistent rootfs | Debian `forky`, `deck`/`keel`/`rudder`, 0 failed units; ad-hoc apps local only ([details](status-details.md#verified-baseline)) | |
+| ✅ | Build, containers | On-device LLVM 21 aligned (`PAHOLE=0`); Docker/OCI netfilter & cgroup modules ([details](status-details.md#subsystem-matrix)) | |
 
 ## 🖥️ Display and input
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Display | DSI panel with backlight and HBM control | |
-| ✅ | GPU | Adreno 730, GMU firmware loads cleanly | |
-| ✅ | Touch, keys | Synaptics TCM, power and volume keys | |
-| ✅ | Haptics | `qcom-hv-haptics` | |
+| ✅ | Display | `DSI-1` `1080x2412@120`, backlight (`0..4095`), HBM, `gt2pro-screenshot`, auto-rotate ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | GPU | Adreno 730, GMU `v4.0.5`; HFI/OOB timeouts recover cleanly (`e50415c00`, 20-min stress) ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | Touch, keys | Synaptics TCM (`event3`), `pmic_pwrkey`, `pmic_resin`, `gpio-keys` ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | Haptics | `qcom-hv-haptics` (`event5`) ([details](status-details.md#subsystem-matrix)) | |
 
 ## 📡 Connectivity
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Wi-Fi | WCN6855, deterministic MAC | |
-| ✅ | Bluetooth | `hci0` up, RFCOMM, BNEP, HIDP | |
-| ✅ | USB | Composite gadget, SSH over `usb0` | |
-| ⚪ | Modem, GPS, NFC | Not measured | |
+| ✅ | Wi-Fi | WCN6855 (`wlp1s0`), deterministic MAC, `regulatory.db` clean, `rfkill` + `deck` toggle ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | Bluetooth | `hci0` `UP RUNNING` (`HCI 5.3`), ordered init (`0` boot errors), RFCOMM/BNEP/HIDP, `deck` toggle ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | USB | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | NFC | NXP SN100T (`6-0028`), `/sys/class/nfc/nfc0` active, NCI reset/Netlink verified ([details](status-details.md#subsystem-matrix)) | |
+| 🔴 | Modem | MPSS `offline` (boots then ~65 s watchdog crash without `rmtfs`/EFS); `IPA_VERSION_5_1` missing ([details](status-details.md#open--blocked-items)) | [#95](https://github.com/omnipha/linux-qualcomm-sm8450/issues/95) |
+| ⚪ | GPS | Not measured | |
 
 ## 🔊 Media and sensors
 
 | | Area | State | Open |
 |---|---|---|---|
-| ✅ | Audio | Headphone and mic via WCD938x, dual speakers | |
-| 🟡 | Cameras | 4 sensors, EEPROMs, VCM | OIS blocked |
-| ✅ | Sensors | Accel, gyro, magnetometer, light, proximity | |
-| 🟡 | Fingerprint | Goodix G7 transport, TA load, capture | Enrollment, key minting |
-| 🟡 | Battery, charger | VADC fallback readings | ADSP charger |
-| ✅ | Flash LEDs | Amber and white | |
+| ✅ | Audio | ADSP/CDSP FastRPC, `WCD938x` + dual `tfa9874` stereo speakers, PipeWire/UCM2, `snd_pcm_drain()` fixed ([details](status-details.md#subsystem-matrix)) | |
+| 🟡 | Cameras | 4 sensors (incl. `imx615` front), 4 EEPROMs, `ak7377` VCM, CAMSS; `BU63169` OIS & upstream CAMSS blocked ([details](status-details.md#open--blocked-items)) | [#25](https://github.com/omnipha/linux-qualcomm-sm8450/issues/25), [#53](https://github.com/omnipha/linux-qualcomm-sm8450/issues/53), [#69](https://github.com/omnipha/linux-qualcomm-sm8450/issues/69) |
+| ✅ | Sensors | SLPI/SSC (`hexagonrpcd` + `iio-sensor-proxy`), 6 streams, auto-rotate (`gt2pro-sensor-proxy-fix`) ([details](status-details.md#subsystem-matrix)) | [#73](https://github.com/omnipha/linux-qualcomm-sm8450/issues/73) |
+| 🟡 | Fingerprint | Goodix G7 transport, TEE TA identify/capture/HBM, `GK22` read-only; enrollment/HAT blocked at `0x21001` ([details](status-details.md#open--blocked-items)) | [#26](https://github.com/omnipha/linux-qualcomm-sm8450/issues/26), [#54](https://github.com/omnipha/linux-qualcomm-sm8450/issues/54), [#55](https://github.com/omnipha/linux-qualcomm-sm8450/issues/55), [#56](https://github.com/omnipha/linux-qualcomm-sm8450/issues/56), [#57](https://github.com/omnipha/linux-qualcomm-sm8450/issues/57), [#58](https://github.com/omnipha/linux-qualcomm-sm8450/issues/58) |
+| ✅ | Battery, charger | ADSP `qcom-battmgr` (`capacity`, `status`, `current_now`, `charge_full`, `temp`), `upower`, `deck` bar ([details](status-details.md#subsystem-matrix)) | |
+| ✅ | Flash LEDs | `amber:flash` and `white:flash` ([details](status-details.md#subsystem-matrix)) | |
 
 ## 🔗 Evidence
 
