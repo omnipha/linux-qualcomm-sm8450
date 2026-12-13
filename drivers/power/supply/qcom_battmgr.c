@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -24,6 +25,7 @@
 #define BATTMGR_VBAT_PRESENT_MIN_UV	2000000
 #define BATTMGR_VBAT_FULL_EST_UV	4350000
 #define BATTMGR_USBIN_ONLINE_MIN_UV	3500000
+#define BATTMGR_FALLBACK_LOG_DELAY	(10 * HZ)
 
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
@@ -40,6 +42,15 @@ enum qcom_battmgr_variant {
 #define NOTIF_BAT_PROPERTY		0x30
 #define NOTIF_USB_PROPERTY		0x32
 #define NOTIF_WLS_PROPERTY		0x34
+/*
+ * Emitted by Oplus/realme SM8450 ADSP
+ * (battmngr_plat_scpqchg2s_extfg_r1_enable_usb_otg and
+ * PmicTccPlatform_Schg_PDPhy_R1_CCStChgIrq_Cb) on USB OTG enable/disable
+ * and Type-C CC-state change IRQs.
+ */
+#define NOTIF_OPLUS_USB_OTG_ENABLE	0x50
+#define NOTIF_OPLUS_USB_OTG_DISABLE	0x51
+#define NOTIF_OPLUS_CC_STATE		0x55
 #define NOTIF_BAT_STATUS		0x80
 #define NOTIF_BAT_INFO			0x81
 #define NOTIF_BAT_CHARGING_STATE	0x83
@@ -79,6 +90,8 @@ enum qcom_battmgr_variant {
 #define BATT_CHG_CTRL_EN		24
 #define BATT_CHG_CTRL_START_THR		25
 #define BATT_CHG_CTRL_END_THR		26
+#define BATT_OPLUS_FCC			33
+#define BATT_OPLUS_DEFAULT_FCC_MA	1000
 
 #define BATTMGR_USB_PROPERTY_GET	0x32
 #define BATTMGR_USB_PROPERTY_SET	0x33
@@ -332,6 +345,7 @@ struct qcom_battmgr {
 	struct completion ack;
 
 	bool service_up;
+	bool has_oplus_chg_ctl;
 
 	struct iio_channel *vbat_chan;
 	struct iio_channel *usbin_v_chan;
@@ -343,6 +357,7 @@ struct qcom_battmgr {
 	struct qcom_battmgr_wireless wireless;
 
 	struct work_struct enable_work;
+	struct delayed_work fallback_log_work;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -474,7 +489,23 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 	prop = sm8350_bat_prop_map[psp];
 
 	mutex_lock(&battmgr->lock);
-	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
+	if (psp == POWER_SUPPLY_PROP_POWER_NOW && battmgr->has_oplus_chg_ctl) {
+		/*
+		 * Oplus SM8450 ADSP firmware reports -(Vbat_mV)^2 for
+		 * BATT_POWER_NOW; derive power_now from live voltage and current.
+		 */
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+						    BATT_VOLT_NOW, 0);
+		if (!ret)
+			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+							    BATT_CURR_NOW, 0);
+		if (!ret)
+			battmgr->status.power_now = div_s64((s64)battmgr->status.voltage_now *
+							    battmgr->status.current_now,
+							    MICRO);
+	} else {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
+	}
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
@@ -566,6 +597,21 @@ static void qcom_battmgr_log_unavailable(struct qcom_battmgr *battmgr)
 		      "pmic_glink charger service offline; using VADC fallback estimate for voltage/capacity (status Not charging on USB-in without ibat) and returning -ENODATA for firmware-backed properties\n");
 }
 
+static void qcom_battmgr_fallback_log_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
+						    fallback_log_work.work);
+
+	if (!battmgr->service_up)
+		qcom_battmgr_log_unavailable(battmgr);
+}
+
+static void qcom_battmgr_schedule_unavailable_log(struct qcom_battmgr *battmgr)
+{
+	schedule_delayed_work(&battmgr->fallback_log_work,
+			      BATTMGR_FALLBACK_LOG_DELAY);
+}
+
 static int qcom_battmgr_vbat_to_capacity(int uv)
 {
 	static const struct {
@@ -625,7 +671,7 @@ static int qcom_battmgr_bat_fallback_get(struct qcom_battmgr *battmgr,
 	int uv;
 	int ret;
 
-	qcom_battmgr_log_unavailable(battmgr);
+	qcom_battmgr_schedule_unavailable_log(battmgr);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -673,7 +719,7 @@ static int qcom_battmgr_usb_fallback_get(struct qcom_battmgr *battmgr,
 	int uv;
 	int ret;
 
-	qcom_battmgr_log_unavailable(battmgr);
+	qcom_battmgr_schedule_unavailable_log(battmgr);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
@@ -959,7 +1005,7 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 
 	if (!battmgr->service_up) {
-		qcom_battmgr_log_unavailable(battmgr);
+		qcom_battmgr_schedule_unavailable_log(battmgr);
 		return -ENODEV;
 	}
 
@@ -1122,7 +1168,7 @@ static int qcom_battmgr_ac_get_property(struct power_supply *psy,
 	int ret;
 
 	if (!battmgr->service_up) {
-		qcom_battmgr_log_unavailable(battmgr);
+		qcom_battmgr_schedule_unavailable_log(battmgr);
 		return -ENODATA;
 	}
 
@@ -1312,7 +1358,7 @@ static int qcom_battmgr_wls_get_property(struct power_supply *psy,
 	int ret;
 
 	if (!battmgr->service_up) {
-		qcom_battmgr_log_unavailable(battmgr);
+		qcom_battmgr_schedule_unavailable_log(battmgr);
 		return -ENODATA;
 	}
 
@@ -1399,13 +1445,22 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		power_supply_changed(battmgr->bat_psy);
 		break;
 	case NOTIF_USB_PROPERTY:
+	case NOTIF_OPLUS_USB_OTG_ENABLE:
+	case NOTIF_OPLUS_USB_OTG_DISABLE:
+	case NOTIF_OPLUS_CC_STATE:
 		power_supply_changed(battmgr->usb_psy);
 		break;
 	case NOTIF_WLS_PROPERTY:
 		power_supply_changed(battmgr->wls_psy);
 		break;
 	default:
-		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
+		if (battmgr->has_oplus_chg_ctl)
+			dev_info_once(battmgr->dev,
+				      "ignoring unknown Oplus notification: %#x\n",
+				      notification);
+		else
+			dev_err(battmgr->dev, "unknown notification: %#x\n",
+				notification);
 		break;
 	}
 }
@@ -1621,6 +1676,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		case BATT_CURR_NOW:
 			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
+			if (battmgr->has_oplus_chg_ctl)
+				/*
+				 * Oplus bq27541/charger_pd reports negative current
+				 * when charging; invert to Linux power_supply sign.
+				 */
+				battmgr->status.current_now = -battmgr->status.current_now;
 			break;
 		case BATT_TEMP:
 			val = le32_to_cpu(resp->intval.value);
@@ -1666,6 +1727,18 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
 			break;
 		}
+		break;
+	case BATTMGR_BAT_PROPERTY_SET:
+		property = le32_to_cpu(resp->intval.property);
+		if (payload_len != sizeof(resp->intval)) {
+			dev_warn(battmgr->dev,
+				 "invalid payload length for %#x set: %zd\n",
+				 property, payload_len);
+			battmgr->error = -ENODATA;
+			return;
+		}
+
+		battmgr->error = le32_to_cpu(resp->intval.result);
 		break;
 	case BATTMGR_USB_PROPERTY_GET:
 		property = le32_to_cpu(resp->intval.property);
@@ -1856,13 +1929,35 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	};
 	int ret;
 
+	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
+	if (!ret && battmgr->has_oplus_chg_ctl) {
+		int fcc_ret;
+
+		/*
+		 * Stock Oplus SM8450 ADSP firmware boots with oplus_chg_ctl FCC
+		 * latched at 0 mA until HLOS votes via BATT_OPLUS_FCC.
+		 */
+		fcc_ret = qcom_battmgr_request_property(battmgr,
+							BATTMGR_BAT_PROPERTY_SET,
+							BATT_OPLUS_FCC,
+							BATT_OPLUS_DEFAULT_FCC_MA);
+		if (fcc_ret)
+			dev_warn(battmgr->dev, "failed to set default FCC: %d\n",
+				 fcc_ret);
+	}
+	mutex_unlock(&battmgr->lock);
 	if (ret) {
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 		return;
 	}
 
 	qcom_battmgr_register_thermal(battmgr);
+	power_supply_changed(battmgr->bat_psy);
+	power_supply_changed(battmgr->usb_psy);
+	power_supply_changed(battmgr->wls_psy);
+	if (battmgr->ac_psy)
+		power_supply_changed(battmgr->ac_psy);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -1871,6 +1966,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 
 	if (state == SERVREG_SERVICE_STATE_UP) {
 		battmgr->service_up = true;
+		cancel_delayed_work(&battmgr->fallback_log_work);
 		schedule_work(&battmgr->enable_work);
 	} else {
 		battmgr->service_up = false;
@@ -1887,6 +1983,23 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
 	{}
 };
+
+static bool qcom_battmgr_has_oplus_chg_ctl(void)
+{
+	struct device_node *np;
+	bool found = false;
+
+	if (of_machine_is_compatible("realme,gt2pro"))
+		return true;
+
+	np = of_find_compatible_node(NULL, NULL, "oplus,common-charge");
+	if (np) {
+		found = of_device_is_available(np);
+		of_node_put(np);
+	}
+
+	return found;
+}
 
 static char *qcom_battmgr_battery[] = { "battery" };
 
@@ -1924,6 +2037,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
+	battmgr->has_oplus_chg_ctl = qcom_battmgr_has_oplus_chg_ctl();
+
+	ret = devm_delayed_work_autocancel(dev, &battmgr->fallback_log_work,
+					   qcom_battmgr_fallback_log_worker);
+	if (ret)
+		return ret;
+
 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
 	if (ret < 0)
 		return dev_err_probe(dev, ret,
@@ -1941,10 +2061,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		psy_desc = &x1e80100_bat_psy_desc;
 	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP)
 		psy_desc = &sc8280xp_bat_psy_desc;
-	else if (battmgr->variant == QCOM_BATTMGR_SM8550)
+	else if (battmgr->variant == QCOM_BATTMGR_SM8550) {
+		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
 		psy_desc = &sm8550_bat_psy_desc;
-	else
+	} else {
+		battmgr->unit = QCOM_BATTMGR_UNIT_mAh;
 		psy_desc = &sm8350_bat_psy_desc;
+	}
 
 	/*
 	 * Defer thermal zone registration until the pmic_glink charger service
