@@ -499,10 +499,10 @@ static snd_pcm_uframes_t q6apm_dai_pointer(struct snd_soc_component *component,
 		return ptr;
 	}
 	ptr = q6apm_get_hw_pointer(prtd->graph, substream->stream) * runtime->period_size;
-	if (ptr)
-		return ptr - 1;
+	if (unlikely(!runtime->buffer_size))
+		return 0;
 
-	return 0;
+	return ptr % runtime->buffer_size;
 }
 
 static int q6apm_dai_hw_params(struct snd_soc_component *component,
