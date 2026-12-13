@@ -583,6 +583,14 @@ def patch_pinctrl(dts: str) -> str:
 \t\t\t\tdrive-strength = <6>;
 \t\t\t\tbias-disable;
 \t\t\t\tphandle = <0x728>;
+\t\t\t};
+
+\t\t\tqup-i2c13-data-clk-ml-state {
+\t\t\t\tpins = "gpio48", "gpio49";
+\t\t\t\tfunction = "qup13";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x73b>;
 \t\t\t};"""
 
     def _tlmm(blk: str) -> str:
@@ -667,6 +675,13 @@ def patch_disable_stock_stubs(dts: str) -> str:
             dts,
             aud_stub,
             lambda b: set_prop(b, "status", '\t\t\tstatus = "disabled";'),
+        )
+    for dup_i2c in ("/soc/i2c@990000", "/soc/i2c@a84000", "/soc/i2c@a94000"):
+        node_name = dup_i2c.rsplit("/", 1)[-1]
+        dts = replace_node(
+            dts,
+            dup_i2c,
+            f'\t\t{node_name} {{\n\t\t\tstatus = "disabled";\n\t\t}};',
         )
     # Unused stock dtb0 consumer stubs replaced by -ml nodes or out of current scope;
     # keeping them disabled unblocks fw_devlink sync_state() on gcc/dispcc/camcc/qnoc.
@@ -1156,6 +1171,8 @@ SWR1_ML_TEMPLATE = """\t\tsoundwire@3210000 {
 SOUND_ML_TEMPLATE = """\tsound {
 \t\tcompatible = "qcom,sm8450-sndcard";
 \t\tmodel = "SM8450-HDK";
+\t\tpinctrl-names = "default";
+\t\tpinctrl-0 = <0x2c7 0x2c9 0x2cb 0x2cd>;
 \t\taudio-routing = "IN1_HPHL", "HPHL_OUT",
 \t\t\t"IN2_HPHR", "HPHR_OUT",
 \t\t\t"AMIC1", "MIC BIAS1",
@@ -1193,11 +1210,84 @@ SOUND_ML_TEMPLATE = """\tsound {
 \t\t\t\tsound-dai = <0x700>;
 \t\t\t};
 \t\t};
+
+\t\ttert-mi2s-dai-link {
+\t\t\tlink-name = "Tertiary MI2S Playback";
+\t\t\tcpu {
+\t\t\t\tsound-dai = <0x701 20>;
+\t\t\t};
+\t\t\tcodec {
+\t\t\t\tsound-dai = <0x73c>, <0x73d>;
+\t\t\t};
+\t\t\tplatform {
+\t\t\t\tsound-dai = <0x700>;
+\t\t\t};
+\t\t};
 \t};"""
 
 
+BEDAIS_ML_TEMPLATE = """\t\t\t\t\t\tbedais {
+\t\t\t\t\t\t\tcompatible = "qcom,q6apm-lpass-dais";
+\t\t\t\t\t\t\t#sound-dai-cells = <1>;
+\t\t\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t\t\t#size-cells = <0>;
+\t\t\t\t\t\t\tphandle = <0x701>;
+
+\t\t\t\t\t\t\tdai@20 {
+\t\t\t\t\t\t\t\treg = <20>;
+\t\t\t\t\t\t\t\tclocks = <0x702 5 1>;
+\t\t\t\t\t\t\t\tclock-names = "bclk";
+\t\t\t\t\t\t\t};
+\t\t\t\t\t\t};"""
+
+
+I2C13_PINCTRL_ML_TEMPLATE = """\t\t\tqup-i2c13-data-clk-ml-state {
+\t\t\t\tpins = "gpio48", "gpio49";
+\t\t\t\tfunction = "qup13";
+\t\t\t\tdrive-strength = <2>;
+\t\t\t\tbias-pull-up;
+\t\t\t\tphandle = <0x73b>;
+\t\t\t};"""
+
+I2C13_ML_TEMPLATE = """\t\t\ti2c-ml@a94000 {
+\t\t\t\tcompatible = "qcom,geni-i2c";
+\t\t\t\treg = <0xa94000 0x4000>;
+\t\t\t\tclock-names = "se";
+\t\t\t\tclocks = <0x23 114>;
+\t\t\t\tpinctrl-names = "default";
+\t\t\t\tpinctrl-0 = <0x73b>;
+\t\t\t\tinterrupts = <0x00 358 0x04>;
+\t\t\t\t#address-cells = <0x01>;
+\t\t\t\t#size-cells = <0x00>;
+\t\t\t\tinterconnects = <0xc7 1 0x07 0xc7 4 0x07 0xc8 2 0x07 0x9c 12 0x07>;
+\t\t\t\tinterconnect-names = "qup-core", "qup-config";
+\t\t\t\tdmas = <0x711 0 5 3 0x711 1 5 3>;
+\t\t\t\tdma-names = "tx", "rx";
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\tstatus = "okay";
+
+\t\t\t\ttfa98xx@34 {
+\t\t\t\t\tcompatible = "nxp,tfa98xx";
+\t\t\t\t\treg = <0x34>;
+\t\t\t\t\treset-gpios = <0x9e 50 0>;
+\t\t\t\t\t#sound-dai-cells = <0>;
+\t\t\t\t\tsound-name-prefix = "SpkrLeft";
+\t\t\t\t\tphandle = <0x73c>;
+\t\t\t\t};
+
+\t\t\t\ttfa98xx@35 {
+\t\t\t\t\tcompatible = "nxp,tfa98xx";
+\t\t\t\t\treg = <0x35>;
+\t\t\t\t\treset-gpios = <0x9e 51 0>;
+\t\t\t\t\t#sound-dai-cells = <0>;
+\t\t\t\t\tsound-name-prefix = "SpkrRight";
+\t\t\t\t\tphandle = <0x73d>;
+\t\t\t\t};
+\t\t\t};"""
+
+
 def sync_audio_nodes(dtb_path: str) -> None:
-    """Sync VA macro, SoundWire RX, and sound card nodes in an extracted hybrid DTB."""
+    """Sync VA macro, SoundWire RX, bedais, i2c-ml@a94000, and sound card nodes in an extracted hybrid DTB."""
     with tempfile.NamedTemporaryFile(suffix=".dts") as tf:
         subprocess.run(
             ["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", tf.name, dtb_path],
@@ -1207,10 +1297,45 @@ def sync_audio_nodes(dtb_path: str) -> None:
         for node_path, tmpl in (
             ("/soc/codec@33f0000", VAMACRO_ML_TEMPLATE),
             ("/soc/soundwire@3210000", SWR1_ML_TEMPLATE),
+            ("/soc/remoteproc-adsp@03000000/glink-edge/gpr/service@1/bedais", BEDAIS_ML_TEMPLATE),
             ("/sound", SOUND_ML_TEMPLATE),
         ):
             try:
                 dts_txt = replace_node(dts_txt, node_path, tmpl)
+            except KeyError:
+                pass
+        try:
+            dts_txt = replace_node(
+                dts_txt,
+                "/soc/pinctrl@f100000/qup-i2c13-data-clk-ml-state",
+                I2C13_PINCTRL_ML_TEMPLATE,
+            )
+        except KeyError:
+            dts_txt = insert_after_node(
+                dts_txt,
+                "/soc/pinctrl@f100000/cam-mclk4-ml-state",
+                "\n" + I2C13_PINCTRL_ML_TEMPLATE,
+            )
+        try:
+            dts_txt = replace_node(
+                dts_txt,
+                "/soc/geniqup-ml@ac0000/i2c-ml@a94000",
+                I2C13_ML_TEMPLATE,
+            )
+        except KeyError:
+            dts_txt = insert_after_node(
+                dts_txt,
+                "/soc/geniqup-ml@ac0000/i2c-ml@a84000",
+                "\n" + I2C13_ML_TEMPLATE,
+            )
+        for node_path in ("/soc/i2c@990000", "/soc/i2c@a84000", "/soc/i2c@a94000"):
+            node_name = node_path.rsplit("/", 1)[-1]
+            try:
+                dts_txt = replace_node(
+                    dts_txt,
+                    node_path,
+                    f'\t\t{node_name} {{\n\t\t\tstatus = "disabled";\n\t\t}};',
+                )
             except KeyError:
                 pass
         with open(tf.name, "w", encoding="utf-8") as f:
@@ -1651,6 +1776,42 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t\tfirmware-gpios = <0x9e 45 0>;
 \t\t\t\t\tpinctrl-names = "default";
 \t\t\t\t\tpinctrl-0 = <0x712>;
+\t\t\t\t};
+\t\t\t};
+
+\t\t\ti2c-ml@a94000 {
+\t\t\t\tcompatible = "qcom,geni-i2c";
+\t\t\t\treg = <0xa94000 0x4000>;
+\t\t\t\tclock-names = "se";
+\t\t\t\tclocks = <0x23 114>;
+\t\t\t\tpinctrl-names = "default";
+\t\t\t\tpinctrl-0 = <0x73b>;
+\t\t\t\tinterrupts = <0x00 358 0x04>;
+\t\t\t\t#address-cells = <0x01>;
+\t\t\t\t#size-cells = <0x00>;
+\t\t\t\tinterconnects = <0xc7 1 0x07 0xc7 4 0x07 0xc8 2 0x07 0x9c 12 0x07>;
+\t\t\t\tinterconnect-names = "qup-core", "qup-config";
+\t\t\t\tdmas = <0x711 0 5 3 0x711 1 5 3>;
+\t\t\t\tdma-names = "tx", "rx";
+\t\t\t\tclock-frequency = <400000>;
+\t\t\t\tstatus = "okay";
+
+\t\t\t\ttfa98xx@34 {
+\t\t\t\t\tcompatible = "nxp,tfa98xx";
+\t\t\t\t\treg = <0x34>;
+\t\t\t\t\treset-gpios = <0x9e 50 0>;
+\t\t\t\t\t#sound-dai-cells = <0>;
+\t\t\t\t\tsound-name-prefix = "SpkrLeft";
+\t\t\t\t\tphandle = <0x73c>;
+\t\t\t\t};
+
+\t\t\t\ttfa98xx@35 {
+\t\t\t\t\tcompatible = "nxp,tfa98xx";
+\t\t\t\t\treg = <0x35>;
+\t\t\t\t\treset-gpios = <0x9e 51 0>;
+\t\t\t\t\t#sound-dai-cells = <0>;
+\t\t\t\t\tsound-name-prefix = "SpkrRight";
+\t\t\t\t\tphandle = <0x73d>;
 \t\t\t\t};
 \t\t\t};
 \t\t};
@@ -2432,7 +2593,15 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\t\t\tbedais {
 \t\t\t\t\t\t\tcompatible = "qcom,q6apm-lpass-dais";
 \t\t\t\t\t\t\t#sound-dai-cells = <1>;
+\t\t\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t\t\t#size-cells = <0>;
 \t\t\t\t\t\t\tphandle = <0x701>;
+
+\t\t\t\t\t\t\tdai@20 {
+\t\t\t\t\t\t\t\treg = <20>;
+\t\t\t\t\t\t\t\tclocks = <0x702 5 1>;
+\t\t\t\t\t\t\t\tclock-names = "bclk";
+\t\t\t\t\t\t\t};
 \t\t\t\t\t\t};
 \t\t\t\t\t};
 

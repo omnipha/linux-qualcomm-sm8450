@@ -2307,6 +2307,14 @@ config SND_SOC_TFA989X
 	  Note that the driver currently bypasses the built-in "CoolFlux DSP"
 	  and does not support (hardware) volume control.
 
+config SND_SOC_TFA98XX
+	tristate "NXP/Goodix TFA98XX smart amplifiers (including TFA9874)"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Enable support for NXP/Goodix TFA98XX smart amplifiers including
+	  TFA9874 via container firmware (tfa98xx.cnt).
+
 config SND_SOC_TLV320ADC3XXX
 	tristate "Texas Instruments TLV320ADC3001/3101 audio ADC"
 	depends on I2C
