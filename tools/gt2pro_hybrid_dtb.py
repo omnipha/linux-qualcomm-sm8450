@@ -2279,6 +2279,30 @@ def patch_add_mainline_nodes(dts: str) -> str:
     return dts
 
 
+REMOTEPROC_STATUSES = {
+    "/soc/remoteproc-adsp@03000000": "okay",
+    "/soc/remoteproc-cdsp@32300000": "disabled",
+    "/soc/remoteproc-slpi@02400000": "okay",
+}
+
+
+def sync_remoteproc_statuses(dtb_path: str) -> None:
+    """Sync remoteproc node statuses in an extracted hybrid DTB blob."""
+    for node_path, target in REMOTEPROC_STATUSES.items():
+        cur = subprocess.run(
+            ["fdtget", dtb_path, node_path, "status"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if cur.returncode == 0 and cur.stdout.strip() == target:
+            continue
+        subprocess.run(
+            ["fdtput", "-t", "s", dtb_path, node_path, "status", target],
+            check=True,
+        )
+
+
 def patch_remoteprocs(dts: str) -> str:
     def _aoss(blk: str) -> str:
         return set_prop(
@@ -2303,7 +2327,7 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\tqcom,smem-states = <0x46 0x00>;
 \t\t\tqcom,smem-state-names = "stop";
 \t\t\tfirmware-name = "qcom/sm8450/adsp.mdt";
-\t\t\tstatus = "disabled";
+\t\t\tstatus = "__ADSP_STATUS__";
 \t\t\tphandle = <0xa9>;
 
 \t\t\tglink-edge {
@@ -2362,7 +2386,10 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\t\t};
 \t\t\t\t};
 \t\t\t};
-\t\t};"""
+\t\t};""".replace(
+        "__ADSP_STATUS__",
+        REMOTEPROC_STATUSES["/soc/remoteproc-adsp@03000000"],
+    )
     dts = replace_node(dts, "/soc/remoteproc-adsp@03000000", adsp_ml)
 
     cdsp_ml = """\t\tremoteproc-cdsp@32300000 {
