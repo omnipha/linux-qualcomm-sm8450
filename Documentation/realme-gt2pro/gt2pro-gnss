@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Clean-room QMI LOC GNSS client over QRTR for realme GT 2 Pro (SM8450).
+
+Discovers Qualcomm QMI Location (svc=16) and Device Management (svc=2) services
+over AF_QIPCRTR, clears the SM8450 client-lock mask (SetEngineLock TLV 0x12
+clientsConfig=0) and supplies clientType=AFW (RegisterEvents TLV 0x11=1),
+optionally switches DMS online and injects UTC time, starts a GNSS session,
+reports privacy-safe status/accuracy/SV statistics, and optionally streams
+NMEA 0183 sentences to a PTY symlink (for gpsd).
+
+Protocol references:
+- Linux kernel <linux/qrtr.h> (AF_QIPCRTR=42, QRTR_PORT_CTRL=0xfffffffe,
+  QRTR_TYPE_NEW_LOOKUP=10, QRTR_TYPE_NEW_SERVER=4).
+- Public libqmi / Qualcomm QMI_LOC v2 and QMI_DMS wire formats.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import errno
+import os
+import pty
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+import tty
+
+AF_QIPCRTR = getattr(socket, "AF_QIPCRTR", 42)
+QRTR_PORT_CTRL = 0xFFFFFFFE
+QRTR_TYPE_NEW_SERVER = 4
+QRTR_TYPE_NEW_LOOKUP = 10
+
+QMI_SVC_DMS = 2
+QMI_SVC_LOC = 16
+
+# QMI_DMS messages
+DMS_GET_OPERATING_MODE = 0x002D
+DMS_SET_OPERATING_MODE = 0x002E
+
+# QMI_LOC messages
+LOC_INFORM_CLIENT_REVISION = 0x0020
+LOC_REG_EVENTS = 0x0021
+LOC_START = 0x0022
+LOC_STOP = 0x0023
+LOC_EVENT_POSITION_REPORT = 0x0024
+LOC_EVENT_GNSS_SV_INFO = 0x0025
+LOC_EVENT_NMEA = 0x0026
+LOC_INJECT_UTC_TIME = 0x0038
+LOC_SET_ENGINE_LOCK = 0x003A
+LOC_GET_ENGINE_LOCK = 0x003B
+LOC_SET_NMEA_TYPES = 0x003E
+LOC_GET_NMEA_TYPES = 0x003F
+LOC_SET_OPERATION_MODE = 0x004A
+LOC_GET_OPERATION_MODE = 0x004B
+
+LOC_CLIENT_AFW = 1
+LOC_EVENT_MASK_POS = 0x01
+LOC_EVENT_MASK_SV = 0x02
+LOC_EVENT_MASK_NMEA = 0x04
+
+LOC_LOCK_NONE = 1
+LOC_LOCK_ALL = 4
+LOC_OP_STANDALONE = 4
+LOC_NMEA_DEFAULT = 0x0000039F
+
+DMS_MODE_ONLINE = 0
+
+SV_SYSTEM_NAMES = {
+    1: "GPS",
+    2: "GAL",
+    3: "SBAS",
+    4: "COMPASS",
+    5: "GLO",
+    6: "BDS",
+    7: "QZSS",
+    8: "NAVIC",
+}
+
+SV_STATUS_NAMES = {
+    1: "IDLE",
+    2: "SEARCH",
+    3: "TRACK",
+}
+
+SESSION_STATUS_NAMES = {
+    0: "SUCCESS",
+    1: "IN_PROGRESS",
+    2: "GENERAL_FAILURE",
+    3: "TIMEOUT",
+    4: "USER_END",
+    5: "BAD_PARAMETER",
+    6: "PHONE_OFFLINE",
+    7: "ENGINE_LOCKED",
+}
+
+
+def pack_tlv(tlv_type: int, value: bytes) -> bytes:
+    """Encode one QMI TLV."""
+    return struct.pack("<BH", tlv_type, len(value)) + value
+
+
+def parse_qmi_sdu(data: bytes) -> tuple[int, int, int, dict[int, bytes]]:
+    """Decode a QMI SDU header and TLV payload."""
+    if len(data) < 7:
+        raise ValueError(f"short QMI SDU ({len(data)} bytes)")
+    ctl_flags, txn_id, msg_id, length = struct.unpack_from("<BHHH", data, 0)
+    payload = data[7 : 7 + length]
+    tlvs: dict[int, bytes] = {}
+    off = 0
+    while off + 3 <= len(payload):
+        t, l = struct.unpack_from("<BH", payload, off)
+        off += 3
+        if off + l > len(payload):
+            break
+        tlvs[t] = payload[off : off + l]
+        off += l
+    return ctl_flags, txn_id, msg_id, tlvs
+
+
+def parse_result_tlv(tlvs: dict[int, bytes]) -> tuple[int, int]:
+    """Extract (result, error) from QMI Result TLV 0x02."""
+    raw = tlvs.get(0x02)
+    if not raw or len(raw) < 4:
+        return -1, -1
+    return struct.unpack_from("<HH", raw, 0)
+
+
+def lookup_qrtr_service(service_id: int, timeout: float = 2.0) -> tuple[int, int] | None:
+    """Resolve (node, port) for a QRTR service ID via QRTR_PORT_CTRL."""
+    ctrl = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+    try:
+        local_node, _ = ctrl.getsockname()
+        pkt = struct.pack("<IIIII", QRTR_TYPE_NEW_LOOKUP, service_id, 0, 0, 0)
+        ctrl.sendto(pkt, (local_node, QRTR_PORT_CTRL))
+        deadline = time.monotonic() + timeout
+        found = None
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            r, _, _ = select.select([ctrl], [], [], rem)
+            if not r:
+                break
+            data, _ = ctrl.recvfrom(512)
+            if len(data) < 20:
+                continue
+            cmd, svc, _ver_inst, node, port = struct.unpack_from("<IIIII", data, 0)
+            if cmd == QRTR_TYPE_NEW_SERVER:
+                if svc == 0 and node == 0 and port == 0:
+                    break
+                if svc == service_id:
+                    found = (node, port)
+        return found
+    finally:
+        ctrl.close()
+
+
+@dataclass
+class QmiEndpoint:
+    """Lightweight QRTR QMI endpoint wrapper."""
+
+    node: int
+    port: int
+    sock: socket.socket
+    txn: int = 0
+
+    @classmethod
+    def connect_service(cls, service_id: int) -> "QmiEndpoint":
+        addr = lookup_qrtr_service(service_id)
+        if addr is None:
+            raise RuntimeError(f"QRTR service {service_id} not found (is remoteproc3 running?)")
+        sock = socket.socket(AF_QIPCRTR, socket.SOCK_DGRAM)
+        return cls(node=addr[0], port=addr[1], sock=sock)
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def request(
+        self,
+        msg_id: int,
+        tlvs: bytes = b"",
+        expect_ind: bool = False,
+        timeout: float = 2.0,
+    ) -> tuple[tuple[int, int], dict[int, bytes], dict[int, bytes] | None]:
+        """Send a QMI request and wait for its response and optional indication."""
+        self.txn = (self.txn % 0xFFFE) + 1
+        pkt = struct.pack("<BHHH", 0, self.txn, msg_id, len(tlvs)) + tlvs
+        self.sock.sendto(pkt, (self.node, self.port))
+
+        resp_rc = (-1, -1)
+        resp_tlvs: dict[int, bytes] = {}
+        got_resp = False
+        ind_tlvs: dict[int, bytes] | None = None
+        deadline = time.monotonic() + timeout
+
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            r, _, _ = select.select([self.sock], [], [], rem)
+            if not r:
+                break
+            data, _ = self.sock.recvfrom(8192)
+            cf, rx_txn, rx_msg, parsed = parse_qmi_sdu(data)
+            if rx_msg != msg_id:
+                continue
+            if cf == 0x02 and rx_txn == self.txn and not got_resp:
+                resp_rc = parse_result_tlv(parsed)
+                resp_tlvs = parsed
+                got_resp = True
+                if resp_rc != (0, 0) or not expect_ind or ind_tlvs is not None:
+                    return resp_rc, resp_tlvs, ind_tlvs
+            elif cf == 0x04 and expect_ind:
+                ind_tlvs = parsed
+                if got_resp:
+                    return resp_rc, resp_tlvs, ind_tlvs
+
+        return resp_rc, resp_tlvs, ind_tlvs
+
+
+def parse_expanded_sv_list(raw: bytes) -> list[dict[str, object]]:
+    """Decode QMI_LOC 0x0025 TLV 0x11 (expandedSvList)."""
+    if len(raw) < 1:
+        return []
+    count = raw[0]
+    body = raw[1:]
+    out: list[dict[str, object]] = []
+    stride = 29
+    for idx in range(min(count, len(body) // stride)):
+        vmask, sys_id, svid, _health, svstat, _infomask, elev, azim, snr, glofreq = (
+            struct.unpack_from("<IIHBIBfffB", body, idx * stride)
+        )
+        out.append(
+            {
+                "valid_mask": vmask,
+                "system": SV_SYSTEM_NAMES.get(sys_id, str(sys_id)),
+                "svid": svid,
+                "status": SV_STATUS_NAMES.get(svstat, str(svstat)),
+                "snr": snr,
+                "elev": elev,
+                "azim": azim,
+                "glofreq": glofreq,
+            }
+        )
+    return out
+
+
+class PtyNmeaSink:
+    """Optional pseudo-terminal sink exposing NMEA sentences for gpsd."""
+
+    def __init__(self, symlink_path: str | None) -> None:
+        self.symlink_path = symlink_path
+        self.master_fd: int | None = None
+        self.slave_fd: int | None = None
+        if symlink_path:
+            master, slave = pty.openpty()
+            slave_name = os.ttyname(slave)
+            tty.setraw(slave)
+            os.chmod(slave_name, 0o666)
+            parent = os.path.dirname(symlink_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            try:
+                os.unlink(symlink_path)
+            except FileNotFoundError:
+                pass
+            os.symlink(slave_name, symlink_path)
+            self.master_fd = master
+            self.slave_fd = slave
+
+    def write(self, payload: bytes) -> None:
+        if self.master_fd is None:
+            return
+        try:
+            os.write(self.master_fd, payload)
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EIO):
+                raise
+
+    def close(self) -> None:
+        if self.symlink_path:
+            try:
+                if os.path.islink(self.symlink_path):
+                    os.unlink(self.symlink_path)
+            except OSError:
+                pass
+        for fd in (self.master_fd, self.slave_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.master_fd = None
+        self.slave_fd = None
+
+
+def get_dms_mode(dms: QmiEndpoint) -> int | None:
+    """Read current QMI_DMS operating mode."""
+    rc, resp_tlvs, _ = dms.request(DMS_GET_OPERATING_MODE)
+    if rc == (0, 0) and 0x01 in resp_tlvs and len(resp_tlvs[0x01]) >= 1:
+        return resp_tlvs[0x01][0]
+    return None
+
+
+def cmd_status(loc: QmiEndpoint, dms: QmiEndpoint) -> int:
+    """Query read-only DMS and LOC state."""
+    dms_mode = get_dms_mode(dms)
+    _, _, eng_ind = loc.request(LOC_GET_ENGINE_LOCK, expect_ind=True)
+    _, _, op_ind = loc.request(LOC_GET_OPERATION_MODE, expect_ind=True)
+    _, _, nmea_ind = loc.request(LOC_GET_NMEA_TYPES, expect_ind=True)
+
+    lock_type = struct.unpack("<I", eng_ind[0x10])[0] if eng_ind and 0x10 in eng_ind else None
+    clients_cfg = struct.unpack("<Q", eng_ind[0x13])[0] if eng_ind and 0x13 in eng_ind else None
+    op_mode = struct.unpack("<I", op_ind[0x10])[0] if op_ind and 0x10 in op_ind else None
+    nmea_mask = struct.unpack("<I", nmea_ind[0x10])[0] if nmea_ind and 0x10 in nmea_ind else None
+
+    print(
+        f"dms_mode={dms_mode} lock_type={lock_type} "
+        f"clients_config=0x{(clients_cfg or 0):016x} "
+        f"op_mode={op_mode} nmea_mask=0x{(nmea_mask or 0):08x}"
+    )
+    return 0
+
+
+def run_session(args: argparse.Namespace) -> int:
+    """Configure QMI_LOC/DMS, run a GNSS session, and restore prior state on exit."""
+    loc = QmiEndpoint.connect_service(QMI_SVC_LOC)
+    dms = QmiEndpoint.connect_service(QMI_SVC_DMS)
+    pty_sink = PtyNmeaSink(args.pty)
+
+    stop_requested = False
+
+    def handle_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGINT, handle_sig)
+    signal.signal(signal.SIGTERM, handle_sig)
+
+    orig_dms_mode: int | None = None
+    orig_lock_type: int | None = None
+    orig_clients_cfg: int | None = None
+    orig_nmea_mask: int | None = None
+    session_started = False
+
+    try:
+        orig_dms_mode = get_dms_mode(dms)
+
+        _, _, eng_ind = loc.request(LOC_GET_ENGINE_LOCK, expect_ind=True)
+        if eng_ind and 0x10 in eng_ind:
+            orig_lock_type = struct.unpack("<I", eng_ind[0x10])[0]
+        if eng_ind and 0x13 in eng_ind:
+            orig_clients_cfg = struct.unpack("<Q", eng_ind[0x13])[0]
+
+        _, _, nmea_ind = loc.request(LOC_GET_NMEA_TYPES, expect_ind=True)
+        if nmea_ind and 0x10 in nmea_ind:
+            orig_nmea_mask = struct.unpack("<I", nmea_ind[0x10])[0]
+
+        if args.online and orig_dms_mode != DMS_MODE_ONLINE:
+            rc, _, _ = dms.request(DMS_SET_OPERATING_MODE, pack_tlv(0x01, struct.pack("<B", DMS_MODE_ONLINE)))
+            if rc != (0, 0):
+                raise RuntimeError(f"DMS SetOperatingMode(online) failed: {rc}")
+
+        if args.inject_utc:
+            utc_ms = int(time.time() * 1000)
+            tlvs = pack_tlv(0x01, struct.pack("<Q", utc_ms)) + pack_tlv(0x02, struct.pack("<I", 1000))
+            rc, _, _ = loc.request(LOC_INJECT_UTC_TIME, tlvs, expect_ind=True)
+            if rc != (0, 0):
+                raise RuntimeError(f"QMI_LOC InjectUtcTime failed: {rc}")
+
+        # Clear both legacy engine lock (TLV 0x01) and SM8450 clientsConfig (TLV 0x12)
+        lock_tlvs = (
+            pack_tlv(0x01, struct.pack("<I", LOC_LOCK_NONE))
+            + pack_tlv(0x11, struct.pack("<Q", 0))
+            + pack_tlv(0x12, struct.pack("<Q", 0))
+        )
+        rc, _, _ = loc.request(LOC_SET_ENGINE_LOCK, lock_tlvs, expect_ind=True)
+        if rc != (0, 0):
+            raise RuntimeError(f"QMI_LOC SetEngineLock(none) failed: {rc}")
+
+        rc, _, _ = loc.request(LOC_INFORM_CLIENT_REVISION, pack_tlv(0x01, struct.pack("<I", 2)))
+        if rc != (0, 0):
+            raise RuntimeError(f"QMI_LOC InformClientRevision failed: {rc}")
+
+        rc, _, _ = loc.request(LOC_SET_NMEA_TYPES, pack_tlv(0x01, struct.pack("<I", args.nmea_mask)), expect_ind=True)
+        if rc != (0, 0):
+            raise RuntimeError(f"QMI_LOC SetNmeaTypes failed: {rc}")
+
+        rc, _, _ = loc.request(LOC_SET_OPERATION_MODE, pack_tlv(0x01, struct.pack("<I", LOC_OP_STANDALONE)), expect_ind=True)
+        if rc != (0, 0):
+            raise RuntimeError(f"QMI_LOC SetOperationMode(standalone) failed: {rc}")
+
+        reg_tlvs = pack_tlv(0x01, struct.pack("<Q", LOC_EVENT_MASK_POS | LOC_EVENT_MASK_SV | LOC_EVENT_MASK_NMEA)) + pack_tlv(
+            0x11, struct.pack("<I", LOC_CLIENT_AFW)
+        )
+        rc, _, _ = loc.request(LOC_REG_EVENTS, reg_tlvs)
+        if rc != (0, 0):
+            raise RuntimeError(f"QMI_LOC RegisterEvents(AFW) failed: {rc}")
+
+        start_tlvs = (
+            pack_tlv(0x01, struct.pack("<B", args.session_id))
+            + pack_tlv(0x10, struct.pack("<I", 1))
+            + pack_tlv(0x11, struct.pack("<I", 1))
+            + pack_tlv(0x12, struct.pack("<I", args.interval_ms))
+        )
+        rc, _, _ = loc.request(LOC_START, start_tlvs)
+        if rc != (0, 0):
+            raise RuntimeError(f"QMI_LOC Start failed: {rc}")
+        session_started = True
+
+        t0 = time.monotonic()
+        last_report = t0
+        pos_counts: dict[str, int] = {}
+        sv_events = 0
+        max_sv = 0
+        max_tracked = 0
+        max_snr = 0.0
+        first_fix_s: float | None = None
+        best_hunc: float | None = None
+        nmea_counts: dict[str, int] = {}
+
+        while not stop_requested:
+            if args.duration > 0 and (time.monotonic() - t0) >= args.duration:
+                break
+            r, _, _ = select.select([loc.sock], [], [], 1.0)
+            if not r:
+                continue
+            data, _ = loc.sock.recvfrom(8192)
+            cf, _, msg_id, tlvs = parse_qmi_sdu(data)
+            if cf != 0x04:
+                continue
+            dt = time.monotonic() - t0
+            if msg_id == LOC_EVENT_POSITION_REPORT and 0x01 in tlvs:
+                st = struct.unpack("<I", tlvs[0x01])[0]
+                st_name = SESSION_STATUS_NAMES.get(st, str(st))
+                pos_counts[st_name] = pos_counts.get(st_name, 0) + 1
+                if st == 0:
+                    if first_fix_s is None:
+                        first_fix_s = dt
+                    if 0x12 in tlvs:
+                        hunc = struct.unpack("<f", tlvs[0x12])[0]
+                        if best_hunc is None or hunc < best_hunc:
+                            best_hunc = hunc
+                    print(f"[{dt:5.1f}s] fix={st_name} hor_unc_m={best_hunc}")
+            elif msg_id == LOC_EVENT_GNSS_SV_INFO:
+                sv_events += 1
+                svs = parse_expanded_sv_list(tlvs[0x11]) if 0x11 in tlvs else []
+                max_sv = max(max_sv, len(svs))
+                trk = sum(1 for sv in svs if sv["status"] == "TRACK")
+                max_tracked = max(max_tracked, trk)
+                snr_list = [sv for sv in svs if float(sv["snr"]) > 0.0]
+                for sv in snr_list:
+                    max_snr = max(max_snr, float(sv["snr"]))
+                if time.monotonic() - last_report >= 5.0:
+                    last_report = time.monotonic()
+                    top = sorted(snr_list, key=lambda x: -float(x["snr"]))[:5]
+                    top_str = ", ".join(
+                        f"{x['system']}:{x['svid']}={float(x['snr']):.1f}dB({x['status']})"
+                        for x in top
+                    )
+                    print(
+                        f"[{dt:5.1f}s] sv_in_view={len(svs)} tracked={trk} "
+                        f"snr>0={len(snr_list)} [{top_str}]"
+                    )
+            elif msg_id == LOC_EVENT_NMEA and 0x01 in tlvs:
+                raw_nmea = tlvs[0x01]
+                pty_sink.write(raw_nmea)
+                line = raw_nmea.decode("ascii", "ignore").strip()
+                tag = line.split(",")[0] if line else ""
+                if tag:
+                    nmea_counts[tag] = nmea_counts.get(tag, 0) + 1
+
+        print(
+            f"summary: pos={pos_counts} first_fix_s={first_fix_s} best_hor_unc_m={best_hunc} "
+            f"sv_events={sv_events} max_sv={max_sv} max_tracked={max_tracked} "
+            f"max_snr={max_snr:.1f} nmea_tags={nmea_counts}"
+        )
+        return 0
+    finally:
+        if session_started:
+            try:
+                loc.request(LOC_STOP, pack_tlv(0x01, struct.pack("<B", args.session_id)))
+            except OSError:
+                pass
+        if args.restore:
+            try:
+                if orig_nmea_mask is not None:
+                    loc.request(LOC_SET_NMEA_TYPES, pack_tlv(0x01, struct.pack("<I", orig_nmea_mask)), expect_ind=True)
+                restore_lock = orig_lock_type if orig_lock_type is not None else LOC_LOCK_ALL
+                restore_cfg = orig_clients_cfg if orig_clients_cfg is not None else 0xFFFFFFFFFFFFFFFF
+                lock_tlvs = (
+                    pack_tlv(0x01, struct.pack("<I", restore_lock))
+                    + pack_tlv(0x11, struct.pack("<Q", 0x7 if restore_lock == LOC_LOCK_ALL else 0))
+                    + pack_tlv(0x12, struct.pack("<Q", restore_cfg))
+                )
+                loc.request(LOC_SET_ENGINE_LOCK, lock_tlvs, expect_ind=True)
+                if orig_dms_mode is not None and args.online and orig_dms_mode != DMS_MODE_ONLINE:
+                    dms.request(DMS_SET_OPERATING_MODE, pack_tlv(0x01, struct.pack("<B", orig_dms_mode)))
+            except OSError:
+                pass
+        pty_sink.close()
+        loc.close()
+        dms.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Clean-room QMI_LOC GNSS helper for gt2pro (SM8450)")
+    parser.add_argument("--status", action="store_true", help="Print QMI_DMS / QMI_LOC lock and mode status")
+    parser.add_argument("--duration", type=float, default=20.0, help="Session duration in seconds (0 = until signal)")
+    parser.add_argument("--interval-ms", type=int, default=1000, help="Fix recurrence interval in ms")
+    parser.add_argument("--session-id", type=int, default=1, help="QMI_LOC session ID")
+    parser.add_argument("--nmea-mask", type=lambda x: int(x, 0), default=LOC_NMEA_DEFAULT, help="NMEA sentence mask")
+    parser.add_argument("--pty", default=None, help="Optional PTY symlink path for NMEA output (e.g. /dev/gnss-gt2pro)")
+    parser.add_argument("--no-online", dest="online", action="store_false", help="Do not switch DMS online")
+    parser.add_argument("--no-inject-utc", dest="inject_utc", action="store_false", help="Do not inject UTC time")
+    parser.add_argument("--no-restore", dest="restore", action="store_false", help="Do not restore lock/NMEA/DMS on exit")
+    args = parser.parse_args()
+
+    if args.status:
+        loc = QmiEndpoint.connect_service(QMI_SVC_LOC)
+        dms = QmiEndpoint.connect_service(QMI_SVC_DMS)
+        try:
+            return cmd_status(loc, dms)
+        finally:
+            loc.close()
+            dms.close()
+
+    return run_session(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

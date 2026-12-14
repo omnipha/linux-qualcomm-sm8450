@@ -71,6 +71,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		gt2pro-wifi-connect \
 		gt2pro-screenshot \
 		gt2pro-accel-test \
+		gt2pro-gnss \
 		gt2pro-tap-capture.py \
 		gt2pro-tap-capture-start; do
 		install_if_present "${SRC}" "${bin_helper}" "${ROOT}/usr/local/bin" 0755
