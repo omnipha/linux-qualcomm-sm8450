@@ -82,7 +82,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,sm8450.conf"
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,waipio-mtp.conf"
 	fi
-	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-y10p-fix; do
+	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
 		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
 	done
 	cc_bin=""
@@ -97,7 +97,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	fi
 	if [ -n "${cc_bin}" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
-		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-y10p-fix; do
+		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
 			if [ -f "${ROOT}/usr/local/src/${preload_name}.c" ]; then
 				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
 					"${ROOT}/usr/local/src/${preload_name}.c" \
@@ -115,11 +115,9 @@ install -d -m 0755 "${ROOT}/usr/local/sbin" "${ROOT}/etc/modules-load.d" \
 	"${ROOT}/etc/systemd/system.conf.d" "${ROOT}/etc/systemd/pstore.conf.d" \
 	"${ROOT}/etc/systemd/network" "${ROOT}/etc/ssh/sshd_config.d"
 
-# Remove stale rootfs helpers superseded by gt2pro-early-setup, deferred ADSP, or Bayer Y10P.
+# Remove stale rootfs helpers superseded by gt2pro-early-setup or deferred ADSP.
 rm -f "${ROOT}/usr/local/sbin/gt2pro-adsp-power.py" \
-	"${ROOT}/usr/local/sbin/gt2pro-legacy-init" \
-	"${ROOT}/usr/local/src/gt2pro-megapixels-mono-fix.c" \
-	"${ROOT}/usr/local/lib/gt2pro-megapixels-mono-fix.so"
+	"${ROOT}/usr/local/sbin/gt2pro-legacy-init"
 
 printf 'pci-pwrctrl-pwrseq\nath11k_pci\nhci_uart\n' > "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
 chmod 0644 "${ROOT}/etc/modules-load.d/gt2pro-wifi-bt.conf"
@@ -235,7 +233,7 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
-for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-y10p-fix; do
+for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
 	if [ -f "/usr/local/src/${preload_name}.c" ] && [ ! -f "/usr/local/lib/${preload_name}.so" ]; then
 		mkdir -p /usr/local/lib
 		for cc_bin in gcc clang; do
@@ -661,18 +659,18 @@ if [ -d "${ROOT}/etc/systemd" ]; then
 fi
 
 # Install PATH-preceding megapixels wrapper (#107) to preload the ordered
-# GL/pipeline teardown, CAMSS stride/DNG, and Bayer RGGB Y10P helpers without
+# GL/pipeline teardown, CAMSS stride/DNG, and monochrome Y10P helpers without
 # touching the Debian /usr/bin/megapixels binary.
 if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-stride-fix.c" ] || \
-	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-y10p-fix.c" ] || \
+	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-mono-fix.c" ] || \
 	[ -x "${ROOT}/usr/bin/megapixels" ]; then
 	install -d -m 0755 "${ROOT}/usr/local/bin"
 	cat > "${ROOT}/usr/local/bin/megapixels" <<'EOF'
 #!/bin/sh
 set -eu
 for fix in \
-	/usr/local/lib/gt2pro-megapixels-y10p-fix.so \
+	/usr/local/lib/gt2pro-megapixels-mono-fix.so \
 	/usr/local/lib/gt2pro-megapixels-stride-fix.so \
 	/usr/local/lib/gt2pro-megapixels-quit-fix.so; do
 	if [ -r "${fix}" ]; then
