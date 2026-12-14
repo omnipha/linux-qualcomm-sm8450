@@ -52,7 +52,7 @@ Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g152c42579f3e` 
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | ADSP/CDSP FastRPC, `WCD938x` + dual `tfa9874` stereo speakers, PipeWire/UCM2, `snd_pcm_drain()` fixed  | |
-| 🟡 | Camera, rear main (`imx766`) | `4096x3072` stream, DNG+JPEG, `ak7377` AF `0..4095` (#108), `white:flash` synchronized flash + wrapper `>2 s` reset; `.dcp`, single-LED flash, and no torch open (#107) | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
+| 🟡 | Camera, rear main (`imx766`) | `4096x3072` stream, DNG+JPEG, `ak7377` AF `0..4095` (#108), `white:flash` synchronized strobe with deterministic `libmegapixels_flash_off` reset (`0` faults) + app torch toggle (`brightness=255`, `app.torch`); `.dcp` and dual-LED flash open (#107) | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
 | 🟡 | Camera, ultrawide (`s5kjn1`) | `4080x3072` stream, switch, DNG+JPEG; color `.dcp` open (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
 | 🟡 | Camera, front (`imx615`) | `3280x2464` preview + native `6560x4928` capture via stride fix, DNG+JPEG; color `.dcp` open (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
 | 🟡 | Camera, macro (`gc02m1`) | `1600x1200` `Y10P` stream, DNG+JPEG; stock metadata Bayer `RGGB`, physical CFA unmeasured (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
@@ -64,7 +64,7 @@ Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g152c42579f3e` 
 | 🟡 | Sensor userspace packaging | Local `hexagonrpcd` / `iio-sensor-proxy` overrides; upstream SM8450 integration open (#73)  | [#73](https://github.com/omnipha/linux-qualcomm-sm8450/issues/73) |
 | 🟡 | Fingerprint | Goodix G7 transport, TEE TA identify/capture/HBM, `GK22` read-only; enrollment/HAT blocked at `0x21001`  | [#26](https://github.com/omnipha/linux-qualcomm-sm8450/issues/26), [#54](https://github.com/omnipha/linux-qualcomm-sm8450/issues/54), [#55](https://github.com/omnipha/linux-qualcomm-sm8450/issues/55), [#56](https://github.com/omnipha/linux-qualcomm-sm8450/issues/56), [#57](https://github.com/omnipha/linux-qualcomm-sm8450/issues/57), [#58](https://github.com/omnipha/linux-qualcomm-sm8450/issues/58) |
 | ✅ | Battery, charger | ADSP `qcom-battmgr` (`capacity`, `status`, `current_now`, `charge_full`, `temp`), `upower`, `deck` bar  | |
-| ✅ | Flash LEDs | `amber:flash` and `white:flash`: torch `1..255` (`0` faults) and `1.28 s` strobe (`flash_strobe` `0660 root:video`, cached until `0` write; `brightness` `0644 root:root`) | |
+| ✅ | Flash LEDs | `amber:flash` and `white:flash`: torch `1..255`, `1.28 s` strobe, dual simultaneous torch/strobe (`0` faults); cold-boot udev `flash_strobe` + live `brightness` `0660 root:video` | |
 
 ## 🔗 Evidence
 

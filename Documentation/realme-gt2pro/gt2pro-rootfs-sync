@@ -85,7 +85,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	if [ -f "${SRC}/82-gt2pro-camera-flash.rules" ]; then
 		install_if_present "${SRC}" "82-gt2pro-camera-flash.rules" "${ROOT}/etc/udev/rules.d" 0644
 	fi
-	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
+	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix; do
 		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
 	done
 	cc_bin=""
@@ -100,7 +100,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	fi
 	if [ -n "${cc_bin}" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
-		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
+		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix; do
 			if [ -f "${ROOT}/usr/local/src/${preload_name}.c" ]; then
 				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
 					"${ROOT}/usr/local/src/${preload_name}.c" \
@@ -236,7 +236,7 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
-for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
+for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix; do
 	if [ -f "/usr/local/src/${preload_name}.c" ] && [ ! -f "/usr/local/lib/${preload_name}.so" ]; then
 		mkdir -p /usr/local/lib
 		for cc_bin in gcc clang; do
@@ -662,12 +662,13 @@ if [ -d "${ROOT}/etc/systemd" ]; then
 fi
 
 # Install PATH-preceding megapixels wrapper (#107) to preload the ordered
-# GL/pipeline teardown, CAMSS stride/DNG, and monochrome Y10P helpers without
-# touching the Debian /usr/bin/megapixels binary, and guard white:flash/flash_strobe
-# against libmegapixels_flash_off() no-op leaving flash_strobe=1 > 2 s.
+# GL/pipeline teardown, CAMSS stride/DNG, monochrome Y10P, and deterministic
+# flash-off/torch helpers without touching the Debian /usr/bin/megapixels
+# binary, and ensure white:flash brightness/flash_strobe are reset on exit.
 if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-stride-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-mono-fix.c" ] || \
+	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-flash-fix.c" ] || \
 	[ -x "${ROOT}/usr/bin/megapixels" ]; then
 	install -d -m 0755 "${ROOT}/usr/local/bin"
 	cat > "${ROOT}/usr/local/bin/megapixels" <<'EOF'
@@ -676,32 +677,29 @@ set -eu
 for fix in \
 	/usr/local/lib/gt2pro-megapixels-mono-fix.so \
 	/usr/local/lib/gt2pro-megapixels-stride-fix.so \
-	/usr/local/lib/gt2pro-megapixels-quit-fix.so; do
+	/usr/local/lib/gt2pro-megapixels-quit-fix.so \
+	/usr/local/lib/gt2pro-megapixels-flash-fix.so; do
 	if [ -r "${fix}" ]; then
 		export LD_PRELOAD="${fix}${LD_PRELOAD:+:${LD_PRELOAD}}"
 	fi
 done
 
-strobe="/sys/class/leds/white:flash/flash_strobe"
-watcher_pid=""
+led_dir="/sys/class/leds/white:flash"
 mp_pid=""
 
-reset_strobe() {
-	if [ -r "${strobe}" ] && [ -w "${strobe}" ]; then
-		read -r val < "${strobe}" 2>/dev/null || val="0"
-		if [ "${val}" = "1" ]; then
-			printf '0\n' > "${strobe}" 2>/dev/null || true
+reset_led() {
+	if [ -r "${led_dir}/brightness" ] && [ -w "${led_dir}/brightness" ]; then
+		read -r bval < "${led_dir}/brightness" 2>/dev/null || bval="0"
+		if [ "${bval}" != "0" ]; then
+			printf '0\n' > "${led_dir}/brightness" 2>/dev/null || true
 		fi
 	fi
-}
-
-cleanup() {
-	if [ -n "${watcher_pid}" ]; then
-		kill "${watcher_pid}" 2>/dev/null || true
-		wait "${watcher_pid}" 2>/dev/null || true
-		watcher_pid=""
+	if [ -r "${led_dir}/flash_strobe" ] && [ -w "${led_dir}/flash_strobe" ]; then
+		read -r sval < "${led_dir}/flash_strobe" 2>/dev/null || sval="0"
+		if [ "${sval}" = "1" ]; then
+			printf '0\n' > "${led_dir}/flash_strobe" 2>/dev/null || true
+		fi
 	fi
-	reset_strobe
 }
 
 on_sig() {
@@ -711,33 +709,7 @@ on_sig() {
 }
 
 trap on_sig INT TERM
-trap cleanup EXIT
-
-if [ -r "${strobe}" ]; then
-	parent_pid="$$"
-	(
-		ticks=0
-		while kill -0 "${parent_pid}" 2>/dev/null; do
-			if [ -w "${strobe}" ]; then
-				read -r val < "${strobe}" 2>/dev/null || val="0"
-				if [ "${val}" = "1" ]; then
-					ticks=$((ticks + 1))
-					if [ "${ticks}" -gt 10 ]; then
-						printf '0\n' > "${strobe}" 2>/dev/null || true
-						ticks=0
-					fi
-				else
-					ticks=0
-				fi
-			else
-				ticks=0
-			fi
-			sleep 0.2
-		done
-		reset_strobe
-	) >/dev/null 2>&1 &
-	watcher_pid=$!
-fi
+trap reset_led EXIT
 
 /usr/bin/megapixels "$@" &
 mp_pid=$!
