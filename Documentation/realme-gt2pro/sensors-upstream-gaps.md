@@ -20,21 +20,7 @@ Upstream tracking document and reference patches for [issue #73](https://github.
 
 - **Installed state:** `/usr/bin/hexagonrpcd` only matches `"qcom,sdm670"` (`/dev/fastrpc-adsp-secure`) and `"qcom,sdm845"` (`/dev/fastrpc-sdsp`, `-d sdsp`). Unrecognized compatibles fall back to `hexagonrpcd_device=/dev/fastrpc-adsp` and `hexagonrpcd_dsp=adsp` with `hexagonrpcd_fw_dir=/var/lib/droid-juicer/sensors/` and `-s`.
 - **Active local workaround:** `/etc/systemd/system/hexagonrpcd.service.d/override.conf` (installed by [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync)) sets `hexagonrpcd_device=/dev/fastrpc-sdsp`, `hexagonrpcd_dsp=sdsp`, `hexagonrpcd_fw_dir=/var/lib/droid-juicer/sensors/`, orders after `gt2pro-sensors-init.service`, polls `/dev/fastrpc-sdsp` in `ExecStartPre`, sleeps `2s` in `ExecStartPost`, and configures `Restart=on-failure`. Running daemon: `/usr/libexec/hexagonrpc/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /var/lib/droid-juicer/sensors/`.
-- **Reference patch (`patch -p1 --dry-run` verified against installed `hexagonrpcd 0.4.0-2` `/usr/bin/hexagonrpcd`):**
-
-```diff
---- a/usr/bin/hexagonrpcd
-+++ b/usr/bin/hexagonrpcd
-@@ -8,7 +8,7 @@
- 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-adsp-secure"}
- 				break
- 				;;
--			"qcom,sdm845")
-+			"qcom,sdm845"|"qcom,sm8450")
- 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-sdsp"}
- 				hexagonrpcd_dsp=${hexagonrpcd_dsp:-"sdsp"}
- 				break
-```
+- **Reference patch (`patch --dry-run -p1 -d /` verified against installed `hexagonrpcd 0.4.0-2` `/usr/bin/hexagonrpcd`):** [patches/hexagonrpcd-0.4.0-2-sm8450-sdsp.patch](patches/hexagonrpcd-0.4.0-2-sm8450-sdsp.patch) (adds `"qcom,sm8450"` alongside `"qcom,sdm845"` to default `hexagonrpcd_device=/dev/fastrpc-sdsp` and `hexagonrpcd_dsp=sdsp`).
 - **Hybrid-DTB caveat on `mb009`:** When booting the `gt2pro_hybrid_dtb.py` image with stock ABL and `dtbo_ferrari`, live `/proc/device-tree/compatible` is `qcom,waipio-mtp qcom,waipio qcom,mtp` rather than `qcom,sm8450`. Upstream SM8450 DTs expose `"qcom,sm8450"`.
 
 ### 2. `hexagonrpcd` VFS `..` traversal & write refusals (`hexagonrpcd 0.4.0-2`, unpatched here)
@@ -47,20 +33,7 @@ Upstream tracking document and reference patches for [issue #73](https://github.
 
 - **Installed state:** Line 25 sets `SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"`, omitting `ssc-accel` and `ssc-proximity` (per `iio-sensor-proxy` `3.8-1.ssc0` Debian changelog: intentionally disabled while upstreamed). In addition, `KERNEL=="fastrpc-sdsp*"` matches both `/dev/fastrpc-sdsp` and `/dev/fastrpc-sdsp-secure` when a `-secure` node exists, causing `iio-sensor-proxy` to discover and probe every SSC sensor twice in sequence (measured in `#73` on `2026-12-11`; on `7.3.0-g152c42579f3e` only `/dev/fastrpc-sdsp` exists).
 - **Active local workaround:** `/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules` (installed by [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync)) overrides `ENV{IIO_SENSOR_PROXY_TYPE}="ssc-accel ssc-light ssc-proximity ssc-compass"`, verified via `udevadm info /dev/fastrpc-sdsp`.
-- **Reference patch (`patch -p1 --dry-run` verified against installed `iio-sensor-proxy 3.9-1` `/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules`):**
-
-```diff
---- a/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules
-+++ b/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules
-@@ -22,7 +22,7 @@
- # Some devices expose the sensors via a separate SDSP while others re-use ADSP.
- # These DSPs expose itself as /dev/fastrpc-* in the misc subsystem.
- SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
--SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
-+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-light ssc-proximity ssc-compass"
- 
- ENV{IIO_SENSOR_PROXY_TYPE}=="", GOTO="iio_sensor_proxy_end"
-```
+- **Reference patch (`patch --dry-run -p1 -d /` verified against installed `iio-sensor-proxy 3.9-1` `/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules`):** [patches/iio-sensor-proxy-3.9-1-ssc-rules.patch](patches/iio-sensor-proxy-3.9-1-ssc-rules.patch) (changes `KERNEL=="fastrpc-sdsp*"` to `KERNEL=="fastrpc-sdsp"` and adds `ssc-accel` and `ssc-proximity` alongside `ssc-light ssc-compass`).
 
 ### 4. `iio-sensor-proxy 3.9-1` startup `PropertiesChanged` race & SLPI accel orientation (`#73`, `#102`, `#104`)
 

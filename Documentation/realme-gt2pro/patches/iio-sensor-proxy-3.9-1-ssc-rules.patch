@@ -1,0 +1,20 @@
+From: omnipha/linux-qualcomm-sm8450 (#73)
+Subject: udev: enable ssc-accel/ssc-proximity and match exact fastrpc-sdsp
+
+Debian iio-sensor-proxy 3.9-1 (/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules)
+omits ssc-accel and ssc-proximity on SDSP and uses KERNEL=="fastrpc-sdsp*",
+which matches both /dev/fastrpc-sdsp and /dev/fastrpc-sdsp-secure when
+present, causing duplicate SSC discovery. Match KERNEL=="fastrpc-sdsp" and
+enable all four SSC sensor types.
+
+--- a/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules
++++ b/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules
+@@ -22,7 +22,7 @@
+ # Some devices expose the sensors via a separate SDSP while others re-use ADSP.
+ # These DSPs expose itself as /dev/fastrpc-* in the misc subsystem.
+ SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
+-SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
++SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-light ssc-proximity ssc-compass"
+ 
+ ENV{IIO_SENSOR_PROXY_TYPE}=="", GOTO="iio_sensor_proxy_end"
+ 

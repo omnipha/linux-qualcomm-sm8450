@@ -1,0 +1,24 @@
+From: omnipha/linux-qualcomm-sm8450 (#73)
+Subject: hexagonrpcd: select sdsp for qcom,sm8450 in wrapper
+
+Debian hexagonrpcd 0.4.0-2 (/usr/bin/hexagonrpcd) only matches
+"qcom,sdm670" and "qcom,sdm845", falling back to /dev/fastrpc-adsp and
+-d adsp on qcom,sm8450. Add "qcom,sm8450" alongside "qcom,sdm845" so
+upstream SM8450 DTs select /dev/fastrpc-sdsp and -d sdsp by default.
+
+Note: On hybrid-DTB mb009 boots (stock ABL + dtbo_ferrari),
+/proc/device-tree/compatible exposes qcom,waipio-mtp / qcom,waipio
+rather than qcom,sm8450; keep local override.conf active until either
+upstream/distro handling covers that case or pure mainline DT boot lands.
+
+--- a/usr/bin/hexagonrpcd
++++ b/usr/bin/hexagonrpcd
+@@ -8,7 +8,7 @@
+ 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-adsp-secure"}
+ 				break
+ 				;;
+-			"qcom,sdm845")
++			"qcom,sdm845"|"qcom,sm8450")
+ 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-sdsp"}
+ 				hexagonrpcd_dsp=${hexagonrpcd_dsp:-"sdsp"}
+ 				break
