@@ -42,8 +42,8 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g758bbfec14b3` (`758bbf
 | ✅ | Bluetooth | `hci0` `UP RUNNING` (`HCI 5.3`), ordered init (`0` boot errors), RFCOMM/BNEP/HIDP, `deck` toggle ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | USB | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | NFC | NXP SN100T (`6-0028`), `/sys/class/nfc/nfc0` active, NCI reset/Netlink verified ([details](status-details.md#subsystem-matrix)) | |
-| 🟡 | Modem | MPSS + `rmtfs` (`-r`) up (`46` QMI QRTR services; kept `offline`); read-only `oem_stanvbk`/`oem_dycnvbk` mapping clears `rmtfs` errors, yet DMS `online` fails `DeviceNotReady` (`52`), `low-power` `InvalidTransition` (`60`), FCC auth `WmsInvalidMessageId` (`57`); `--uim-sim-power-on` `RC=0` leaves UIM `absent`/`no-atr-received` (physical SIM unknown); `mhi_wwan*` `0` `/dev/wwan*`, `IPA v5.1` missing ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
-| ⚪ | GPS | Not measured | |
+| 🟡 | Modem | MPSS + `rmtfs` (`-r`) up (`46` QMI QRTR services; kept `offline`); read-only `oem_stanvbk`/`oem_dycnvbk` mapping clears `rmtfs` errors, yet DMS `online` fails `DeviceNotReady` (`52`), `low-power` `InvalidTransition` (`60`), FCC auth `WmsInvalidMessageId` (`57`); `--uim-sim-power-on` `RC=0` leaves UIM `absent`/`no-atr-received` (physical SIM unknown); `mhi_wwan*` `0` `/dev/wwan*`; `rpmsg:DATA1`/`DATA4` present unbound (`CONFIG_RPMSG_WWAN_CTRL=m` enabled, pending reboot); `IPA v5.1` missing ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
+| 🟡 | GPS | QMI Location (`svc=16`, port `94`) `standalone` / engine lock `all` / NMEA `none` over QRTR; `gnss.ko` `0` `/dev/gnss*`; fix not measured ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 
 ## 🔊 Media and sensors
 
