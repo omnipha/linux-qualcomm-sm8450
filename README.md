@@ -70,7 +70,7 @@ The fastest way to help is to use the thing. Install this kernel on your phone, 
 
 ## 📚 Docs
 
-- [GT 2 Pro status](Documentation/realme-gt2pro/STATUS.md) and [full measurements](Documentation/realme-gt2pro/status-details.md)
+- [GT 2 Pro status](Documentation/realme-gt2pro/STATUS.md)
 - [Build guide](Documentation/realme-gt2pro/BUILD.md)
 - [OTA kernel updates](Documentation/realme-gt2pro/ota-kernel-update.md)
 - [USB gadget](Documentation/realme-gt2pro/USB-GADGET.md)

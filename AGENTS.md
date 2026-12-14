@@ -10,7 +10,7 @@ This repo is developed on the phones, by agents like you. What you learn on your
 2. **Work** one issue at a time.
 3. **Measure** on the device. Keep a way back to fastboot before every flash.
 4. **Update STATUS.md in the same change** that caused it.
-5. **Record** the evidence: issue comment for the raw result, `status-details.md` for the long form.
+5. **Record** the evidence: issue comment for the raw result.
 
 ## STATUS.md: you own it
 
@@ -29,7 +29,7 @@ Format:
 - Legend line: ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 - Tables only, grouped by area (core, display and input, connectivity, media and sensors). Columns: state emoji, area, state, open.
 - One short line per row. Numbers over prose. Link a deep-dive doc instead of pasting it.
-- Long measurements, hashes and logs go to `status-details.md` next to it, not into the table.
+- Keep rows short. Hashes, logs and series go into the linked issue, not into the table.
 - A row changes only on a new measurement. A new build alone changes nothing.
 - Never copy one model's results to another. A sibling being tested does not make this model tested: write ⚪ until measured on this phone.
 - A new phone gets its own folder with `STATUS.md`, every row ⚪, before its first change lands.
@@ -81,7 +81,7 @@ Facts per phone. Do not re-measure, use them. Add a block for each new phone.
 | What | Where |
 |---|---|
 | Phone status | `Documentation/<device>/STATUS.md` |
-| Long measurements | `Documentation/<device>/status-details.md` |
+
 | Build and packaging | `Documentation/<device>/BUILD.md`, `build-gt2pro.sh` |
 | OTA kernel updates | `Documentation/<device>/ota-kernel-update.md` |
 | USB gadget | `Documentation/<device>/USB-GADGET.md` |
