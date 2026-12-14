@@ -81,7 +81,24 @@ Verified full sequential `git am` + `meson setup` / `meson compile` / `meson tes
 - **`megapixels` `2.1.0` (base `578b147` `master`):**
   - *Build & install:* `meson setup build --prefix="$PREFIX" --libdir=lib --buildtype=release && meson compile -C build && meson install -C build` (linked against isolated `libmegapixels 1.1.0` and `libdng 1.2.0`, `0` warnings in patched files); `meson setup build-debug --prefix="$PREFIX" --libdir=lib --buildtype=debug && meson compile -C build-debug` also compiled cleanly.
   - *Tests:* `meson test -C build --print-errorlogs` reported `No tests defined.` (`0` upstream automated tests).
-- *Untested / still open:* Live GUI/camera/flash/dcp runtime verification of the patched builds on `mb009`, `dng_validate` (`adobe` suite), upstream patch acceptance, and verification against unmodified Debian `forky/main arm64` packages remain pending.
+- *Untested / still open:* `dng_validate` (`adobe` suite), on-capture `flash_strobe` reset via GUI flash button, upstream patch acceptance, and verification against unmodified Debian `forky/main arm64` packages remain pending.
+
+## Isolated Runtime Verification (`mb009`, `2026-12-14`)
+
+Verified the isolated patched builds (`~/sm8450-116-env/prefix/bin/megapixels`, `libmegapixels.so.1.1.0`, `libdng.so.1.2.0`, `dumpdng`) live against `mb009` (`RMX3300`, kernel `7.3.0-g152c42579f3e`, commit `5838591a2`) on the active `deck`/`keel` Wayland session (`tty7`, `session 3`, `seat0`) with `LD_PRELOAD` unset, `LD_LIBRARY_PATH=/home/user/sm8450-116-env/prefix/lib`, and `XDG_CONFIG_HOME` staging `qcom,waipio-mtp.conf -> /etc/megapixels/config/realme,gt2pro.conf` (required because the isolated Meson build omitted `--sysconfdir=/etc`, leaving `SYSCONFDIR` relative as `etc`):
+
+- **Process link & startup:** `/proc/<pid>/maps` confirmed `/home/user/sm8450-116-env/prefix/lib/libmegapixels.so.1.1.0` and `/home/user/sm8450-116-env/prefix/lib/libdng.so.1.2.0` loaded with zero `gt2pro-megapixels-*.so`. Startup logged `Initialized OpenGL ES 3.2`, `Found postprocessor script at /home/user/sm8450-116-env/prefix/share/megapixels/movie.sh`, `Using shader /org/postmarketos/Megapixels/debayer.vert and /org/postmarketos/Megapixels/debayer_packed.frag`, and `org.gtk.Actions.List` exposed `torch` and `flash-mode`. Non-blocking pre-existing/uncalibrated messages: `Could not open /dev/media` (4x), upstream `GtkDropDown:factory` `Gtk-CRITICAL` (2x), `No calibration for <camera>` (expected without `.dcp` files), and `MPCamera: VIDIOC_QBUF error 22, Invalid argument` during burst/switch streamoff.
+- **All 4 sensors (`media-ctl`, `v4l2-ctl`, GUI `grim`, `app.capture`, isolated `dumpdng`):**
+  - `Rear` (`imx766 10-0010` -> `msm_csiphy1` -> `msm_csid0` -> `msm_vfe0_rdi0`): `SRGGB10_1X10` / `pRAA` `4096x3072`, `bytesperline=5120`, `sizeimage=15728640`; DNG `15877632` B (`CFA 0 1 1 2`), `dumpdng` `15728640` B (`rc=0`), postprocessed JPEG `3072x4096` (3 components).
+  - `Ultrawide` (`s5kjn1 11-0010` -> `msm_csiphy3` -> `msm_csid0` -> `msm_vfe0_rdi0`): `SGRBG10_1X10` / `pgAA` `4080x3072`, `bytesperline=5104` (16-byte padded), `sizeimage=15679488`; DNG `15815616` B (`CFA 1 0 2 1`), `dumpdng` `15667200` B (`rc=0`, unpadded), postprocessed JPEG `3072x4080` (3 components).
+  - `Front` (`imx615 9-0010` -> `msm_csiphy4` -> `msm_csid0` -> `msm_vfe0_rdi0`): `SRGGB10_1X10` / `pRAA` `6560x4928`, `bytesperline=8208` (16-byte padded), `sizeimage=40449024`; DNG `40789976` B (`CFA 0 1 1 2`), `dumpdng` `40409600` B (`rc=0`, unpadded).
+  - `Macro` (`gc02m1 8-0037` -> `msm_csiphy5` -> `msm_csid0` -> `msm_vfe0_rdi0`): `Y10_1X10` / `Y10P` `1600x1200`, `bytesperline=2000`, `sizeimage=2400000`; DNG `2424012` B (`Photometric Interpretation: Linear Raw`, no `CFAPattern`), `dumpdng` `2400000` B (`rc=0`), postprocessed JPEG `1200x1600` (1 component).
+- **Torch, multi-LED flash mode, `.dcp` lookup, & teardown:**
+  - `app.torch` on `Rear` toggled `/sys/class/leds/white:flash/brightness` `0 -> 255 -> 0`; `torch-controls-button` appeared on `Rear` and hid on `Ultrawide`/`Front`/`Macro`.
+  - With a temporary dual-LED `FlashPath: ("/sys/class/leds/white:flash", "/sys/class/leds/amber:flash")` config, `flash-mode-button` displayed `2x` and `app.flash-mode` toggled `2x -> 1x`. (`flash_strobe` on capture with flash enabled was not triggered.)
+  - With a temporary `qcom,mtp,Rear.dcp` symlink under `$XDG_CONFIG_HOME/megapixels/config/` (matching the 3rd string of `/proc/device-tree/compatible`), `megapixels` logged `Found calibration file at .../qcom,mtp,Rear.dcp`.
+  - `app.quit` exited with status `0` across all `5` isolated GUI launches (including `3` consecutive launch/quit runs) with `0` crashes or kernel errors (`dmesg`).
+- **System preservation:** `dpkg -V libdng1 libmegapixels1 megapixels` remained clean and all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries plus `/usr/local/bin/megapixels` remained byte-identical.
 
 ## Acceptance Criteria Before Retiring Local `LD_PRELOAD` Fixes
 
