@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g4cf136cc8779` (`4cf136cc8`, `2026-12-14`; `152c42579` `boot_a` `28815263` flashed pending cold-reboot verification; prior subsystem rows `14b7691b7` / `758bbfec1`). Results do not transfer to other units or models.
+Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g152c42579f3e` (`152c42579`, `2026-12-14`; prior subsystem rows `4cf136cc8` / `14b7691b7` / `758bbfec1`). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -42,7 +42,7 @@ Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g4cf136cc8779` 
 | ✅ | Bluetooth | `hci0` `UP RUNNING` (`HCI 5.3`), ordered init (`0` boot errors), RFCOMM/BNEP/HIDP, `deck` toggle ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | USB | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | NFC | NXP SN100T (`6-0028`), `/sys/class/nfc/nfc0` active, NCI reset/Netlink verified ([details](status-details.md#subsystem-matrix)) | |
-| 🟡 | Modem | MPSS + `rmtfs` (`-r`) + `tqftpserv` (`modem_pr/` staged: `380` files, `50,035,583` B) up (`49` QMI QRTR services; kept `offline` at rest); `rpmsg_wwan_ctrl` binds `DATA1`/`DATA4` -> `/dev/wwan0at0`/`wwan0at1` (`AT`/`ATI` OK on blocking write, `O_NONBLOCK` `EBUSY`); DMS `online` succeeds (`RC=0`, `AT+CFUN: 1`), GSM/WCDMA/LTE/NR5G bands populated, NAS camps GSM `limited` (`PLMN 262-03`, `ARFCN 978`, `-72 dBm`); UIM `absent`/`no-atr-received` (`atr={}`); `net/qrtr` cold-boot `HELLO` race fixed (`152c42579`, `boot_a` `28815263` flashed pending cold-reboot check); `IPA v5.1` Step A built & Step B1 `0`-probe baseline verified (Step B2 blocked on `vendor_boot_a` DTB; `boot_a`-only path not viable) ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
+| 🟡 | Modem | MPSS + `rmtfs` (`-r`) + `tqftpserv` (`modem_pr/` staged: `380` files, `50,035,583` B) up on first cold boot (`0` `qrtr` handshake errors, `0` `dog_hal_common.c` crashes, `49` QMI QRTR services; `152c42579`; kept `offline` at rest); `rpmsg_wwan_ctrl` binds `DATA1`/`DATA4` -> `/dev/wwan0at0`/`wwan0at1` (`AT`/`ATI` OK on blocking write, `O_NONBLOCK` `EBUSY`); DMS `online` succeeds (`RC=0`, `AT+CFUN: 1`), GSM/WCDMA/LTE/NR5G bands populated, NAS camps GSM `limited` (`PLMN 262-03`, `ARFCN 978`, `-72 dBm`); UIM `absent`/`no-atr-received` (`atr={}`); `IPA v5.1` Step A built & Step B1 `0`-probe baseline verified (Step B2 blocked on `vendor_boot_a` DTB; `boot_a`-only path not viable) ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 | 🟡 | GPS | QMI Location (`svc=16`, port `94`) `standalone` / engine lock `all` / NMEA `none` over QRTR; `gnss.ko` `0` `/dev/gnss*`; fix not measured ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 
 ## 🔊 Media and sensors
