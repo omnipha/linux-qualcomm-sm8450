@@ -197,7 +197,7 @@ EOF
 	stage_deb_bundle "${mnt}" "ssc-debs" hexagonrpcd
 	stage_deb_bundle "${mnt}" "ui-debs" upower "file:/usr/share/backgrounds/gnome/blobs-d.svg"
 	stage_deb_bundle "${mnt}" "audio-debs" alsa-ucm-conf
-	stage_deb_bundle "${mnt}" "camera-debs" megapixels imagemagick
+	stage_deb_bundle "${mnt}" "camera-debs" megapixels imagemagick libimage-exiftool-perl
 	if [ -d "${OUT_DIR}/sensors-config/sensors" ]; then
 		sudo mkdir -p "${mnt}/var/lib/droid-juicer/sensors/sensors"
 		sudo cp -a "${OUT_DIR}/sensors-config/sensors/." "${mnt}/var/lib/droid-juicer/sensors/sensors/"

@@ -145,7 +145,7 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
   )
   ```
 
-- **`out/camera-debs/*.deb`**: copied to `/opt/camera-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `megapixels` or `imagemagick` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback + `99_gt2pro_megapixels.gschema.override` compilation if installed at boot, and `gt2pro-rootfs-sync` staging `/etc/megapixels/config/realme,gt2pro.conf` with `qcom,sm8450.conf` / `qcom,waipio-mtp.conf` symlinks). Populate `out/camera-debs/` from the same Debian `forky` snapshot as `ROOTFS_IMG` (noting `gir1.2-glib-2.0` / `libgirepository-2.0-0` pin `libglib2.0-0t64` exact version) with `megapixels`, `imagemagick`, and their non-base runtime dependencies (`25` `.deb`s, `6.8M`):
+- **`out/camera-debs/*.deb`**: copied to `/opt/camera-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `megapixels`, `imagemagick`, or `libimage-exiftool-perl` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback + `99_gt2pro_megapixels.gschema.override` compilation if installed at boot, and `gt2pro-rootfs-sync` staging `/etc/megapixels/config/realme,gt2pro.conf` with `qcom,sm8450.conf` / `qcom,waipio-mtp.conf` symlinks). Populate `out/camera-debs/` from the same Debian `forky` snapshot as `ROOTFS_IMG` (noting `gir1.2-glib-2.0` / `libgirepository-2.0-0` pin `libglib2.0-0t64` exact version) with `megapixels`, `imagemagick`, `libimage-exiftool-perl`, and their non-base runtime dependencies (`31` `.deb`s, `20M`):
 
   ```sh
   mkdir -p out/camera-debs
@@ -160,7 +160,9 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
       imagemagick:arm64 imagemagick-7.q16:arm64 imagemagick-7-common:all \
       libmagickwand-7.q16-10:arm64 libmagickcore-7.q16-10:arm64 \
       libfftw3-double3:arm64 liblqr-1-0:arm64 libltdl7:arm64 \
-      libwebpdemux2:arm64 libwebpmux3:arm64
+      libwebpdemux2:arm64 libwebpmux3:arm64 \
+      libimage-exiftool-perl:all perl:arm64 perl-modules-5.44:all \
+      libperl5.44:arm64 libgdbm6t64:arm64 libgdbm-compat4t64:arm64
   )
   ```
 
