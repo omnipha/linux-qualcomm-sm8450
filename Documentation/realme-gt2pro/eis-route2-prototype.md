@@ -1,0 +1,59 @@
+# Route 2 user-space gyro EIS prototype (`#109`)
+
+Prototype capture, timestamp alignment, stabilization, and optical evaluation tooling for [issue `#109`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/109) Step 3 (`Route 2` user-space gyro EIS).
+
+- **Implementation:** [tools/gt2pro_eis.py](../../tools/gt2pro_eis.py) + [tools/gt2pro_eis_warp.c](../../tools/gt2pro_eis_warp.c)
+- **Prerequisite clock alignment:** [eis-timestamp-alignment.md](eis-timestamp-alignment.md)
+
+## Method
+
+1. **Concurrent capture (`capture` subcommand):**
+   - Reads pre/post `CNTVCT_EL0`, `CNTFRQ_EL0`, `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_RAW`, `CLOCK_BOOTTIME`, and `CLOCK_REALTIME` snapshots via inline aarch64 `mrs cntvct_el0` + `clock_gettime()` (`clocks.log`).
+   - Streams `TZ=UTC ssccli -v --sensor gyroscope` (`bmi26x_0.gyro`, `libssc2 0.4.4-2.1`) and decodes `Qmi-DEBUG` `msg_id=1025` protobuf `sns_client_event_msg` events (`64`-bit `19.2 MHz` SLPI QTimer tick timestamp + IEEE-754 `float32` `(gx, gy, gz)` in `rad/s`).
+   - Streams `TZ=UTC v4l2-ctl --device=/dev/video0 --stream-mmap --stream-count=N --stream-to=frames.raw --verbose` (`imx766` `4096x3072` `pRAA` / `SRGGB10_1X10`, `bytesperline=5120`, `sizeimage=15728640`, `ts-monotonic, ts-src-eof`).
+2. **Timestamp alignment & gyro integration:**
+   - Maps SLPI QTimer ticks to `CLOCK_MONOTONIC` by linearly interpolating the pre/post `CNTVCT_EL0 / 19.2e6 - CLOCK_MONOTONIC` offset across the recording.
+   - Optionally removes mean gyro rate (`--bias-mode mean`), trapezoidally integrates `(gx, gy, gz)` up to each frame's target timestamp `t_eof + exposure_offset_ms * 1e-3` (default `-16.6 ms`, tunable once moving optical lag is measured), smooths the integrated angle trajectory with a zero-phase symmetric Gaussian low-pass filter (`--smooth-sigma-s 0.5`, reflected boundary padding), and computes high-pass shake compensation `delta_angle = theta - ref`.
+3. **2x2 Bayer binning, center-referenced warp, and crop margin:**
+   - Unpacks `4096x3072` `pRAA` (`8` MSBs per pixel, `black_level` subtraction, uniform `gain`, `1/2.2` gamma LUT) into `2048x1536` 2x2-binned RGB24 (`eis_unpack_praa_to_rgb24_2x2`).
+   - Warps both `stabilization-off` (`dx=0, dy=0, rot=0`) and `stabilization-on` (`dx, dy, rot` clamped to safe bounds) into `1920x1080` RGB24 using the **exact same** `zoom=1.15` (`inv_scale = 1/1.15`) center-referenced bilinear similarity warp (`eis_warp_rgb24_affine`).
+   - At `2048x1536 -> 1920x1080` with `zoom=1.15`, the sampled footprint is `1669.6 x 939.3 px`, leaving **`189.2 px` (`9.2%`) horizontal** and **`298.4 px` (`19.4%`) vertical** crop margin (`~7.8°` horizontal / `~12.2°` vertical at `focal_px=1384.0`).
+4. **Encoding & inter-frame optical shift metric:**
+   - Encodes both videos with identical settings via GStreamer (`python3-gi`: `appsrc ! videoconvert ! video/x-raw,format=I420 ! vp8enc target-bitrate=6000000 deadline=1 cpu-used=4 ! webmmux ! filesink`, because `ffmpeg` is not installed on `mb009`, tracked in [`#110`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/110)).
+   - Measures inter-frame optical translation `|(dx, dy)|` (px) and luminance MAD over a centered ROI (`eis_estimate_interframe_shift`, coarse-to-fine block search over `±48 px` with parabolic subpixel refinement).
+
+## Gyro Axes-to-Camera-Frame Mapping Used
+
+- `imx766` DT (`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`) sets `rotation = <90>` (`V4L2_CID_CAMERA_SENSOR_ROTATION = 90`, `Back`).
+- `bmi26x` SLPI stream (measured upright in `#104`) has `+X` right, `+Y` top, `+Z` out of display (`-Z` along rear camera optical axis).
+- Default `--gyro-map dx=-y:1.0,dy=-x:1.0,rot=-z:1.0` with `--focal-px 1384.0` (at `2048x1536` 2x2-binned width, `~73°` horizontal FOV assumption) — **provisional from geometry and not yet verified on real hand-moved optical flow**.
+
+## Measured Results (`mb009`, `RMX3300`, `7.3.0-g758bbfec14b3`, `2026-12-14`)
+
+### 1. Sustained 10 s live hardware capture (stationary on desk, near-dark room)
+
+- **Capture (`count=300`):** `300/300` consecutive `4096x3072 pRAA` frames (`seq 0..299`, `4,718,592,000` B, `0` dropped frames, `0` new `dmesg` lines) over `9.9617 s` (`30.0149 fps`, `dt` `32.777..33.933 ms`, mean `33.317 ms`) concurrently with `358` SLPI gyro samples (`25.0871 Hz`, `dt` `39.822..39.901 ms`, mean `39.861 ms`, covering `1.300 s` pre and `2.969 s` post).
+- **End-to-end `stabilize` execution (`40 s` wall time on `mb009`):** encoded `stabilization-off.webm` (`7.5 MB`) and `stabilization-on.webm` (`7.5 MB`) via GStreamer (`vp8enc`). Stationary gyro compensation noise floor: `max |dx|=0.160 px`, `max |dy|=0.146 px`, `max |rot|=0.0068 deg`, `0` clamped frames. (Near-dark sensor read noise at `gain=4.0`, 8-bit MSB `min=9..max=21, mean=15.69`, has no trackable texture, so optical block matching on this dark stationary capture is noise-dominated.)
+
+### 2. Deterministic synthetic moving-camera self-test (`selftest`)
+
+- **Input:** `90` synthetic `2048x1536` RGB24 frames (`30.00 fps`, `2.967 s`) shaken with multi-frequency hand-motion (`1.5..2.4 Hz`, `zoom=1.15`, `focal_px=1384.0`, crop margin `189.2 x 298.4 px`, `0` clamped frames) plus `103` synthetic `25.09 Hz` QTimer gyro samples (`0.500 s` pre / `0.599 s` post margin).
+- **Measured result (`off` vs `on`):**
+  - Inter-frame optical shift `off`: mean **`18.97 px`**, p95 `26.61 px`, max `28.07 px` (`MAD` mean `47.88`).
+  - Inter-frame optical shift `on`: mean **`0.57 px`**, p95 `0.90 px`, max `1.01 px` (`MAD` mean `10.59`) — **`97.0%`** mean inter-frame shift reduction.
+
+### 3. Missing dependency discovered
+
+- `ffmpeg` is not installed on `mb009` (`command -v ffmpeg` fails; `apt-cache policy ffmpeg` shows `Installed: (none)`, candidate `7:9.1-3`), tracked in [`#110`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/110). GStreamer (`python3-gi` + `gstreamer1.0-plugins-{base,good}`) handles encoding cleanly in the meantime.
+
+## Validity of Approximation & What Remains Not Known
+
+- **Blocked moving-camera take:** A real 10 s moving-camera comparison take with hand movement could not be recorded in this unattended remote session (`mb009` sits stationary on the desk: `accel X=0.81..0.83, Y=9.62..9.64, Z=2.68..2.70 m/s²`, near-dark room, no operator present to hold/tilt it, `ak7377` untouched).
+- **Not known until a lit moving-camera take is captured:**
+  1. Actual physical gyro-to-camera axis signs/scale (`--gyro-map`, `--focal-px`) and fixed phase lag (`--exposure-offset-ms`, `ts-src-eof` vs exposure midpoint + SLPI filter group delay) verified against optical inter-frame motion.
+  2. Whether `libssc`'s `25.09 Hz` gyro ODR suffices under real hand tremor or requires a `100–400 Hz` direct QMI/protobuf client.
+  3. Residual distortion from `imx766` rolling-shutter readout skew (`~33 ms` max frame readout) vs the prototype's global center-referenced similarity transform approximation.
+
+## Single Next Step
+
+Have an operator at the desk record one lit `~10 s` hand-moved take via `python3 tools/gt2pro_eis.py capture --out-dir out/eis-109-hand --count 300`, run `stabilize` on it to cross-correlate gyro vs optical motion (pinning down `--gyro-map`, `--focal-px`, and `--exposure-offset-ms`), and commit the resulting `off`/`on` comparison videos plus gyro and frame timestamp logs.
