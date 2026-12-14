@@ -1,4 +1,4 @@
-From e3ed1c384ffc36d63ee12e2de410a444552e786e Mon Sep 17 00:00:00 2001
+From 708d48e0823e42c0c77628e9a3480669e687e4c0 Mon Sep 17 00:00:00 2001
 From: Gregor Sprint <gregor@sprintcx.de>
 Date: Mon, 14 Dec 2026 21:33:41 +0000
 Subject: [PATCH 4/5] flash: add torch toggle and multi-LED flash mode controls
@@ -11,6 +11,12 @@ GTK4 UI and IO pipeline:
 - Propagate torch_supported, torch_enabled, flash_led_count, and
   flash_single across main <-> io_pipeline <-> process_pipeline, and
   reset active torch/flash when switching cameras.
+- Disable flash immediately when captures_remaining reaches 0 (before
+  mp_process_pipeline_sync() DNG disk writes and preview mode switch) so
+  sysfs flash_strobe resets well before PMIC hardware safety timeouts.
+- Guard burst_length updates from main against 0/in-flight overwrites
+  and force pipeline_changed = true in capture() so toggling torch or
+  flash-mode never leaves process_pipeline with burst_length == 0.
 
 Derived from Documentation/realme-gt2pro/gt2pro-megapixels-flash-fix.c
 for omnipha/linux-qualcomm-sm8450#116.
@@ -19,11 +25,11 @@ Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
 ---
  data/camera.css        | 15 +++++++++++
  data/camera.ui         | 25 +++++++++++++++++
- src/io_pipeline.c      | 42 ++++++++++++++++++++++++++++-
+ src/io_pipeline.c      | 57 ++++++++++++++++++++++++++++++++++-----
  src/main.c             | 61 ++++++++++++++++++++++++++++++++++++++++++
  src/process_pipeline.c |  8 ++++++
  src/state.h            | 12 +++++++++
- 6 files changed, 162 insertions(+), 1 deletion(-)
+ 6 files changed, 171 insertions(+), 7 deletions(-)
 
 diff --git a/data/camera.css b/data/camera.css
 index 605bf0c..a99355f 100644
@@ -87,7 +93,7 @@ index 444a840..96cd38e 100644
                            <object class="GtkButton" id="status-button">
                              <property name="valign">start</property>
 diff --git a/src/io_pipeline.c b/src/io_pipeline.c
-index 8958157..a504805 100644
+index 8958157..cdc60a6 100644
 --- a/src/io_pipeline.c
 +++ b/src/io_pipeline.c
 @@ -170,6 +170,10 @@ update_process_pipeline()
@@ -101,7 +107,39 @@ index 8958157..a504805 100644
          };
  
          mp_process_pipeline_update_state(&new_state);
-@@ -635,10 +639,13 @@ init_controls()
+@@ -240,6 +244,7 @@ capture(MPPipeline *pipeline, const void *data)
+                 mp_flash_enable(state_io.camera);
+         }
+ 
++        pipeline_changed = true;
+         update_process_pipeline();
+ 
+         mp_process_pipeline_capture();
+@@ -464,6 +469,11 @@ on_frame(MPBuffer buffer, void *_data)
+                 --state_io.captures_remaining;
+ 
+                 if (state_io.captures_remaining == 0) {
++                        // Disable flash as soon as the final burst frame is captured
++                        if (state_io.flash_enabled) {
++                                mp_flash_disable(state_io.camera);
++                        }
++
+                         // Restore the auto exposure and gain if needed
+                         if (!state_io.exposure.manual) {
+                                 mp_camera_control_set_int32_bg(
+@@ -487,11 +497,6 @@ on_frame(MPBuffer buffer, void *_data)
+ 
+                         mp_camera_start_capture(mpcamera);
+ 
+-                        // Disable flash
+-                        if (state_io.flash_enabled) {
+-                                mp_flash_disable(state_io.camera);
+-                        }
+-
+                         update_process_pipeline();
+                 }
+         }
+@@ -635,10 +640,13 @@ init_controls()
  static void
  update_state(MPPipeline *pipeline, const mp_state_io *new_state)
  {
@@ -116,7 +154,7 @@ index 8958157..a504805 100644
                          libmegapixels_close(state_io.camera);
                  }
  
-@@ -707,6 +714,19 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
+@@ -707,10 +715,25 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
                                  pipeline, mpcamera, on_frame, NULL);
  
                          init_controls();
@@ -136,7 +174,14 @@ index 8958157..a504805 100644
                  }
          }
          state_io.configuration = new_state->configuration;
-@@ -739,6 +759,26 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
+-        state_io.burst_length = new_state->burst_length;
++        if (new_state->burst_length > 0 && state_io.captures_remaining == 0) {
++                state_io.burst_length = new_state->burst_length;
++        }
+         state_io.preview_width = new_state->preview_width;
+         state_io.preview_height = new_state->preview_height;
+         state_io.device_rotation = new_state->device_rotation;
+@@ -739,6 +762,26 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
                  state_io.focus.manual_req = new_state->focus.manual_req;
  
                  state_io.flash_enabled = new_state->flash_enabled;
