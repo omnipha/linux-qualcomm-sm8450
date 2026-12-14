@@ -65,7 +65,23 @@ Verified sequentially with strict zero fuzz (`patch --dry-run -F0 -p1`) against 
   - `0004-flash-add-torch-toggle-and-multi-LED-flash-mode-cont.patch`: clean (`data/camera.css`, `data/camera.ui`, `src/io_pipeline.c`, `src/main.c`, `src/process_pipeline.c`, `src/state.h`)
   - `0005-dcp-fix-calibration-search-path-loop-leak-and-file-c.patch`: clean (`src/dcp.c`)
 
-*Syntax check (`gcc -fsyntax-only -Wall`):* `libdng` (`src/mode.c`, `src/repack.c`) and `libmegapixels` (`src/mode.c`, `src/flash.c`, `src/pipeline.c`) passed on `mb009`; full `meson` builds and runtime verification against unmodified distro packages remain pending upstream/distro integration.
+*Syntax check (`gcc -fsyntax-only -Wall`):* `libdng` (`src/mode.c`, `src/repack.c`) and `libmegapixels` (`src/mode.c`, `src/flash.c`, `src/pipeline.c`) passed on `mb009`.
+
+## Isolated Meson Build & Test Verification (`2026-12-14`)
+
+Verified full sequential `git am` + `meson setup` / `meson compile` / `meson test` / `meson install` in dependency order (`libdng` -> `libmegapixels` -> `megapixels`) into an isolated user-owned prefix (`~/sm8450-116-env/prefix`) using unpacked Debian `forky/main arm64` build dependencies (`meson 1.12.1`, `ninja 1.13.2`, `pkgconf 2.5.1`, `gcc 16.2.0`) without modifying installed system packages (`dpkg -V libdng1 libmegapixels1 megapixels` clean) or local `LD_PRELOAD` workarounds:
+
+- **`libdng` `0.2.2` (base `438df53`):**
+  - *Defect fixed during test verification:* Initial `meson test` failed `libdng:check_dng` on the two newly added tests (`write_repacked_with_stride` and `write_monochrome_y10p_dng`) with `MissingRequired: TIFF directory is missing required "StripOffsets" field.` because `8x4` (< `16x16`) caused `libdng_write_with_thumbnail()`'s `width >> 4` / `height >> 4` auto-thumbnail calculation to emit a `0x0` IFD0 with zero scanlines. Updated both test cases in `0001` (`16x16`, stride `32`, `20*16` repacked bytes) and `0002` (`16x16` `Y10P`) to use valid `>= 16x16` dimensions.
+  - *Build & install:* `meson setup build --prefix="$PREFIX" --libdir=lib -Dman-pages=disabled && meson compile -C build && meson install -C build` (`libdng.so.1.2.0`, `makedng`, `dumpdng`, `libdng.pc`).
+  - *Tests:* `meson test -C build --print-errorlogs`: `4/4` passed (`check_mode`: 3 tests / 72 assertions, `check_dng`: 4 tests / 127 assertions, `check_dcp`: 1 test / 28 assertions, `check_repack`: 2 tests / 2 assertions). `dng_validate` is absent, so the optional `adobe` test suite did not run.
+- **`libmegapixels` `0.2.3` (bases `1f86f24` `master` and `d50bf16` tag `0.2.3`):**
+  - *Build & install:* `meson setup build --prefix="$PREFIX" --libdir=lib && meson compile -C build && meson install -C build` (`libmegapixels.so.1.1.0`, `megapixels-{findconfig,getframe,configlint,sensorprofile}`, `libmegapixels.pc`).
+  - *Tests:* `meson test -C build --print-errorlogs` passed `1/1` on both `master` (`1f86f24`) and tag `0.2.3` (`d50bf16`) (`check_mode`: 4 tests / 15 assertions, including `bytesused_for_y10p`). `megapixels-configlint Documentation/realme-gt2pro/realme,gt2pro.conf` exited `0`.
+- **`megapixels` `2.1.0` (base `578b147` `master`):**
+  - *Build & install:* `meson setup build --prefix="$PREFIX" --libdir=lib --buildtype=release && meson compile -C build && meson install -C build` (linked against isolated `libmegapixels 1.1.0` and `libdng 1.2.0`, `0` warnings in patched files); `meson setup build-debug --prefix="$PREFIX" --libdir=lib --buildtype=debug && meson compile -C build-debug` also compiled cleanly.
+  - *Tests:* `meson test -C build --print-errorlogs` reported `No tests defined.` (`0` upstream automated tests).
+- *Untested / still open:* Live GUI/camera/flash/dcp runtime verification of the patched builds on `mb009`, `dng_validate` (`adobe` suite), upstream patch acceptance, and verification against unmodified Debian `forky/main arm64` packages remain pending.
 
 ## Acceptance Criteria Before Retiring Local `LD_PRELOAD` Fixes
 

@@ -1,4 +1,4 @@
-From 354f38ccf974ca893b68c32c4f2774ab3fa34775 Mon Sep 17 00:00:00 2001
+From 26b2f20cc9bc343613903a23f463737a2a04e225 Mon Sep 17 00:00:00 2001
 From: Gregor Sprint <gregor@sprintcx.de>
 Date: Mon, 14 Dec 2026 21:31:02 +0000
 Subject: [PATCH 2/2] libdng: add monochrome Y10P and PHOTOMETRIC_LINEARRAW DNG
@@ -93,10 +93,10 @@ index 0d66291..ce514b2 100644
  
  int
 diff --git a/tests/check_dng.c b/tests/check_dng.c
-index 1fa666a..4eb8708 100644
+index def9b64..5b1155b 100644
 --- a/tests/check_dng.c
 +++ b/tests/check_dng.c
-@@ -232,11 +232,45 @@ TEST write_repacked_with_stride(void)
+@@ -234,11 +234,45 @@ TEST write_repacked_with_stride(void)
  	PASS();
  }
  
@@ -106,9 +106,9 @@ index 1fa666a..4eb8708 100644
 +	libdng_new(&info);
 +	ASSERT_EQm("Set Y10P mode", 1, libdng_set_mode_from_name(&info, "Y10P"));
 +
-+	uint8_t src[10 * 4] = {0};
++	uint8_t src[20 * 16] = {0};
 +	ASSERT_EQm("Write Y10P DNG", 1,
-+		libdng_write(&info, "test_y10p.dng", 8, 4, src, sizeof(src)));
++		libdng_write(&info, "test_y10p.dng", 16, 16, src, sizeof(src)));
 +	libdng_free(&info);
 +
 +	TIFF *im = TIFFOpen("test_y10p.dng", "r");

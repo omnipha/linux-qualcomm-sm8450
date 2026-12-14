@@ -1,4 +1,4 @@
-From 0f6a772e1331e72b621bdc8e0f55cb4ae11df567 Mon Sep 17 00:00:00 2001
+From 0414f607df01da941148af9ec9fbe70cdb6a8d2c Mon Sep 17 00:00:00 2001
 From: Gregor Sprint <gregor@sprintcx.de>
 Date: Mon, 14 Dec 2026 21:30:48 +0000
 Subject: [PATCH 1/2] libdng: use packed row stride when writing repacked DNGs
@@ -20,8 +20,8 @@ for omnipha/linux-qualcomm-sm8450#116.
 Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
 ---
  src/libdng.c      | 20 ++++++++++++++++----
- tests/check_dng.c | 39 ++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 54 insertions(+), 5 deletions(-)
+ tests/check_dng.c | 41 ++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 56 insertions(+), 5 deletions(-)
 
 diff --git a/src/libdng.c b/src/libdng.c
 index f989150..3a6920f 100644
@@ -71,7 +71,7 @@ index f989150..3a6920f 100644
  	}
  
 diff --git a/tests/check_dng.c b/tests/check_dng.c
-index de9d27b..1fa666a 100644
+index de9d27b..def9b64 100644
 --- a/tests/check_dng.c
 +++ b/tests/check_dng.c
 @@ -1,4 +1,6 @@
@@ -81,7 +81,7 @@ index de9d27b..1fa666a 100644
  #include <tiffio.h>
  #include "greatest.h"
  #include "libdng.h"
-@@ -193,13 +195,48 @@ TEST read_dng(void)
+@@ -193,13 +195,50 @@ TEST read_dng(void)
  		ASSERT_EQ_FMTm("Minute", testtime.tm_min, dng.datetime.tm_min, "%d");
  		ASSERT_EQ_FMTm("Second", testtime.tm_sec, dng.datetime.tm_sec, "%d");
  
@@ -94,15 +94,16 @@ index de9d27b..1fa666a 100644
 +	libdng_info info = {0};
 +	libdng_new(&info);
 +	ASSERT_EQm("Set mode", 1, libdng_set_mode_from_name(&info, "SRGGB10P"));
-+	ASSERT_EQm("Set stride", 1, libdng_set_stride(&info, 16));
++	ASSERT_EQm("Set stride", 1, libdng_set_stride(&info, 32));
 +
-+	uint8_t padded_src[16 * 4] = {0};
-+	for (uint32_t row = 0; row < 4; row++) {
-+		padded_src[row * 16 + 0] = (uint8_t)(0x10 + row);
-+		padded_src[row * 16 + 5] = (uint8_t)(0x20 + row);
++	uint8_t padded_src[32 * 16] = {0};
++	for (uint32_t row = 0; row < 16; row++) {
++		padded_src[row * 32 + 0] = (uint8_t)(0x10 + row);
++		padded_src[row * 32 + 5] = (uint8_t)(0x20 + row);
++		padded_src[row * 32 + 15] = (uint8_t)(0x30 + row);
 +	}
 +	ASSERT_EQm("Write padded 10bit DNG", 1,
-+		libdng_write(&info, "test_stride.dng", 8, 4, padded_src, 10 * 4));
++		libdng_write(&info, "test_stride.dng", 16, 16, padded_src, 20 * 16));
 +	libdng_free(&info);
 +
 +	uint8_t *readback = NULL;
@@ -111,12 +112,13 @@ index de9d27b..1fa666a 100644
 +	libdng_info rinfo = {0};
 +	ASSERT_EQm("Read padded 10bit DNG", 1,
 +		libdng_read_image(&rinfo, "test_stride.dng", 1, &readback, &rlen, &rw, &rh));
-+	ASSERT_EQ(8U, rw);
-+	ASSERT_EQ(4U, rh);
-+	ASSERT_EQ((size_t)40, rlen);
-+	for (uint32_t row = 0; row < 4; row++) {
-+		ASSERT_EQ((uint8_t)(0x10 + row), readback[row * 10 + 0]);
-+		ASSERT_EQ((uint8_t)(0x20 + row), readback[row * 10 + 5]);
++	ASSERT_EQ(16U, rw);
++	ASSERT_EQ(16U, rh);
++	ASSERT_EQ((size_t)(20 * 16), rlen);
++	for (uint32_t row = 0; row < 16; row++) {
++		ASSERT_EQ((uint8_t)(0x10 + row), readback[row * 20 + 0]);
++		ASSERT_EQ((uint8_t)(0x20 + row), readback[row * 20 + 5]);
++		ASSERT_EQ((uint8_t)(0x30 + row), readback[row * 20 + 15]);
 +	}
 +	free(readback);
 +	libdng_free(&rinfo);
