@@ -340,28 +340,18 @@ static void qrtr_tx_flow_failed(struct qrtr_node *node, int dest_node,
 	}
 }
 
-/* Pass an outgoing packet socket buffer to the endpoint driver. */
-static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
-			     int type, struct sockaddr_qrtr *from,
-			     struct sockaddr_qrtr *to)
+static int qrtr_send_hello_locked(struct qrtr_node *node);
+
+/* Transmit a prepared QRTR packet while holding node->ep_lock. */
+static int qrtr_node_xmit_locked(struct qrtr_node *node, struct sk_buff *skb,
+				 int type, struct sockaddr_qrtr *from,
+				 struct sockaddr_qrtr *to, int confirm_rx)
 {
 	struct qrtr_hdr_v1 *hdr;
 	size_t len = skb->len;
-	int rc, confirm_rx;
+	int rc;
 
-	mutex_lock(&node->ep_lock);
-	if (!node->hello_sent && type != QRTR_TYPE_HELLO) {
-		mutex_unlock(&node->ep_lock);
-		kfree_skb(skb);
-		return -EAGAIN;
-	}
-	mutex_unlock(&node->ep_lock);
-
-	confirm_rx = qrtr_tx_wait(node, to->sq_node, to->sq_port, type);
-	if (confirm_rx < 0) {
-		kfree_skb(skb);
-		return confirm_rx;
-	}
+	lockdep_assert_held(&node->ep_lock);
 
 	hdr = skb_push(skb, sizeof(*hdr));
 	hdr->version = cpu_to_le32(QRTR_PROTO_VER_1);
@@ -380,25 +370,60 @@ static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	hdr->confirm_rx = cpu_to_le32(!!confirm_rx);
 
 	rc = skb_put_padto(skb, ALIGN(len, 4) + sizeof(*hdr));
-
 	if (!rc) {
-		mutex_lock(&node->ep_lock);
-		rc = -ENODEV;
-		if (node->ep)
+		if (node->ep) {
 			rc = node->ep->xmit(node->ep, skb);
-		else
+		} else {
 			kfree_skb(skb);
+			rc = -ENODEV;
+		}
 		if (!rc && type == QRTR_TYPE_HELLO)
 			node->hello_sent = true;
-		mutex_unlock(&node->ep_lock);
 	}
+
+	if (rc == -EAGAIN && type == QRTR_TYPE_HELLO)
+		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
+
+	return rc;
+}
+
+/* Pass an outgoing packet socket buffer to the endpoint driver. */
+static int qrtr_node_enqueue(struct qrtr_node *node, struct sk_buff *skb,
+			     int type, struct sockaddr_qrtr *from,
+			     struct sockaddr_qrtr *to)
+{
+	int rc, confirm_rx;
+
+	mutex_lock(&node->ep_lock);
+	if (!node->hello_sent && type != QRTR_TYPE_HELLO) {
+		/*
+		 * A remote endpoint can send HELLO and trigger qrtr_ns
+		 * service announcements before say_hello runs; send HELLO
+		 * inline instead of dropping the first responses with -EAGAIN.
+		 */
+		rc = qrtr_send_hello_locked(node);
+		if (rc) {
+			mutex_unlock(&node->ep_lock);
+			kfree_skb(skb);
+			return rc;
+		}
+	}
+	mutex_unlock(&node->ep_lock);
+
+	confirm_rx = qrtr_tx_wait(node, to->sq_node, to->sq_port, type);
+	if (confirm_rx < 0) {
+		kfree_skb(skb);
+		return confirm_rx;
+	}
+
+	mutex_lock(&node->ep_lock);
+	rc = qrtr_node_xmit_locked(node, skb, type, from, to, confirm_rx);
+	mutex_unlock(&node->ep_lock);
+
 	/* Need to ensure that a subsequent message carries the otherwise lost
 	 * confirm_rx flag if we dropped this one */
 	if (rc && confirm_rx)
 		qrtr_tx_flow_failed(node, to->sq_node, to->sq_port);
-
-	if (rc == -EAGAIN && type == QRTR_TYPE_HELLO)
-		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
 
 	return rc;
 }
@@ -591,36 +616,53 @@ static struct sk_buff *qrtr_alloc_ctrl_packet(struct qrtr_ctrl_pkt **pkt,
 	return skb;
 }
 
-static void qrtr_hello_work(struct work_struct *work)
+static int qrtr_send_hello_locked(struct qrtr_node *node)
 {
-	struct sockaddr_qrtr from = {AF_QIPCRTR, 0, QRTR_PORT_CTRL};
-	struct sockaddr_qrtr to = {AF_QIPCRTR, 0, QRTR_PORT_CTRL};
+	struct sockaddr_qrtr from = { AF_QIPCRTR, qrtr_local_nid, QRTR_PORT_CTRL };
+	struct sockaddr_qrtr to = { AF_QIPCRTR, 0, QRTR_PORT_CTRL };
 	struct qrtr_ctrl_pkt *pkt;
-	struct qrtr_node *node;
 	struct qrtr_sock *ctrl;
 	struct sk_buff *skb;
+	int rc;
 
-	node = container_of(to_delayed_work(work), struct qrtr_node, say_hello);
+	lockdep_assert_held(&node->ep_lock);
+
+	if (node->hello_sent)
+		return 0;
+
+	if (!node->ep)
+		return -ENODEV;
 
 	/* NS must be bound before we can send; retry with backoff if not ready */
 	ctrl = qrtr_port_lookup(QRTR_PORT_CTRL);
 	if (!ctrl) {
 		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
-		return;
+		return -EAGAIN;
 	}
 
 	skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
 	if (!skb) {
 		qrtr_port_put(ctrl);
 		schedule_delayed_work(&node->say_hello, msecs_to_jiffies(100));
-		return;
+		return -EAGAIN;
 	}
 
 	pkt->cmd = cpu_to_le32(QRTR_TYPE_HELLO);
-	from.sq_node = qrtr_local_nid;
-	to.sq_node = node->nid;
-	qrtr_node_enqueue(node, skb, QRTR_TYPE_HELLO, &from, &to);
+	to.sq_node = READ_ONCE(node->nid);
+	rc = qrtr_node_xmit_locked(node, skb, QRTR_TYPE_HELLO, &from, &to, 0);
 	qrtr_port_put(ctrl);
+
+	return rc;
+}
+
+static void qrtr_hello_work(struct work_struct *work)
+{
+	struct qrtr_node *node = container_of(to_delayed_work(work),
+					      struct qrtr_node, say_hello);
+
+	mutex_lock(&node->ep_lock);
+	qrtr_send_hello_locked(node);
+	mutex_unlock(&node->ep_lock);
 }
 
 /* Trigger the HELLO handshake after the remote has been reset, eg on resume */
