@@ -19,7 +19,7 @@ Prototype capture, timestamp alignment, stabilization, and optical evaluation to
    - Warps both `stabilization-off` (`dx=0, dy=0, rot=0`) and `stabilization-on` (`dx, dy, rot` clamped to safe bounds) into `1920x1080` RGB24 using the **exact same** `zoom=1.15` (`inv_scale = 1/1.15`) center-referenced bilinear similarity warp (`eis_warp_rgb24_affine`).
    - At `2048x1536 -> 1920x1080` with `zoom=1.15`, the sampled footprint is `1669.6 x 939.3 px`, leaving **`189.2 px` (`9.2%`) horizontal** and **`298.4 px` (`19.4%`) vertical** crop margin (`~7.8°` horizontal / `~12.2°` vertical at `focal_px=1384.0`).
 4. **Encoding & inter-frame optical shift metric:**
-   - Encodes both videos with identical settings via GStreamer (`python3-gi`: `appsrc ! videoconvert ! video/x-raw,format=I420 ! vp8enc target-bitrate=6000000 deadline=1 cpu-used=4 ! webmmux ! filesink`, because `ffmpeg` is not installed on `mb009`, tracked in [`#110`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/110)).
+   - Encodes both videos with identical settings via GStreamer (`python3-gi`: `appsrc ! videoconvert ! video/x-raw,format=I420 ! vp8enc target-bitrate=6000000 deadline=1 cpu-used=4 ! webmmux ! filesink`), which is the standard on-device video encoding path ([`#110`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/110)).
    - Measures inter-frame optical translation `|(dx, dy)|` (px) and luminance MAD over a centered ROI (`eis_estimate_interframe_shift`, coarse-to-fine block search over `±48 px` with parabolic subpixel refinement).
 
 ## Gyro Axes-to-Camera-Frame Mapping Used
@@ -42,9 +42,9 @@ Prototype capture, timestamp alignment, stabilization, and optical evaluation to
   - Inter-frame optical shift `off`: mean **`18.97 px`**, p95 `26.61 px`, max `28.07 px` (`MAD` mean `47.88`).
   - Inter-frame optical shift `on`: mean **`0.57 px`**, p95 `0.90 px`, max `1.01 px` (`MAD` mean `10.59`) — **`97.0%`** mean inter-frame shift reduction.
 
-### 3. Missing dependency discovered
+### 3. On-device encoding path decision (`#110`)
 
-- `ffmpeg` is not installed on `mb009` (`command -v ffmpeg` fails; `apt-cache policy ffmpeg` shows `Installed: (none)`, candidate `7:9.1-3`), tracked in [`#110`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/110). GStreamer (`python3-gi` + `gstreamer1.0-plugins-{base,good}`) handles encoding cleanly in the meantime.
+- `ffmpeg` (`7:9.1-3`) is intentionally not installed on `mb009` (`apt-get -s install ffmpeg` pulls `67` packages / `117.83 MiB` installed, or `61` packages / `113.13 MiB` with `--no-install-recommends`), and GStreamer (`python3-gi` + `gstreamer1.0-plugins-{base,good}` `1.28.9-1`, already installed) is documented in [BUILD.md](BUILD.md) as the standard on-device video encoding path ([`#110`](https://github.com/omnipha/linux-qualcomm-sm8450/issues/110)).
 
 ## Validity of Approximation & What Remains Not Known
 
