@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g758bbfec14b3` (`758bbfec1`, `2026-12-13`). Results do not transfer to other units or models.
+Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g14b7691b75de` (`14b7691b7`, `2026-12-14`; prior subsystem rows `758bbfec1`). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -42,7 +42,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g758bbfec14b3` (`758bbf
 | ✅ | Bluetooth | `hci0` `UP RUNNING` (`HCI 5.3`), ordered init (`0` boot errors), RFCOMM/BNEP/HIDP, `deck` toggle ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | USB | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes ([details](status-details.md#subsystem-matrix)) | |
 | ✅ | NFC | NXP SN100T (`6-0028`), `/sys/class/nfc/nfc0` active, NCI reset/Netlink verified ([details](status-details.md#subsystem-matrix)) | |
-| 🟡 | Modem | MPSS + `rmtfs` (`-r`) up (`46` QMI QRTR services; kept `offline`); read-only `oem_stanvbk`/`oem_dycnvbk` mapping clears `rmtfs` errors, yet DMS `online` fails `DeviceNotReady` (`52`), `low-power` `InvalidTransition` (`60`), FCC auth `WmsInvalidMessageId` (`57`); `--uim-sim-power-on` `RC=0` leaves UIM `absent`/`no-atr-received` (physical SIM unknown); `mhi_wwan*` `0` `/dev/wwan*`; `rpmsg:DATA1`/`DATA4` present unbound (`CONFIG_RPMSG_WWAN_CTRL=m` enabled, pending reboot); `IPA v5.1` missing ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
+| 🟡 | Modem | MPSS + `rmtfs` (`-r`) up (`46` QMI QRTR services; kept `offline`); `rpmsg_wwan_ctrl` binds `DATA1`/`DATA4` -> `/dev/wwan0at0`/`wwan0at1` (`AT`/`ATI` OK on blocking write, `O_NONBLOCK` `EBUSY`); DMS `online` fails `DeviceNotReady` (`52`), UIM `absent`/`no-atr-received` (physical SIM unknown); `mhi_wwan*` `0` `/dev/wwan*`; `IPA v5.1` missing ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 | 🟡 | GPS | QMI Location (`svc=16`, port `94`) `standalone` / engine lock `all` / NMEA `none` over QRTR; `gnss.ko` `0` `/dev/gnss*`; fix not measured ([details](status-details.md#subsystem-matrix)) | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 
 ## 🔊 Media and sensors
