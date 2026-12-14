@@ -1,0 +1,222 @@
+From 1cb6e68a697a4d9b0bfb69a28e8260fecf094e81 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:33:00 +0000
+Subject: [PATCH 2/5] camera: use driver-reported mode->stride instead of
+ 8-byte padding
+
+libmegapixels_select_mode() already populates mode->stride from
+VIDIOC_G_FMT bytesperline, which is 16-byte aligned on qcom-camss RDI
+(e.g. 4112 B for imx615 3280x2464 RGGB10P, 8208 B for 6560x4928),
+whereas camera.c, process_pipeline.c, gles2_debayer.c, and
+zbar_pipeline.c assumed libmegapixels_mode_width_to_padding()'s
+hardcoded 8-byte alignment (4104 B / 8200 B).
+
+Use mode->stride when >= row_bytes (falling back to
+libmegapixels_mode_width_to_padding() only when stride is unset) across
+frame size validation, GL texture upload, padding_ratio, and zbar
+stride decoding.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-stride-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/camera.c           | 17 +++++++++++------
+ src/gles2_debayer.c    |  6 +++++-
+ src/gles2_debayer.h    |  1 +
+ src/process_pipeline.c | 23 +++++++++++++++--------
+ src/zbar_pipeline.c    | 10 ++++++++--
+ src/zbar_pipeline.h    |  1 +
+ 6 files changed, 41 insertions(+), 17 deletions(-)
+
+diff --git a/src/camera.c b/src/camera.c
+index 14595b3..8e28a14 100644
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -385,10 +385,17 @@ mp_camera_capture_buffer(MPCamera *camera, MPBuffer *buffer)
+                 }
+         }
+ 
+-        int format = camera->camera->current_mode->format;
++        libmegapixels_mode *mode = camera->camera->current_mode;
++        int format = mode->format;
+         assert(format != 0);
+-        uint32_t width = camera->camera->current_mode->width;
+-        uint32_t height = camera->camera->current_mode->height;
++        uint32_t width = mode->width;
++        uint32_t height = mode->height;
++        uint32_t row_bytes = libmegapixels_mode_width_to_bytes(format, width);
++        uint32_t stride =
++                (mode->stride >= row_bytes)
++                        ? mode->stride
++                        : row_bytes + libmegapixels_mode_width_to_padding(
++                                              format, width);
+ 
+         uint32_t bytesused;
+         if (camera->use_mplane) {
+@@ -397,9 +404,7 @@ mp_camera_capture_buffer(MPCamera *camera, MPBuffer *buffer)
+                 bytesused = buf.bytesused;
+         }
+ 
+-        assert(bytesused == (libmegapixels_mode_width_to_bytes(format, width) +
+-                             libmegapixels_mode_width_to_padding(format, width)) *
+-                                    height);
++        assert(bytesused == stride * height);
+         assert(bytesused == camera->buffers[buf.index].length);
+ 
+         buffer->index = buf.index;
+diff --git a/src/gles2_debayer.c b/src/gles2_debayer.c
+index a43732e..8894d4c 100644
+--- a/src/gles2_debayer.c
++++ b/src/gles2_debayer.c
+@@ -201,6 +201,7 @@ gles2_debayer_configure(GLES2Debayer *self,
+                         const uint32_t dst_height,
+                         const uint32_t src_width,
+                         const uint32_t src_height,
++                        const uint32_t src_stride,
+                         const uint32_t rotation,
+                         const bool mirrored,
+                         struct MPCameraCalibration calibration)
+@@ -256,7 +257,10 @@ gles2_debayer_configure(GLES2Debayer *self,
+         }
+ 
+         GLuint padding_bytes =
+-                libmegapixels_mode_width_to_padding(self->format, src_width);
++                (src_stride >= row_length)
++                        ? (src_stride - row_length)
++                        : libmegapixels_mode_width_to_padding(self->format,
++                                                              src_width);
+         GLfloat padding_ratio = (float)row_length / (row_length + padding_bytes);
+         glUniform1f(self->uniform_padding_ratio, padding_ratio);
+ }
+diff --git a/src/gles2_debayer.h b/src/gles2_debayer.h
+index b180046..8fe14b9 100644
+--- a/src/gles2_debayer.h
++++ b/src/gles2_debayer.h
+@@ -42,6 +42,7 @@ void gles2_debayer_configure(GLES2Debayer *self,
+                              uint32_t dst_height,
+                              uint32_t src_width,
+                              uint32_t src_height,
++                             uint32_t src_stride,
+                              uint32_t rotation,
+                              bool mirrored,
+                              struct MPCameraCalibration calibration);
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+index 7cc32a8..3828dde 100644
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -636,6 +636,17 @@ process_aaa()
+ 		g_free(center);
+ }
+ 
++static uint32_t
++mode_stride_bytes(const libmegapixels_mode *mode)
++{
++        uint32_t row_bytes =
++                libmegapixels_mode_width_to_bytes(mode->format, mode->width);
++        if (mode->stride >= row_bytes)
++                return mode->stride;
++        return row_bytes +
++               libmegapixels_mode_width_to_padding(mode->format, mode->width);
++}
++
+ static GdkTexture *
+ process_image_for_preview(const uint8_t *image)
+ {
+@@ -676,10 +687,7 @@ process_image_for_preview(const uint8_t *image)
+                         GL_TEXTURE_2D,
+                         0,
+                         GL_LUMINANCE,
+-                        libmegapixels_mode_width_to_bytes(state_proc.mode->format,
+-                                                          state_proc.mode->width) +
+-                                libmegapixels_mode_width_to_padding(state_proc.mode->format,
+-                                                                    state_proc.mode->width),
++                        mode_stride_bytes(state_proc.mode),
+                         state_proc.mode->height,
+                         0,
+                         GL_LUMINANCE,
+@@ -1352,10 +1360,7 @@ process_image(MPPipeline *pipeline, const MPBuffer *buffer)
+         clock_t t1 = clock();
+ #endif
+ 
+-        size_t size = (libmegapixels_mode_width_to_bytes(state_proc.mode->format,
+-                                                         state_proc.mode->width) +
+-                       libmegapixels_mode_width_to_padding(state_proc.mode->format,
+-                                                           state_proc.mode->width)) *
++        size_t size = (size_t)mode_stride_bytes(state_proc.mode) *
+                       state_proc.mode->height;
+         uint8_t *image = malloc(size);
+         memcpy(image, buffer->data, size);
+@@ -1384,6 +1389,7 @@ process_image(MPPipeline *pipeline, const MPBuffer *buffer)
+                                                     state_proc.mode->format,
+                                                     state_proc.mode->width,
+                                                     state_proc.mode->height,
++                                                    mode_stride_bytes(state_proc.mode),
+                                                     rotation,
+                                                     state_proc.mode->mirrored);
+         mp_zbar_pipeline_process_image(mp_zbar_image_ref(zbar_image));
+@@ -1521,6 +1527,7 @@ on_output_changed(bool format_changed)
+                                 output_buffer_height,
+                                 state_proc.mode->width,
+                                 state_proc.mode->height,
++                                mode_stride_bytes(state_proc.mode),
+                                 state_proc.mode->rotation,
+                                 state_proc.mode->mirrored,
+                                 state_proc.calibration);
+diff --git a/src/zbar_pipeline.c b/src/zbar_pipeline.c
+index 2c07087..4760a54 100644
+--- a/src/zbar_pipeline.c
++++ b/src/zbar_pipeline.c
+@@ -12,6 +12,7 @@ struct _MPZBarImage {
+         int format;
+         int width;
+         int height;
++        uint32_t stride;
+         int rotation;
+         bool mirrored;
+ 
+@@ -208,8 +209,11 @@ process_image(MPPipeline *pipeline, MPZBarImage **_image)
+         uint8_t *data = malloc(width * height * sizeof(uint8_t));
+         size_t row_length =
+                 libmegapixels_mode_width_to_bytes(image->format, image->width);
+-        int padding_bytes =
+-                libmegapixels_mode_width_to_padding(image->format, image->width);
++        uint32_t padding_bytes =
++                (image->stride >= row_length)
++                        ? (image->stride - row_length)
++                        : libmegapixels_mode_width_to_padding(image->format,
++                                                              image->width);
+         uint32_t pixel_format = libmegapixels_format_to_v4l_pixfmt(image->format);
+         size_t i = 0, padding_offset = 0;
+         size_t offset;
+@@ -323,6 +327,7 @@ mp_zbar_image_new(uint8_t *data,
+                   int format,
+                   int width,
+                   int height,
++                  uint32_t stride,
+                   int rotation,
+                   bool mirrored)
+ {
+@@ -331,6 +336,7 @@ mp_zbar_image_new(uint8_t *data,
+         image->format = format;
+         image->width = width;
+         image->height = height;
++        image->stride = stride;
+         image->rotation = rotation;
+         image->mirrored = mirrored;
+         image->ref_count = 1;
+diff --git a/src/zbar_pipeline.h b/src/zbar_pipeline.h
+index 92d048a..2ac619c 100644
+--- a/src/zbar_pipeline.h
++++ b/src/zbar_pipeline.h
+@@ -26,6 +26,7 @@ MPZBarImage *mp_zbar_image_new(uint8_t *data,
+                                int format,
+                                int width,
+                                int height,
++                               uint32_t stride,
+                                int rotation,
+                                bool mirrored);
+ MPZBarImage *mp_zbar_image_ref(MPZBarImage *image);
+-- 
+2.53.0
+

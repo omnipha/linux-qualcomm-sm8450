@@ -1,0 +1,151 @@
+From 37199dc3c9d1e8ab4b0b32af026c73a12423468b Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:34:02 +0000
+Subject: [PATCH 5/5] dcp: fix calibration search path loop, leak, and file
+ checks
+
+In find_calibration_by_model():
+- Iterate over paths[] via const char **fmt = paths (*fmt; fmt++)
+  instead of const char *fmt = paths[0] (fmt++), which walked byte-by-byte
+  into adjacent .rodata strings (e.g. ".config") on the first
+  /proc/device-tree/compatible string and prevented subsequent compatible
+  entries from being searched.
+- Check stat()/S_ISREG() + R_OK and snprintf() bounds before accepting a
+  calibration path.
+- Guard XDG_CONFIG_HOME when HOME is unset and free config_home even
+  when no user .dcp exists.
+- Guard zero-length tone curves in parse_calibration_file().
+
+Note: On Megapixels 2.1.0 (Debian 2.1.0-1), commit f76ec99 ("dcp: fix
+file name loaded from home directory") is also required in addition to
+this patch.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-dcp-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/dcp.c | 75 +++++++++++++++++++++++++++++++++++++++----------------
+ 1 file changed, 54 insertions(+), 21 deletions(-)
+
+diff --git a/src/dcp.c b/src/dcp.c
+index 8855b68..7cf61a2 100644
+--- a/src/dcp.c
++++ b/src/dcp.c
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #ifndef SYSCONFDIR
+ #include "config.h"
+@@ -62,41 +63,68 @@ mread(const char *path, long *size_out)
+         return data;
+ }
+ 
++static bool
++is_readable_regular_file(const char *path)
++{
++        struct stat st;
++
++        if (path == NULL || path[0] == '\0') {
++                return false;
++        }
++        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
++                return false;
++        }
++        return access(path, R_OK) == 0;
++}
++
+ bool
+ find_calibration_by_model(size_t maxlen,
+                           char *conffile,
+                           char *model,
+                           const char *sensor)
+ {
++        if (maxlen == 0 || conffile == NULL || model == NULL ||
++            model[0] == '\0' || sensor == NULL || sensor[0] == '\0') {
++                return false;
++        }
++
+         const char *home = getenv("HOME");
+         char *config_home = getenv("XDG_CONFIG_HOME");
+         int fch = 0;
+-        if ((config_home == NULL || config_home[0] == '\0') && home != NULL) {
++        if ((config_home == NULL || config_home[0] == '\0') && home != NULL &&
++            home[0] != '\0') {
+                 config_home = mprintf("%s/.config", home);
+                 fch = 1;
+         }
+-        // Check in XDG_CONFIG_HOME/megapixels/config
+-        snprintf(conffile,
+-                 maxlen,
+-                 "%s/megapixels/config/%s,%s.dcp",
+-                 config_home,
+-                 model,
+-                 sensor);
+-        if (access(conffile, F_OK) != -1) {
+-                if (fch) {
+-                        free(config_home);
++        if (config_home != NULL && config_home[0] != '\0') {
++                // Check in XDG_CONFIG_HOME/megapixels/config
++                int n = snprintf(conffile,
++                                 maxlen,
++                                 "%s/megapixels/config/%s,%s.dcp",
++                                 config_home,
++                                 model,
++                                 sensor);
++                if (n > 0 && (size_t)n < maxlen &&
++                    is_readable_regular_file(conffile)) {
++                        if (fch) {
++                                free(config_home);
++                        }
++                        printf("Found calibration file at %s\n", conffile);
++                        return true;
+                 }
+-                printf("Found calibration file at %s\n", conffile);
+-                return true;
++        }
++        if (fch) {
++                free(config_home);
+         }
+ 
+         static const char *paths[] = { "config/%s,%s.dcp",
+                                        SYSCONFDIR "/megapixels/config/%s,%s.dcp",
+                                        DATADIR "/megapixels/config/%s,%s.dcp",
+                                        NULL };
+-        for (const char *fmt = paths[0]; fmt; fmt++) {
+-                snprintf(conffile, maxlen, fmt, model, sensor);
+-                if (access(conffile, F_OK) != -1) {
++        for (const char **fmt = paths; *fmt; fmt++) {
++                int n = snprintf(conffile, maxlen, *fmt, model, sensor);
++                if (n > 0 && (size_t)n < maxlen &&
++                    is_readable_regular_file(conffile)) {
+                         printf("Found calibration file at %s\n", conffile);
+                         return true;
+                 }
+@@ -138,10 +166,15 @@ parse_calibration_file(const char *path)
+         memcpy(result.color_matrix_2, temp.color_matrix_2, 9 * sizeof(float));
+         memcpy(result.forward_matrix_1, temp.forward_matrix_1, 9 * sizeof(float));
+         memcpy(result.forward_matrix_2, temp.forward_matrix_2, 9 * sizeof(float));
+-        result.tone_curve_length = temp.tone_curve_length;
+-        result.tone_curve = malloc(temp.tone_curve_length * sizeof(float));
+-        memcpy(result.tone_curve,
+-               temp.tone_curve,
+-               temp.tone_curve_length * sizeof(float));
++        if (temp.tone_curve_length > 0 && temp.tone_curve != NULL) {
++                result.tone_curve_length = temp.tone_curve_length;
++                result.tone_curve = malloc(temp.tone_curve_length * sizeof(float));
++                memcpy(result.tone_curve,
++                       temp.tone_curve,
++                       temp.tone_curve_length * sizeof(float));
++        } else {
++                result.tone_curve_length = 0;
++                result.tone_curve = NULL;
++        }
+         return result;
+ }
+-- 
+2.53.0
+

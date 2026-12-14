@@ -1,0 +1,136 @@
+From 0f6a772e1331e72b621bdc8e0f55cb4ae11df567 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:30:48 +0000
+Subject: [PATCH 1/2] libdng: use packed row stride when writing repacked DNGs
+
+libdng_repack() packs 10/12-bit padded rows from dng->stride into an
+unpadded raw_frame buffer of packed_stride * height bytes, where
+packed_stride = (width * bit_depth + 7) / 8. Previously,
+libdng_write_with_thumbnail() still indexed raw_frame by dng->stride
+(e.g. 4112 vs 4100 B for 3280x2464 RGGB10P on qcom-camss RDI) and
+read past raw_frame while skewing scanlines.
+
+Use packed_stride when dng->needs_repack is set (or when dng->stride is
+0), allocate packed_stride * height bytes for raw_frame, and free
+raw_frame on early error returns.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-stride-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/libdng.c      | 20 ++++++++++++++++----
+ tests/check_dng.c | 39 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/src/libdng.c b/src/libdng.c
+index f989150..3a6920f 100644
+--- a/src/libdng.c
++++ b/src/libdng.c
+@@ -412,14 +412,22 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
+ 	size_t thumb_length)
+ {
+ 
++	size_t packed_stride = ((size_t)width * dng->bit_depth + 7) / 8;
+ 	uint8_t *raw_frame = (uint8_t *) data;
+ 	if (dng->needs_repack) {
+-		raw_frame = malloc(length);
++		size_t packed_size = packed_stride * height;
++		raw_frame = malloc(packed_size);
++		if (!raw_frame) {
++			return 0;
++		}
+ 		libdng_repack(data, raw_frame, width, height, dng->bit_depth, dng->stride);
+ 	}
+ 
+ 	TIFF *tif = TIFFOpen(path, "w");
+ 	if (!tif) {
++		if (dng->needs_repack) {
++			free(raw_frame);
++		}
+ 		return 0;
+ 	}
+ 
+@@ -534,11 +542,15 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
+ 	TIFFSetField(tif, DNGTAG_CFAPATTERN, 4, dng->cfapattern);
+ 	TIFFSetField(tif, DNGTAG_WHITELEVEL, 1, &dng->whitelevel);
+ 
+-	unsigned int stride = dng->stride;
+-	for (int row = 0; row < height; row++) {
+-		TIFFWriteScanline(tif, (void *) raw_frame + (row * stride), row, 0);
++	size_t row_stride = (dng->needs_repack || dng->stride == 0) ? packed_stride : dng->stride;
++	for (uint32_t row = 0; row < height; row++) {
++		TIFFWriteScanline(tif, (void *) (raw_frame + ((size_t)row * row_stride)), row, 0);
+ 	}
+ 	if (!TIFFWriteDirectory(tif)) {
++		TIFFClose(tif);
++		if (dng->needs_repack) {
++			free(raw_frame);
++		}
+ 		return 0;
+ 	}
+ 
+diff --git a/tests/check_dng.c b/tests/check_dng.c
+index de9d27b..1fa666a 100644
+--- a/tests/check_dng.c
++++ b/tests/check_dng.c
+@@ -1,4 +1,6 @@
+ #include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <tiffio.h>
+ #include "greatest.h"
+ #include "libdng.h"
+@@ -193,13 +195,48 @@ TEST read_dng(void)
+ 		ASSERT_EQ_FMTm("Minute", testtime.tm_min, dng.datetime.tm_min, "%d");
+ 		ASSERT_EQ_FMTm("Second", testtime.tm_sec, dng.datetime.tm_sec, "%d");
+ 
+-		PASS();
++	PASS();
++}
++
++TEST write_repacked_with_stride(void)
++{
++	libdng_info info = {0};
++	libdng_new(&info);
++	ASSERT_EQm("Set mode", 1, libdng_set_mode_from_name(&info, "SRGGB10P"));
++	ASSERT_EQm("Set stride", 1, libdng_set_stride(&info, 16));
++
++	uint8_t padded_src[16 * 4] = {0};
++	for (uint32_t row = 0; row < 4; row++) {
++		padded_src[row * 16 + 0] = (uint8_t)(0x10 + row);
++		padded_src[row * 16 + 5] = (uint8_t)(0x20 + row);
++	}
++	ASSERT_EQm("Write padded 10bit DNG", 1,
++		libdng_write(&info, "test_stride.dng", 8, 4, padded_src, 10 * 4));
++	libdng_free(&info);
++
++	uint8_t *readback = NULL;
++	size_t rlen = 0;
++	uint32_t rw = 0, rh = 0;
++	libdng_info rinfo = {0};
++	ASSERT_EQm("Read padded 10bit DNG", 1,
++		libdng_read_image(&rinfo, "test_stride.dng", 1, &readback, &rlen, &rw, &rh));
++	ASSERT_EQ(8U, rw);
++	ASSERT_EQ(4U, rh);
++	ASSERT_EQ((size_t)40, rlen);
++	for (uint32_t row = 0; row < 4; row++) {
++		ASSERT_EQ((uint8_t)(0x10 + row), readback[row * 10 + 0]);
++		ASSERT_EQ((uint8_t)(0x20 + row), readback[row * 10 + 5]);
++	}
++	free(readback);
++	libdng_free(&rinfo);
++	PASS();
+ }
+ 
+ SUITE (test_suite)
+ {
+ 		RUN_TEST(generate_simple_dng);
+ 		RUN_TEST(read_dng);
++		RUN_TEST(write_repacked_with_stride);
+ }
+ 
+ GREATEST_MAIN_DEFS();
+-- 
+2.53.0
+

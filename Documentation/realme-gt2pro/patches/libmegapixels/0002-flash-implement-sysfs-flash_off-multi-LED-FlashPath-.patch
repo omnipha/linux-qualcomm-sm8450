@@ -1,0 +1,510 @@
+From b3c4fe755562bb9aae5b950663f196c785d18ffb Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:32:01 +0000
+Subject: [PATCH 2/2] flash: implement sysfs flash_off, multi-LED FlashPath,
+ and torch API
+
+libmegapixels_flash_off() was an empty no-op for sysfs LED flashes
+(LIBMEGAPIXELS_FLASH_LED), leaving flash_strobe=1 latched until the
+hardware safety timeout. FlashPath also only supported a single sysfs
+path and had no brightness/torch API.
+
+- Write 0 to primary and auxiliary flash_strobe sysfs nodes in
+  libmegapixels_flash_off() and libmegapixels_close(), and restore
+  active torch brightness after strobe_set(false).
+- Allow FlashPath to be either a single path string or a list/array of
+  LED sysfs paths (e.g. white:flash + amber:flash), adding
+  libmegapixels_flash_led_count() and libmegapixels_flash_set/get_mode().
+- Add libmegapixels_torch_supported(), libmegapixels_torch_set(), and
+  libmegapixels_torch_get() driving <led>/brightness up to
+  <led>/max_brightness.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-flash-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ include/libmegapixels.h |  30 +++++
+ src/flash.c             | 243 +++++++++++++++++++++++++++++++++++++++-
+ src/flash.h             |   9 ++
+ src/parse.c             |  45 ++++++--
+ src/pipeline.c          |  37 +++++-
+ 5 files changed, 350 insertions(+), 14 deletions(-)
+
+diff --git a/include/libmegapixels.h b/include/libmegapixels.h
+index 9d4bcaa..8e55655 100644
+--- a/include/libmegapixels.h
++++ b/include/libmegapixels.h
+@@ -32,6 +32,9 @@ libmegapixels_find_config_verbose(ssize_t maxlen, char *configfile, int print);
+ #define LIBMEGAPIXELS_FLASH_V4L 1
+ #define LIBMEGAPIXELS_FLASH_LED 2
+ 
++#define LIBMEGAPIXELS_FLASH_MODE_ALL 0
++#define LIBMEGAPIXELS_FLASH_MODE_SINGLE 1
++
+ struct _lmp_cmd {
+ 		int type;
+ 		const char *entity_from;
+@@ -105,6 +108,15 @@ struct _lmp_camera {
+ 
+ 		int num_handles;
+ 		libmegapixels_subdev **handles;
++
++		char **aux_flash_paths;
++		int *aux_flash_fds;
++		int num_aux_flash;
++		int flash_mode;
++		char *torch_path;
++		int torch_fd;
++		int torch_max_brightness;
++		int torch_enabled;
+ };
+ typedef struct _lmp_camera libmegapixels_camera;
+ 
+@@ -213,4 +225,22 @@ libmegapixels_flash_on(libmegapixels_camera *camera);
+ EXPORT void
+ libmegapixels_flash_off(libmegapixels_camera *camera);
+ 
++EXPORT int
++libmegapixels_flash_led_count(libmegapixels_camera *camera);
++
++EXPORT void
++libmegapixels_flash_set_mode(libmegapixels_camera *camera, int mode);
++
++EXPORT int
++libmegapixels_flash_get_mode(libmegapixels_camera *camera);
++
++EXPORT int
++libmegapixels_torch_supported(libmegapixels_camera *camera);
++
++EXPORT int
++libmegapixels_torch_set(libmegapixels_camera *camera, int enabled);
++
++EXPORT int
++libmegapixels_torch_get(libmegapixels_camera *camera);
++
+ #endif
+diff --git a/src/flash.c b/src/flash.c
+index 729f1ac..df8f21d 100644
+--- a/src/flash.c
++++ b/src/flash.c
+@@ -1,10 +1,48 @@
+ #include <libmegapixels.h>
+-#include <unistd.h>
+-#include <stdlib.h>
++#include <errno.h>
++#include <fcntl.h>
+ #include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
+ #include "flash.h"
+ #include "util.h"
+ 
++static int
++write_sysfs_str(int fd, const char *buf, size_t len)
++{
++	if (fd <= 0) {
++		return -1;
++	}
++	if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE) {
++		return -1;
++	}
++
++	size_t off = 0;
++	while (off < len) {
++		ssize_t rc = write(fd, buf + off, len - off);
++		if (rc < 0) {
++			if (errno == EINTR) {
++				continue;
++			}
++			return -1;
++		}
++		off += (size_t) rc;
++	}
++	return 0;
++}
++
++static int
++write_sysfs_int(int fd, int value)
++{
++	char buf[32];
++	int len = snprintf(buf, sizeof(buf), "%d\n", value);
++	if (len <= 0) {
++		return -1;
++	}
++	return write_sysfs_str(fd, buf, (size_t) len);
++}
++
+ // Flash path is used for both the V4L path, and the LED path, and can be overwritten by a later stage, so memory is first freed
+ void
+ libmegapixels_flash_cleanup_flash_path(libmegapixels_camera *camera)
+@@ -13,6 +51,32 @@ libmegapixels_flash_cleanup_flash_path(libmegapixels_camera *camera)
+ 		free(camera->flash_path);
+ 		camera->flash_path = NULL;
+ 	}
++	if (camera->torch_path != NULL) {
++		free(camera->torch_path);
++		camera->torch_path = NULL;
++	}
++	if (camera->torch_fd > 0) {
++		close(camera->torch_fd);
++		camera->torch_fd = 0;
++	}
++	camera->torch_max_brightness = 0;
++	camera->torch_enabled = 0;
++
++	if (camera->aux_flash_paths != NULL) {
++		for (int i = 0; i < camera->num_aux_flash; i++) {
++			free(camera->aux_flash_paths[i]);
++			if (camera->aux_flash_fds != NULL && camera->aux_flash_fds[i] > 0) {
++				close(camera->aux_flash_fds[i]);
++			}
++		}
++		free(camera->aux_flash_paths);
++		camera->aux_flash_paths = NULL;
++	}
++	if (camera->aux_flash_fds != NULL) {
++		free(camera->aux_flash_fds);
++		camera->aux_flash_fds = NULL;
++	}
++	camera->num_aux_flash = 0;
+ }
+ 
+ // Given the LED path (e.g., /sys/class/leds/white:flash), it'll append /flash_strobe at the end
+@@ -29,13 +93,83 @@ libmegapixels_flash_get_led_path(const char *path)
+ 	return result;
+ }
+ 
++char *
++libmegapixels_flash_get_torch_path(const char *path)
++{
++	char *result = malloc(PATH_MAX);
++	if (result == NULL) {
++		return NULL;
++	}
++
++	snprintf(result, PATH_MAX, "%s/brightness", path);
++
++	return result;
++}
++
++int
++libmegapixels_flash_read_max_brightness(const char *path)
++{
++	char max_path[PATH_MAX];
++	int max_brightness = 255;
++
++	snprintf(max_path, sizeof(max_path), "%s/max_brightness", path);
++	FILE *fp = fopen(max_path, "r");
++	if (fp != NULL) {
++		int val = 0;
++		if (fscanf(fp, "%d", &val) == 1 && val > 0) {
++			max_brightness = val;
++		}
++		fclose(fp);
++	}
++
++	return max_brightness;
++}
++
++int
++libmegapixels_flash_add_aux_path(libmegapixels_camera *camera, const char *path)
++{
++	char *strobe_path = libmegapixels_flash_get_led_path(path);
++	if (strobe_path == NULL) {
++		return -1;
++	}
++
++	int next_idx = camera->num_aux_flash;
++	int next = next_idx + 1;
++	int *fds = realloc(camera->aux_flash_fds, next * sizeof(int));
++	if (fds == NULL) {
++		free(strobe_path);
++		return -1;
++	}
++	camera->aux_flash_fds = fds;
++
++	char **paths = realloc(camera->aux_flash_paths, next * sizeof(char *));
++	if (paths == NULL) {
++		free(strobe_path);
++		return -1;
++	}
++	camera->aux_flash_paths = paths;
++
++	camera->aux_flash_paths[next_idx] = strobe_path;
++	camera->aux_flash_fds[next_idx] = -1;
++	camera->num_aux_flash = next;
++	return 0;
++}
++
+ // Turns on the LED/V4L flash/strobe
+ void
+ libmegapixels_flash_on(libmegapixels_camera *camera)
+ {
+ 	if (camera->flash_type == LIBMEGAPIXELS_FLASH_LED) {
+-		lseek(camera->flash_fd, 0, SEEK_SET);
+-		dprintf(camera->flash_fd, "1\n");
++		if (camera->flash_mode != LIBMEGAPIXELS_FLASH_MODE_SINGLE) {
++			for (int i = 0; i < camera->num_aux_flash; i++) {
++				if (camera->aux_flash_fds[i] > 0) {
++					write_sysfs_str(camera->aux_flash_fds[i], "1\n", 2);
++				}
++			}
++		}
++		if (camera->flash_fd > 0) {
++			write_sysfs_str(camera->flash_fd, "1\n", 2);
++		}
+ 	} else if (camera->flash_type == LIBMEGAPIXELS_FLASH_V4L) {
+ 		// Mode must be flash, and strobe source must be software, for strobe to be possible
+ 		// Strobe source may not exist, which is fine, we ignore the result
+@@ -51,6 +185,103 @@ libmegapixels_flash_on(libmegapixels_camera *camera)
+ void
+ libmegapixels_flash_off(libmegapixels_camera *camera)
+ {
+-	// Neither LED nor V4L currently needs any action in here, but in the future those or a different method may need to turn flash off here
+-	// For example, if flash strobe doesn't work, and we need to manually turn on/off torch mode
++	if (camera == NULL) {
++		return;
++	}
++
++	if (camera->flash_type == LIBMEGAPIXELS_FLASH_LED) {
++		if (camera->flash_fd > 0) {
++			write_sysfs_str(camera->flash_fd, "0\n", 2);
++		}
++		for (int i = 0; i < camera->num_aux_flash; i++) {
++			if (camera->aux_flash_fds[i] > 0) {
++				write_sysfs_str(camera->aux_flash_fds[i], "0\n", 2);
++			}
++		}
++		if (camera->torch_enabled && camera->torch_fd > 0) {
++			int level = camera->torch_max_brightness > 0 ? camera->torch_max_brightness : 255;
++			write_sysfs_int(camera->torch_fd, level);
++		}
++	}
++}
++
++int
++libmegapixels_flash_led_count(libmegapixels_camera *camera)
++{
++	if (camera == NULL || camera->flash_type != LIBMEGAPIXELS_FLASH_LED ||
++	    camera->flash_path == NULL) {
++		return 0;
++	}
++	return 1 + camera->num_aux_flash;
++}
++
++void
++libmegapixels_flash_set_mode(libmegapixels_camera *camera, int mode)
++{
++	if (camera == NULL) {
++		return;
++	}
++	if (mode != LIBMEGAPIXELS_FLASH_MODE_SINGLE) {
++		mode = LIBMEGAPIXELS_FLASH_MODE_ALL;
++	}
++	camera->flash_mode = mode;
++}
++
++int
++libmegapixels_flash_get_mode(libmegapixels_camera *camera)
++{
++	if (camera == NULL) {
++		return LIBMEGAPIXELS_FLASH_MODE_ALL;
++	}
++	return camera->flash_mode;
++}
++
++int
++libmegapixels_torch_supported(libmegapixels_camera *camera)
++{
++	if (camera == NULL || camera->flash_type != LIBMEGAPIXELS_FLASH_LED ||
++	    camera->torch_path == NULL) {
++		return 0;
++	}
++	if (camera->torch_fd > 0) {
++		return 1;
++	}
++	return access(camera->torch_path, W_OK) == 0 ? 1 : 0;
++}
++
++int
++libmegapixels_torch_set(libmegapixels_camera *camera, int enabled)
++{
++	if (camera == NULL || camera->flash_type != LIBMEGAPIXELS_FLASH_LED ||
++	    camera->torch_path == NULL) {
++		return -1;
++	}
++
++	if (camera->torch_fd <= 0) {
++		camera->torch_fd = open(camera->torch_path, O_WRONLY | O_CLOEXEC);
++		if (camera->torch_fd < 0) {
++			camera->torch_fd = 0;
++			return -1;
++		}
++	}
++
++	int level = enabled ? (camera->torch_max_brightness > 0 ? camera->torch_max_brightness : 255) : 0;
++	if (write_sysfs_int(camera->torch_fd, level) < 0) {
++		if (!enabled) {
++			camera->torch_enabled = 0;
++		}
++		return -1;
++	}
++
++	camera->torch_enabled = enabled ? 1 : 0;
++	return 0;
++}
++
++int
++libmegapixels_torch_get(libmegapixels_camera *camera)
++{
++	if (camera == NULL) {
++		return 0;
++	}
++	return camera->torch_enabled;
+ }
+diff --git a/src/flash.h b/src/flash.h
+index 3229144..4867d76 100644
+--- a/src/flash.h
++++ b/src/flash.h
+@@ -3,5 +3,14 @@
+ char *
+ libmegapixels_flash_get_led_path(const char *path);
+ 
++char *
++libmegapixels_flash_get_torch_path(const char *path);
++
++int
++libmegapixels_flash_read_max_brightness(const char *path);
++
++int
++libmegapixels_flash_add_aux_path(libmegapixels_camera *camera, const char *path);
++
+ void
+ libmegapixels_flash_cleanup_flash_path(libmegapixels_camera *camera);
+diff --git a/src/parse.c b/src/parse.c
+index 7be57b5..88406c1 100644
+--- a/src/parse.c
++++ b/src/parse.c
+@@ -260,14 +260,45 @@ load_camera(libmegapixels_devconfig *config, config_t *cfg, const char *name, in
+ 	camera->index = config->count;
+ 	config->cameras[config->count++] = camera;
+ 
+-	if (config_setting_lookup_string(root, "FlashPath", &flashpath)) {
+-		camera->flash_type = LIBMEGAPIXELS_FLASH_LED;
+-		libmegapixels_flash_cleanup_flash_path(camera);
+-		camera->flash_path = libmegapixels_flash_get_led_path(flashpath);
++	config_setting_t *flash_setting = config_setting_lookup(root, "FlashPath");
++	if (flash_setting != NULL) {
++		int ftype = config_setting_type(flash_setting);
++		if (ftype == CONFIG_TYPE_STRING) {
++			flashpath = config_setting_get_string(flash_setting);
++			camera->flash_type = LIBMEGAPIXELS_FLASH_LED;
++			libmegapixels_flash_cleanup_flash_path(camera);
++			camera->flash_path = libmegapixels_flash_get_led_path(flashpath);
++			camera->torch_path = libmegapixels_flash_get_torch_path(flashpath);
++			camera->torch_max_brightness = libmegapixels_flash_read_max_brightness(flashpath);
+ 
+-		if (camera->flash_path == NULL) {
+-			log_error("Failed to get LED flash path\n");
+-			return -1;
++			if (camera->flash_path == NULL) {
++				log_error("Failed to get LED flash path\n");
++				return -1;
++			}
++		} else if (ftype == CONFIG_TYPE_LIST || ftype == CONFIG_TYPE_ARRAY) {
++			int nflash = config_setting_length(flash_setting);
++			if (nflash > 0) {
++				libmegapixels_flash_cleanup_flash_path(camera);
++				for (int i = 0; i < nflash; i++) {
++					const char *p = config_setting_get_string_elem(flash_setting, i);
++					if (p == NULL) {
++						continue;
++					}
++					if (camera->flash_path == NULL) {
++						camera->flash_type = LIBMEGAPIXELS_FLASH_LED;
++						camera->flash_path = libmegapixels_flash_get_led_path(p);
++						camera->torch_path = libmegapixels_flash_get_torch_path(p);
++						camera->torch_max_brightness = libmegapixels_flash_read_max_brightness(p);
++						if (camera->flash_path == NULL) {
++							log_error("Failed to get LED flash path\n");
++							return -1;
++						}
++					} else if (libmegapixels_flash_add_aux_path(camera, p) < 0) {
++						log_error("Failed to get auxiliary LED flash path\n");
++						return -1;
++					}
++				}
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/pipeline.c b/src/pipeline.c
+index c1e4dc5..0d6fc3c 100644
+--- a/src/pipeline.c
++++ b/src/pipeline.c
+@@ -167,13 +167,32 @@ libmegapixels_open(libmegapixels_camera *camera)
+ 
+ 	// Flash path can be either the v4l device path, or the /sys/class/leds/... path
+ 	if (camera->flash_path) {
+-		camera->flash_fd = open(camera->flash_path, O_RDWR);
++		camera->flash_fd = open(camera->flash_path, O_RDWR | O_CLOEXEC);
+ 		if (camera->flash_fd < 0) {
+ 			log_error("Could not open %s: %s\n", camera->flash_path, strerror(errno));
++			camera->flash_fd = 0;
+ 			return -1;
+ 		}
+ 	}
+ 
++	for (int i = 0; i < camera->num_aux_flash; i++) {
++		if (camera->aux_flash_paths[i] != NULL) {
++			camera->aux_flash_fds[i] = open(camera->aux_flash_paths[i], O_RDWR | O_CLOEXEC);
++			if (camera->aux_flash_fds[i] < 0) {
++				log_debug("Could not open auxiliary flash %s: %s\n",
++					camera->aux_flash_paths[i], strerror(errno));
++				camera->aux_flash_fds[i] = -1;
++			}
++		}
++	}
++
++	if (camera->flash_type == LIBMEGAPIXELS_FLASH_LED && camera->torch_path != NULL) {
++		camera->torch_fd = open(camera->torch_path, O_WRONLY | O_CLOEXEC);
++		if (camera->torch_fd < 0) {
++			camera->torch_fd = 0;
++		}
++	}
++
+ 	camera->video_fd = open(camera->video_path, O_RDWR);
+ 	if (camera->video_fd < 0) {
+ 		log_error("Could not open %s: %s\n", camera->video_path, strerror(errno));
+@@ -226,10 +245,26 @@ libmegapixels_close(libmegapixels_camera *camera)
+ 		close(camera->video_fd);
+ 		camera->video_fd = 0;
+ 	}
++	if (camera->flash_type == LIBMEGAPIXELS_FLASH_LED) {
++		if (camera->torch_enabled) {
++			libmegapixels_torch_set(camera, 0);
++		}
++		libmegapixels_flash_off(camera);
++	}
+ 	if (camera->flash_fd != 0) {
+ 		close(camera->flash_fd);
+ 		camera->flash_fd = 0;
+ 	}
++	for (int i = 0; i < camera->num_aux_flash; i++) {
++		if (camera->aux_flash_fds != NULL && camera->aux_flash_fds[i] > 0) {
++			close(camera->aux_flash_fds[i]);
++			camera->aux_flash_fds[i] = -1;
++		}
++	}
++	if (camera->torch_fd > 0) {
++		close(camera->torch_fd);
++		camera->torch_fd = 0;
++	}
+ 	if (camera->lens_fd != 0) {
+ 		close(camera->lens_fd);
+ 		camera->lens_fd = 0;
+-- 
+2.53.0
+

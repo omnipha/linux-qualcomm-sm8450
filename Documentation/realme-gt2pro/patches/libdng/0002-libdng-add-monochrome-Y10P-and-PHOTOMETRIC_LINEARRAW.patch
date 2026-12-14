@@ -1,0 +1,147 @@
+From 354f38ccf974ca893b68c32c4f2774ab3fa34775 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:31:02 +0000
+Subject: [PATCH 2/2] libdng: add monochrome Y10P and PHOTOMETRIC_LINEARRAW DNG
+ support
+
+Add V4L2_PIX_FMT_Y10P (10-bit MIPI packed monochrome, CFA_NONE,
+repack=true) to pixelformat_lut[] and write PHOTOMETRIC_LINEARRAW
+(34892) without CFARepeatPatternDim / CFAPattern tags in the raw
+SubIFD when the mode has no CFA (cfapattern all zero).
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-mono-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/dng.h         |  3 +++
+ src/libdng.c      | 18 +++++++++++++-----
+ src/mode.c        |  8 ++++++++
+ tests/check_dng.c | 34 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 58 insertions(+), 5 deletions(-)
+
+diff --git a/src/dng.h b/src/dng.h
+index 844b7b7..b5a9151 100644
+--- a/src/dng.h
++++ b/src/dng.h
+@@ -116,6 +116,9 @@
+ 
+ 
+ // DNG tags not present in libtiff
++#ifndef PHOTOMETRIC_LINEARRAW
++#define PHOTOMETRIC_LINEARRAW 34892
++#endif
+ #define DNGTAG_CFAREPEATPATTERNDIM 33421
+ #define DNGTAG_CFAPATTERN 33422
+ #define DNGTAG_FORWARDMATRIX1 50964
+diff --git a/src/libdng.c b/src/libdng.c
+index 3a6920f..3a859f8 100644
+--- a/src/libdng.c
++++ b/src/libdng.c
+@@ -525,21 +525,29 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
+ 		return 0;
+ 	}
+ 
++	bool is_monochrome = (dng->cfapattern[0] == 0 &&
++			      dng->cfapattern[1] == 0 &&
++			      dng->cfapattern[2] == 0 &&
++			      dng->cfapattern[3] == 0);
++
+ 	// Define the raw data IFD
+ 	TIFFSetField(tif, TIFFTAG_SUBFILETYPE, DNG_SUBFILETYPE_ORIGINAL);
+ 	TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, width);
+ 	TIFFSetField(tif, TIFFTAG_IMAGELENGTH, height);
+-	TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_CFA);
++	TIFFSetField(tif, TIFFTAG_PHOTOMETRIC,
++		     is_monochrome ? PHOTOMETRIC_LINEARRAW : PHOTOMETRIC_CFA);
+ 	TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 1);
+ 	TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+ 	TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
++	TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, dng->bit_depth);
++	if (!is_monochrome) {
+ #if (TIFFLIB_VERSION > 20230000 && TIFFLIB_VERSION < 20240321)
+-	TIFFSetField(tif, DNGTAG_CFAREPEATPATTERNDIM, 2, dng->bayer_pattern_dimensions);
++		TIFFSetField(tif, DNGTAG_CFAREPEATPATTERNDIM, 2, dng->bayer_pattern_dimensions);
+ #else
+-	TIFFSetField(tif, DNGTAG_CFAREPEATPATTERNDIM, dng->bayer_pattern_dimensions);
++		TIFFSetField(tif, DNGTAG_CFAREPEATPATTERNDIM, dng->bayer_pattern_dimensions);
+ #endif
+-	TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, dng->bit_depth);
+-	TIFFSetField(tif, DNGTAG_CFAPATTERN, 4, dng->cfapattern);
++		TIFFSetField(tif, DNGTAG_CFAPATTERN, 4, dng->cfapattern);
++	}
+ 	TIFFSetField(tif, DNGTAG_WHITELEVEL, 1, &dng->whitelevel);
+ 
+ 	size_t row_stride = (dng->needs_repack || dng->stride == 0) ? packed_stride : dng->stride;
+diff --git a/src/mode.c b/src/mode.c
+index 0d66291..ce514b2 100644
+--- a/src/mode.c
++++ b/src/mode.c
+@@ -186,6 +186,14 @@ static struct pixelformat pixelformat_lut[] = {
+ 		.cfa = CFA_BGGR,
+ 		.bits_per_sample = 16,
+ 	},
++	{
++		.fourcc = "Y10P",
++		.name = "Y10P",
++		.pixfmt = V4L2_PIX_FMT_Y10P,
++		.cfa = CFA_NONE,
++		.bits_per_sample = 10,
++		.repack = true,
++	},
+ };
+ 
+ int
+diff --git a/tests/check_dng.c b/tests/check_dng.c
+index 1fa666a..4eb8708 100644
+--- a/tests/check_dng.c
++++ b/tests/check_dng.c
+@@ -232,11 +232,45 @@ TEST write_repacked_with_stride(void)
+ 	PASS();
+ }
+ 
++TEST write_monochrome_y10p_dng(void)
++{
++	libdng_info info = {0};
++	libdng_new(&info);
++	ASSERT_EQm("Set Y10P mode", 1, libdng_set_mode_from_name(&info, "Y10P"));
++
++	uint8_t src[10 * 4] = {0};
++	ASSERT_EQm("Write Y10P DNG", 1,
++		libdng_write(&info, "test_y10p.dng", 8, 4, src, sizeof(src)));
++	libdng_free(&info);
++
++	TIFF *im = TIFFOpen("test_y10p.dng", "r");
++	if (im == NULL) {
++		FAILm("Could not open test_y10p.dng");
++	}
++	int subifd_count = 0;
++	void *ptr = NULL;
++	toff_t subifd_offsets[2];
++	ASSERT_EQ(1, TIFFGetField(im, TIFFTAG_SUBIFD, &subifd_count, &ptr));
++	memcpy(subifd_offsets, ptr, subifd_count * sizeof(subifd_offsets[0]));
++	TIFFSetSubDirectory(im, subifd_offsets[0]);
++
++	CHECK_CALL(check_int_tag(im, TIFFTAG_BITSPERSAMPLE, "Y10P_BPS", 10));
++	CHECK_CALL(check_int_tag(im, TIFFTAG_SAMPLESPERPIXEL, "Y10P_CHANNELS", 1));
++	CHECK_CALL(check_int_tag(im, TIFFTAG_PHOTOMETRIC, "Y10P_PHOTOMETRIC", 34892));
++	unsigned short count = 0;
++	uint8_t *u8values = NULL;
++	ASSERT_EQ_FMTm("No CFAPattern on LinearRaw", 0,
++		TIFFGetField(im, 33422, &count, &u8values), "%d");
++	TIFFClose(im);
++	PASS();
++}
++
+ SUITE (test_suite)
+ {
+ 		RUN_TEST(generate_simple_dng);
+ 		RUN_TEST(read_dng);
+ 		RUN_TEST(write_repacked_with_stride);
++		RUN_TEST(write_monochrome_y10p_dng);
+ }
+ 
+ GREATEST_MAIN_DEFS();
+-- 
+2.53.0
+

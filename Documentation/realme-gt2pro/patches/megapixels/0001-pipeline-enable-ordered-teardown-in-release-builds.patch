@@ -1,0 +1,316 @@
+From 45f850671b6e883234478c1bce7439f23fb5c779 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:32:40 +0000
+Subject: [PATCH 1/5] pipeline: enable ordered teardown in release builds
+
+shutdown() in src/main.c was guarded by #ifdef DEBUG, so release builds
+left megapixels-io, megapixels-pr, and megapixels-zb running past main()
+exit and racing Mesa/LLVM global destructors during GL calls. In
+addition, mp_io_pipeline_stop() freed io_pipeline before stopping
+mp_process_pipeline_stop(), causing a use-after-free/deadlock when
+megapixels-pr called mp_io_pipeline_release_buffer().
+
+- Run shutdown() cleanup unconditionally in release builds, guarding
+  libfeedback/GObject/pipeline cleanup against partial initialization.
+- In mp_io_pipeline_stop(), destroy capture_source on the IO thread and
+  sync before stopping process/zbar pipelines, then stop capture and
+  close the camera before freeing io_pipeline.
+- Clean up GLES2 debayer, output textures, GdkGLContext, and zbar
+  scanner on their owning pipeline threads before joining.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-quit-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/flash.c            |  7 +++++--
+ src/io_pipeline.c      | 47 +++++++++++++++++++++++++++++++++++++++---
+ src/main.c             | 17 ++++++++-------
+ src/pipeline.c         |  5 +++++
+ src/process_pipeline.c | 42 ++++++++++++++++++++++++++++++-------
+ src/rotation.c         |  9 ++++++--
+ src/zbar_pipeline.c    | 13 ++++++++++++
+ 7 files changed, 119 insertions(+), 21 deletions(-)
+
+diff --git a/src/flash.c b/src/flash.c
+index 3640088..f0cc585 100644
+--- a/src/flash.c
++++ b/src/flash.c
+@@ -50,8 +50,11 @@ mp_flash_gtk_init(GDBusConnection *conn)
+ void
+ mp_flash_gtk_clean()
+ {
+-        gtk_window_destroy(GTK_WINDOW(flash_window));
+-        g_object_unref(dbus_brightness_proxy);
++        if (flash_window) {
++                gtk_window_destroy(GTK_WINDOW(flash_window));
++                flash_window = NULL;
++        }
++        g_clear_object(&dbus_brightness_proxy);
+ }
+ 
+ static void
+diff --git a/src/io_pipeline.c b/src/io_pipeline.c
+index 0879923..8958157 100644
+--- a/src/io_pipeline.c
++++ b/src/io_pipeline.c
+@@ -44,14 +44,54 @@ mp_io_pipeline_start()
+         mp_pipeline_invoke(pipeline, setup, NULL, 0);
+ }
+ 
+-void
+-mp_io_pipeline_stop()
++static void
++stop_capture_cb(MPPipeline *p, const void *data)
+ {
+         if (capture_source) {
+                 g_source_destroy(capture_source);
++                g_source_unref(capture_source);
++                capture_source = NULL;
+         }
+-        mp_pipeline_free(pipeline);
++}
++
++static void
++close_camera_cb(MPPipeline *p, const void *data)
++{
++        if (mpcamera) {
++                mp_camera_wait_bg_tasks(mpcamera);
++                if (mp_camera_is_capturing(mpcamera)) {
++                        mp_camera_stop_capture(mpcamera);
++                }
++                free(mpcamera);
++                mpcamera = NULL;
++        }
++        if (state_io.camera) {
++                libmegapixels_close(state_io.camera);
++                state_io.camera = NULL;
++        }
++}
++
++void
++mp_io_pipeline_stop()
++{
++        if (!pipeline) {
++                mp_process_pipeline_stop();
++                return;
++        }
++
++        /*
++         * Destroy the capture source and drain in-flight IO callbacks before
++         * stopping the process/zbar pipelines, while io_pipeline stays alive to
++         * service final mp_io_pipeline_release_buffer() calls.
++         */
++        mp_pipeline_invoke(pipeline, stop_capture_cb, NULL, 0);
++        mp_pipeline_sync(pipeline);
+         mp_process_pipeline_stop();
++
++        mp_pipeline_invoke(pipeline, close_camera_cb, NULL, 0);
++        mp_pipeline_sync(pipeline);
++        mp_pipeline_free(pipeline);
++        pipeline = NULL;
+ }
+ 
+ /*
+@@ -604,6 +644,7 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
+ 
+                 if (capture_source) {
+                         g_source_destroy(capture_source);
++                        g_source_unref(capture_source);
+                         capture_source = NULL;
+                 }
+ 
+diff --git a/src/main.c b/src/main.c
+index 1f57aa7..5cc4091 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -77,7 +77,8 @@ GtkWidget *focus_button;
+ GtkWidget *flash_button;
+ GtkWidget *status_button;
+ 
+-LfbEvent *capture_event;
++static LfbEvent *capture_event;
++static bool lfb_initialized = false;
+ static GtkWidget *movie;
+ 
+ GSettings *settings;
+@@ -1621,25 +1622,27 @@ startup(GApplication *app, gpointer data)
+ {
+         g_autoptr(GError) err = NULL;
+ 
+-        if (lfb_init(APP_ID, &err))
++        if (lfb_init(APP_ID, &err)) {
++                lfb_initialized = true;
+                 capture_event = lfb_event_new("camera-shutter");
+-        else
++        } else {
+                 g_warning("Failed to init libfeedback: %s", err->message);
++        }
+ }
+ 
+ static void
+ shutdown(GApplication *app, gpointer data)
+ {
+-        // Only do cleanup in development, let the OS clean up otherwise
+-#ifdef DEBUG
+         mp_io_pipeline_stop();
+         mp_flash_gtk_clean();
+         mp_device_rotation_clean();
+ 
+         g_clear_object(&fb_settings);
+         g_clear_object(&capture_event);
+-        lfb_uninit();
+-#endif
++        if (lfb_initialized) {
++                lfb_uninit();
++                lfb_initialized = false;
++        }
+ }
+ 
+ static bool
+diff --git a/src/pipeline.c b/src/pipeline.c
+index 11ed1e4..cf04b13 100644
+--- a/src/pipeline.c
++++ b/src/pipeline.c
+@@ -97,6 +97,9 @@ mp_pipeline_sync(MPPipeline *pipeline)
+ void
+ mp_pipeline_free(MPPipeline *pipeline)
+ {
++        if (!pipeline)
++                return;
++
+         g_main_loop_quit(pipeline->main_loop);
+ 
+         // Force the main thread loop to wake up, otherwise we might not exit
+@@ -104,6 +107,8 @@ mp_pipeline_free(MPPipeline *pipeline)
+ 
+         void *r;
+         pthread_join(pipeline->thread, &r);
++        g_main_loop_unref(pipeline->main_loop);
++        g_main_context_unref(pipeline->main_context);
+         free(pipeline);
+ }
+ 
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+index 4e3fdd4..7cc32a8 100644
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -186,13 +186,6 @@ mp_process_pipeline_start()
+         mp_zbar_pipeline_start();
+ }
+ 
+-void
+-mp_process_pipeline_stop()
+-{
+-        mp_pipeline_free(pipeline);
+-        mp_zbar_pipeline_stop();
+-}
+-
+ void
+ mp_process_pipeline_sync()
+ {
+@@ -230,6 +223,41 @@ static GLES2Debayer *gles2_debayer = NULL;
+ 
+ static GdkGLContext *context;
+ 
++static void
++cleanup_gl(MPPipeline *pipeline, const void *data)
++{
++        if (context) {
++                gdk_gl_context_make_current(context);
++                if (gles2_debayer) {
++                        gles2_debayer_free(gles2_debayer);
++                        gles2_debayer = NULL;
++                }
++                for (size_t i = 0; i < NUM_BUFFERS; ++i) {
++                        if (output_buffers[i].texture_id) {
++                                glDeleteTextures(1, &output_buffers[i].texture_id);
++                                output_buffers[i].texture_id = 0;
++                        }
++                }
++                gdk_gl_context_clear_current();
++                g_clear_object(&context);
++        } else if (gles2_debayer) {
++                gles2_debayer_free(gles2_debayer);
++                gles2_debayer = NULL;
++        }
++        g_clear_object(&settings);
++}
++
++void
++mp_process_pipeline_stop()
++{
++        if (pipeline) {
++                mp_pipeline_invoke(pipeline, cleanup_gl, NULL, 0);
++                mp_pipeline_free(pipeline);
++                pipeline = NULL;
++        }
++        mp_zbar_pipeline_stop();
++}
++
+ // #define RENDERDOC
+ 
+ #ifdef RENDERDOC
+diff --git a/src/rotation.c b/src/rotation.c
+index 32b938f..ccc5af8 100644
+--- a/src/rotation.c
++++ b/src/rotation.c
+@@ -7,6 +7,7 @@ struct sensor_cb_data {
+ };
+ 
+ static GDBusProxy *iio_proxy;
++static guint watch_id = 0;
+ static bool rotation_valid = false;
+ static int rotation;
+ struct sensor_cb_data cb_data;
+@@ -166,7 +167,7 @@ mp_device_rotation_init(sensor_cb cb)
+ {
+         g_assert(cb != NULL);
+         cb_data.rotation_update = cb;
+-        g_bus_watch_name (G_BUS_TYPE_SYSTEM,
++        watch_id = g_bus_watch_name (G_BUS_TYPE_SYSTEM,
+                           "net.hadess.SensorProxy",
+                           G_BUS_NAME_WATCHER_FLAGS_NONE,
+                           rotation_iio_proxy_appeared_cb,
+@@ -178,5 +179,9 @@ mp_device_rotation_init(sensor_cb cb)
+ void
+ mp_device_rotation_clean(void)
+ {
+-        g_object_unref(iio_proxy);
++        if (watch_id) {
++                g_bus_unwatch_name(watch_id);
++                watch_id = 0;
++        }
++        g_clear_object(&iio_proxy);
+ }
+diff --git a/src/zbar_pipeline.c b/src/zbar_pipeline.c
+index 0ce6066..2c07087 100644
+--- a/src/zbar_pipeline.c
++++ b/src/zbar_pipeline.c
+@@ -41,10 +41,23 @@ mp_zbar_pipeline_start()
+         mp_pipeline_invoke(pipeline, setup, NULL, 0);
+ }
+ 
++static void
++cleanup(MPPipeline *pipeline, const void *data)
++{
++        if (scanner) {
++                zbar_image_scanner_destroy(scanner);
++                scanner = NULL;
++        }
++}
++
+ void
+ mp_zbar_pipeline_stop()
+ {
++        if (!pipeline)
++                return;
++        mp_pipeline_invoke(pipeline, cleanup, NULL, 0);
+         mp_pipeline_free(pipeline);
++        pipeline = NULL;
+ }
+ 
+ static bool
+-- 
+2.53.0
+

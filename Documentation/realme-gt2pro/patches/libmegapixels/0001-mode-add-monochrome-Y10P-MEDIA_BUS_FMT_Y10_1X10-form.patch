@@ -1,0 +1,77 @@
+From 8ca621f9e6594dc9ae03db6a4b3506a5bc3713a7 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:31:20 +0000
+Subject: [PATCH 1/2] mode: add monochrome Y10P (MEDIA_BUS_FMT_Y10_1X10) format
+
+Add V4L2_PIX_FMT_Y10P / MEDIA_BUS_FMT_Y10_1X10 (10-bit packed monochrome,
+LIBMEGAPIXELS_CFA_NONE) to mode_lut[] and libmegapixels_mode_is_packed()
+so monochrome RAW10 sensors such as gc02m1 compute 10-bpp packed row
+lengths without out-of-bounds format table reads.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-mono-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/mode.c         |  9 +++++++++
+ tests/check_mode.c | 12 ++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/src/mode.c b/src/mode.c
+index ecd3a6a..ff71921 100644
+--- a/src/mode.c
++++ b/src/mode.c
+@@ -209,6 +209,14 @@ static struct libmegapixels_modename mode_lut[] = {
+ 		.bpp = 16,
+ 		.cfa = LIBMEGAPIXELS_CFA_NONE,
+ 	},
++	{
++		.name = "Y10P",
++		.v4l_pixel_format = V4L2_PIX_FMT_Y10P,
++		.media_bus_format = MEDIA_BUS_FMT_Y10_1X10,
++		.bpc = 10,
++		.bpp = 10,
++		.cfa = LIBMEGAPIXELS_CFA_NONE,
++	},
+ };
+ 
+ int
+@@ -409,6 +417,7 @@ libmegapixels_mode_is_packed(int index)
+ 		case V4L2_PIX_FMT_SGBRG10P:
+ 		case V4L2_PIX_FMT_SGRBG10P:
+ 		case V4L2_PIX_FMT_SRGGB10P:
++		case V4L2_PIX_FMT_Y10P:
+ 			return 1;
+ 		default:
+ 			return 0;
+diff --git a/tests/check_mode.c b/tests/check_mode.c
+index 4d35550..21af52b 100644
+--- a/tests/check_mode.c
++++ b/tests/check_mode.c
+@@ -52,11 +52,23 @@ TEST bytesused_for_rggb10p(void)
+ 	PASS();
+ }
+ 
++TEST bytesused_for_y10p(void)
++{
++	int format = libmegapixels_v4l_pixfmt_to_index(V4L2_PIX_FMT_Y10P);
++	ASSERT(format > 0);
++	ASSERT_EQ(1, libmegapixels_mode_is_packed(format));
++	ASSERT_EQ(NULL, libmegapixels_format_cfa(format));
++	CHECK_CALL(check_bytesused(V4L2_PIX_FMT_Y10P, 1600, 1200, 2000, 0, 2400000));
++
++	PASS();
++}
++
+ SUITE (test_suite)
+ {
+ 		RUN_TEST(bytesused_for_rggb8);
+ 		RUN_TEST(bytesused_for_rggb10);
+ 		RUN_TEST(bytesused_for_rggb10p);
++		RUN_TEST(bytesused_for_y10p);
+ }
+ 
+ GREATEST_MAIN_DEFS();
+-- 
+2.53.0
+

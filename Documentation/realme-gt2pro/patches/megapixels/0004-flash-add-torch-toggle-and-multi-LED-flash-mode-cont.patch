@@ -1,0 +1,345 @@
+From e3ed1c384ffc36d63ee12e2de410a444552e786e Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Mon, 14 Dec 2026 21:33:41 +0000
+Subject: [PATCH 4/5] flash: add torch toggle and multi-LED flash mode controls
+
+Wire libmegapixels' sysfs torch and multi-LED flash mode API into the
+GTK4 UI and IO pipeline:
+- Add app.torch and app.flash-mode actions plus torch-controls-button
+  and flash-mode-button in camera.ui (hidden when unsupported or single
+  LED) with .torch-on and .dual-flash-on CSS states.
+- Propagate torch_supported, torch_enabled, flash_led_count, and
+  flash_single across main <-> io_pipeline <-> process_pipeline, and
+  reset active torch/flash when switching cameras.
+
+Derived from Documentation/realme-gt2pro/gt2pro-megapixels-flash-fix.c
+for omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ data/camera.css        | 15 +++++++++++
+ data/camera.ui         | 25 +++++++++++++++++
+ src/io_pipeline.c      | 42 ++++++++++++++++++++++++++++-
+ src/main.c             | 61 ++++++++++++++++++++++++++++++++++++++++++
+ src/process_pipeline.c |  8 ++++++
+ src/state.h            | 12 +++++++++
+ 6 files changed, 162 insertions(+), 1 deletion(-)
+
+diff --git a/data/camera.css b/data/camera.css
+index 605bf0c..a99355f 100644
+--- a/data/camera.css
++++ b/data/camera.css
+@@ -20,4 +20,19 @@
+     margin: 0;
+     padding: 0;
+     -gtk-icon-size: 36px;
++}
++
++button.torch-on {
++    background-image: none;
++    background-color: #f5c211;
++    color: #111111;
++    border-radius: 6px;
++}
++
++button.dual-flash-on {
++    background-image: none;
++    background-color: #ffbe6f;
++    color: #111111;
++    border-radius: 6px;
++    font-weight: bold;
+ }
+\ No newline at end of file
+diff --git a/data/camera.ui b/data/camera.ui
+index 444a840..96cd38e 100644
+--- a/data/camera.ui
++++ b/data/camera.ui
+@@ -81,6 +81,31 @@
+                             </style>
+                           </object>
+                         </child>
++                        <child>
++                          <object class="GtkButton" id="flash-mode-button">
++                            <property name="valign">start</property>
++                            <property name="visible">0</property>
++                            <property name="label">2x</property>
++                            <property name="action-name">app.flash-mode</property>
++                            <style>
++                              <class name="flat"/>
++                              <class name="control"/>
++                            </style>
++                          </object>
++                        </child>
++                        <child>
++                          <object class="GtkButton" id="torch-controls-button">
++                            <property name="valign">start</property>
++                            <property name="visible">0</property>
++                            <property name="icon-name">display-brightness-symbolic</property>
++                            <property name="tooltip-text" translatable="yes">Torch</property>
++                            <property name="action-name">app.torch</property>
++                            <style>
++                              <class name="flat"/>
++                              <class name="control"/>
++                            </style>
++                          </object>
++                        </child>
+                         <child>
+                           <object class="GtkButton" id="status-button">
+                             <property name="valign">start</property>
+diff --git a/src/io_pipeline.c b/src/io_pipeline.c
+index 8958157..a504805 100644
+--- a/src/io_pipeline.c
++++ b/src/io_pipeline.c
+@@ -170,6 +170,10 @@ update_process_pipeline()
+                 .balance = { balance_red, 1.0f, balance_blue },
+ 
+                 .flash_enabled = state_io.flash_enabled,
++                .flash_single = state_io.flash_single,
++                .flash_led_count = state_io.flash_led_count,
++                .torch_supported = state_io.torch_supported,
++                .torch_enabled = state_io.torch_enabled,
+         };
+ 
+         mp_process_pipeline_update_state(&new_state);
+@@ -635,10 +639,13 @@ init_controls()
+ static void
+ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
+ {
+-        if (state_io.camera != new_state->camera) {
++        bool camera_changed = state_io.camera != new_state->camera;
++        if (camera_changed) {
+                 if (state_io.camera != NULL) {
+                         mp_process_pipeline_sync();
+                         mp_camera_stop_capture(mpcamera);
++                        libmegapixels_torch_set(state_io.camera, 0);
++                        libmegapixels_flash_off(state_io.camera);
+                         libmegapixels_close(state_io.camera);
+                 }
+ 
+@@ -707,6 +714,19 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
+                                 pipeline, mpcamera, on_frame, NULL);
+ 
+                         init_controls();
++                        state_io.torch_supported =
++                                libmegapixels_torch_supported(state_io.camera) != 0;
++                        state_io.torch_enabled = false;
++                        state_io.flash_led_count =
++                                libmegapixels_flash_led_count(state_io.camera);
++                        state_io.flash_single = false;
++                        libmegapixels_flash_set_mode(state_io.camera,
++                                                     LIBMEGAPIXELS_FLASH_MODE_ALL);
++                } else {
++                        state_io.torch_supported = false;
++                        state_io.torch_enabled = false;
++                        state_io.flash_led_count = 0;
++                        state_io.flash_single = false;
+                 }
+         }
+         state_io.configuration = new_state->configuration;
+@@ -739,6 +759,26 @@ update_state(MPPipeline *pipeline, const mp_state_io *new_state)
+                 state_io.focus.manual_req = new_state->focus.manual_req;
+ 
+                 state_io.flash_enabled = new_state->flash_enabled;
++                if (!camera_changed) {
++                        if (state_io.torch_supported &&
++                            state_io.torch_enabled != new_state->torch_enabled) {
++                                if (libmegapixels_torch_set(
++                                            state_io.camera,
++                                            new_state->torch_enabled) == 0) {
++                                        state_io.torch_enabled =
++                                                new_state->torch_enabled;
++                                }
++                        }
++                        if (state_io.flash_led_count > 1 &&
++                            state_io.flash_single != new_state->flash_single) {
++                                state_io.flash_single = new_state->flash_single;
++                                libmegapixels_flash_set_mode(
++                                        state_io.camera,
++                                        state_io.flash_single ?
++                                                LIBMEGAPIXELS_FLASH_MODE_SINGLE :
++                                                LIBMEGAPIXELS_FLASH_MODE_ALL);
++                        }
++                }
+ 
+                 state_io.stats.exposure = new_state->stats.exposure;
+                 state_io.stats.temp = new_state->stats.temp;
+diff --git a/src/main.c b/src/main.c
+index 5cc4091..98ef194 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -75,6 +75,8 @@ GtkWidget *iso_button;
+ GtkWidget *shutter_button;
+ GtkWidget *focus_button;
+ GtkWidget *flash_button;
++GtkWidget *flash_mode_button;
++GtkWidget *torch_button;
+ GtkWidget *status_button;
+ 
+ static LfbEvent *capture_event;
+@@ -167,6 +169,10 @@ update_io_pipeline()
+                 .stats.focus = state.stats.focus,
+ 
+                 .flash_enabled = state.flash_enabled,
++                .flash_single = state.flash_single,
++                .flash_led_count = state.flash_led_count,
++                .torch_supported = state.torch_supported,
++                .torch_enabled = state.torch_enabled,
+         };
+         mp_io_pipeline_update_state(&new_state);
+ }
+@@ -240,6 +246,11 @@ update_state(const mp_state_main *new_state)
+         state.stats.tint = new_state->stats.tint;
+         state.stats.focus = new_state->stats.focus;
+ 
++        state.flash_single = new_state->flash_single;
++        state.flash_led_count = new_state->flash_led_count;
++        state.torch_supported = new_state->torch_supported;
++        state.torch_enabled = new_state->torch_enabled;
++
+         // Make the right settings available for the camera
+         gtk_widget_set_visible(iso_button, state.gain.control.id != 0);
+         gtk_widget_set_visible(shutter_button, state.exposure.control.id != 0);
+@@ -247,6 +258,32 @@ update_state(const mp_state_main *new_state)
+         // Even if there's no flash led/v4l, it'll just default to using the screen
+         // as flash, so always enable this button
+         gtk_widget_set_visible(flash_button, true);
++        gtk_widget_set_visible(flash_mode_button, state.flash_led_count > 1);
++        if (state.flash_led_count > 1) {
++                gtk_button_set_label(GTK_BUTTON(flash_mode_button),
++                                     state.flash_single ? "1x" : "2x");
++                gtk_widget_set_tooltip_text(
++                        flash_mode_button,
++                        state.flash_single ? "Flash LEDs: Single" :
++                                             "Flash LEDs: Dual");
++                if (state.flash_single) {
++                        gtk_widget_remove_css_class(flash_mode_button,
++                                                    "dual-flash-on");
++                        gtk_widget_add_css_class(flash_mode_button, "flat");
++                } else {
++                        gtk_widget_remove_css_class(flash_mode_button, "flat");
++                        gtk_widget_add_css_class(flash_mode_button,
++                                                 "dual-flash-on");
++                }
++        }
++        gtk_widget_set_visible(torch_button, state.torch_supported);
++        if (state.torch_enabled) {
++                gtk_widget_remove_css_class(torch_button, "flat");
++                gtk_widget_add_css_class(torch_button, "torch-on");
++        } else {
++                gtk_widget_remove_css_class(torch_button, "torch-on");
++                gtk_widget_add_css_class(torch_button, "flat");
++        }
+         gtk_widget_set_visible(status_button, true);
+ 
+         return false;
+@@ -1040,6 +1077,24 @@ flash_button_clicked(GtkWidget *button, gpointer user_data)
+         gtk_button_set_icon_name(GTK_BUTTON(button), icon_name);
+ }
+ 
++static void
++run_torch_action(GSimpleAction *action, GVariant *param, gpointer user_data)
++{
++        if (!state.torch_supported)
++                return;
++        state.torch_enabled = !state.torch_enabled;
++        update_io_pipeline();
++}
++
++static void
++run_flash_mode_action(GSimpleAction *action, GVariant *param, gpointer user_data)
++{
++        if (state.flash_led_count <= 1)
++                return;
++        state.flash_single = !state.flash_single;
++        update_io_pipeline();
++}
++
+ void
+ notify_movie_record_ready(void)
+ {
+@@ -1429,6 +1484,10 @@ activate(GtkApplication *app, gpointer data)
+                 GTK_WIDGET(gtk_builder_get_object(builder, "focus-controls-button"));
+         flash_button =
+                 GTK_WIDGET(gtk_builder_get_object(builder, "flash-controls-button"));
++        flash_mode_button =
++                GTK_WIDGET(gtk_builder_get_object(builder, "flash-mode-button"));
++        torch_button =
++                GTK_WIDGET(gtk_builder_get_object(builder, "torch-controls-button"));
+         status_button =
+                 GTK_WIDGET(gtk_builder_get_object(builder, "status-button"));
+         GtkWidget *setting_dng_button =
+@@ -1484,6 +1543,8 @@ activate(GtkApplication *app, gpointer data)
+         create_simple_action(app, "open-photos", G_CALLBACK(run_open_photos_action));
+         create_simple_action(app, "about", G_CALLBACK(run_about_action));
+         create_simple_action(app, "quit", G_CALLBACK(run_quit_action));
++        create_simple_action(app, "torch", G_CALLBACK(run_torch_action));
++        create_simple_action(app, "flash-mode", G_CALLBACK(run_flash_mode_action));
+ 
+         // Setup shortcuts
+         const char *capture_accels[] = {
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+index 3828dde..9e1a36c 100644
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -1600,6 +1600,10 @@ update_state(MPPipeline *pipeline, const mp_state_proc *new_state)
+         state_proc.balance[2] = new_state->balance[2];
+ 
+         state_proc.flash_enabled = new_state->flash_enabled;
++        state_proc.flash_single = new_state->flash_single;
++        state_proc.flash_led_count = new_state->flash_led_count;
++        state_proc.torch_supported = new_state->torch_supported;
++        state_proc.torch_enabled = new_state->torch_enabled;
+ 
+         if (camera_changed) {
+                 char cf[PATH_MAX];
+@@ -1671,6 +1675,10 @@ update_state(MPPipeline *pipeline, const mp_state_proc *new_state)
+                 .stats.focus = state_proc.stats.focus,
+ 
+                 .flash_enabled = state_proc.flash_enabled,
++                .flash_single = state_proc.flash_single,
++                .flash_led_count = state_proc.flash_led_count,
++                .torch_supported = state_proc.torch_supported,
++                .torch_enabled = state_proc.torch_enabled,
+         };
+         mp_main_update_state(&new_main);
+ }
+diff --git a/src/state.h b/src/state.h
+index 8cb79a3..2350096 100644
+--- a/src/state.h
++++ b/src/state.h
+@@ -36,6 +36,10 @@ typedef struct state_main {
+ 
+         // Control state
+         bool flash_enabled;
++        bool flash_single;
++        int flash_led_count;
++        bool torch_supported;
++        bool torch_enabled;
+         controlstate gain;
+         controlstate dgain;
+         controlstate exposure;
+@@ -67,6 +71,10 @@ typedef struct state_io {
+         bool can_af_trigger;
+         bool trigger_af;
+         bool flash_enabled;
++        bool flash_single;
++        int flash_led_count;
++        bool torch_supported;
++        bool torch_enabled;
+ 
+         // State passed through to the process pipeline
+         int preview_width;
+@@ -121,6 +129,10 @@ typedef struct state_proc {
+         int mode_focus;
+ 
+         bool flash_enabled;
++        bool flash_single;
++        int flash_led_count;
++        bool torch_supported;
++        bool torch_enabled;
+ 
+         bool has_auto_focus_start;
+ } mp_state_proc;
+-- 
+2.53.0
+
