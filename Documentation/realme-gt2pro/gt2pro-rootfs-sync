@@ -422,6 +422,17 @@ ExecStart=/usr/local/bin/gt2pro-deck-start
 WantedBy=graphical.target
 EOF
 	chmod 0644 "${ROOT}/etc/systemd/system/gt2pro-deck.service"
+	install -d -m 0755 "${ROOT}/home/user/.config/systemd/user/deck.service.d"
+	if awk -F: '$3==1000{found=1} END{exit !found}' "${ROOT}/etc/passwd" 2>/dev/null; then
+		chown --reference="${ROOT}/home/user" "${ROOT}/home/user/.config" 			"${ROOT}/home/user/.config/systemd" "${ROOT}/home/user/.config/systemd/user" 			"${ROOT}/home/user/.config/systemd/user/deck.service.d" 2>/dev/null || true
+	fi
+	cat > "${ROOT}/home/user/.config/systemd/user/deck.service.d/10-start-unlocked.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/libexec/deck --unlocked
+EOF
+	chmod 0644 "${ROOT}/home/user/.config/systemd/user/deck.service.d/10-start-unlocked.conf"
+
 	if [ -f "${ROOT}/usr/lib/systemd/system/deck.service" ] && [ -x "${ROOT}/usr/bin/gnome-session" ] && awk -F: '$3==1000{found=1} END{exit !found}' "${ROOT}/etc/passwd" 2>/dev/null; then
 		install -d -m 0755 "${ROOT}/etc/systemd/system/deck.service.d"
 		cat > "${ROOT}/etc/systemd/system/deck.service.d/10-gt2pro-deps.conf" <<'EOF'

@@ -153,6 +153,8 @@ def upsert_kv(lines_in, section, key, val):
 lines = upsert_kv(lines, "org.gnome.desktop.screensaver:Phosh", "lock-enabled", "false")
 lines = upsert_kv(lines, "org.gnome.desktop.session:Phosh", "idle-delay", "300")
 lines = upsert_kv(lines, "mobi.phosh.shell.lockscreen:Phosh", "require-unlock", "false")
+lines = upsert_kv(lines, "org.gnome.settings-daemon.plugins.power:Phosh", "sleep-inactive-ac-type", "'nothing'")
+lines = upsert_kv(lines, "org.gnome.settings-daemon.plugins.power:Phosh", "sleep-inactive-battery-type", "'nothing'")
 open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PY
 			sudo chmod 0644 "${mnt}/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override"
@@ -169,6 +171,10 @@ lock-enabled=false
 
 [org.gnome.desktop.session]
 idle-delay=300
+
+[org.gnome.settings-daemon.plugins.power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
 
 [org.gnome.desktop.session:Phosh]
 idle-delay=300
@@ -257,6 +263,8 @@ if old in s and new not in s:
 lock_block = """if command -v gsettings >/dev/null 2>&1; then
     gsettings set org.gnome.desktop.screensaver lock-enabled false 2>/dev/null || true
     gsettings set org.gnome.desktop.session idle-delay 300 2>/dev/null || true
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-ac-type 'nothing' 2>/dev/null || true
+    gsettings set org.gnome.settings-daemon.plugins.power sleep-inactive-battery-type 'nothing' 2>/dev/null || true
     gsettings set mobi.phosh.shell.lockscreen require-unlock false 2>/dev/null || true
 fi
 if [ -x /usr/libexec/deck ]; then"""
