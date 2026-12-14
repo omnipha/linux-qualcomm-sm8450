@@ -52,7 +52,7 @@ Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g152c42579f3e` 
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | ADSP/CDSP FastRPC, `WCD938x` + dual `tfa9874` stereo speakers, PipeWire/UCM2, `snd_pcm_drain()` fixed  | |
-| 🟡 | Camera, rear main (`imx766`) | `4096x3072` stream, DNG+JPEG, `ak7377` AF `0..4095` (#108), `white:flash` capture strobe + wrapper `>2 s` reset; `.dcp`, single-LED flash, and no torch open (#107) | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
+| 🟡 | Camera, rear main (`imx766`) | `4096x3072` stream, DNG+JPEG, `ak7377` AF `0..4095` (#108), `white:flash` synchronized flash + wrapper `>2 s` reset; `.dcp`, single-LED flash, and no torch open (#107) | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
 | 🟡 | Camera, ultrawide (`s5kjn1`) | `4080x3072` stream, switch, DNG+JPEG; color `.dcp` open (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
 | 🟡 | Camera, front (`imx615`) | `3280x2464` preview + native `6560x4928` capture via stride fix, DNG+JPEG; color `.dcp` open (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
 | 🟡 | Camera, macro (`gc02m1`) | `1600x1200` `Y10P` stream, DNG+JPEG; stock metadata Bayer `RGGB`, physical CFA unmeasured (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
