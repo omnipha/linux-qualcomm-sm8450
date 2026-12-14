@@ -82,7 +82,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,sm8450.conf"
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,waipio-mtp.conf"
 	fi
-	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix; do
+	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix; do
 		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
 	done
 	cc_bin=""
@@ -97,7 +97,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	fi
 	if [ -n "${cc_bin}" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
-		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix; do
+		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix; do
 			if [ -f "${ROOT}/usr/local/src/${preload_name}.c" ]; then
 				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
 					"${ROOT}/usr/local/src/${preload_name}.c" \
@@ -233,7 +233,7 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
-for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix; do
+for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix; do
 	if [ -f "/usr/local/src/${preload_name}.c" ] && [ ! -f "/usr/local/lib/${preload_name}.so" ]; then
 		mkdir -p /usr/local/lib
 		for cc_bin in gcc clang; do
@@ -659,16 +659,22 @@ if [ -d "${ROOT}/etc/systemd" ]; then
 fi
 
 # Install PATH-preceding megapixels wrapper (#107) to preload the ordered
-# GL/pipeline teardown helper without touching the Debian /usr/bin/megapixels binary.
-if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || [ -x "${ROOT}/usr/bin/megapixels" ]; then
+# GL/pipeline teardown and CAMSS stride/DNG helpers without touching the Debian
+# /usr/bin/megapixels binary.
+if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || \
+	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-stride-fix.c" ] || \
+	[ -x "${ROOT}/usr/bin/megapixels" ]; then
 	install -d -m 0755 "${ROOT}/usr/local/bin"
 	cat > "${ROOT}/usr/local/bin/megapixels" <<'EOF'
 #!/bin/sh
 set -eu
-fix="/usr/local/lib/gt2pro-megapixels-quit-fix.so"
-if [ -r "${fix}" ]; then
-	export LD_PRELOAD="${fix}${LD_PRELOAD:+:${LD_PRELOAD}}"
-fi
+for fix in \
+	/usr/local/lib/gt2pro-megapixels-quit-fix.so \
+	/usr/local/lib/gt2pro-megapixels-stride-fix.so; do
+	if [ -r "${fix}" ]; then
+		export LD_PRELOAD="${fix}${LD_PRELOAD:+:${LD_PRELOAD}}"
+	fi
+done
 exec /usr/bin/megapixels "$@"
 EOF
 	chmod 0755 "${ROOT}/usr/local/bin/megapixels"
