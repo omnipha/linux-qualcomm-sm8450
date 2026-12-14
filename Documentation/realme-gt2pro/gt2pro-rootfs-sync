@@ -660,7 +660,8 @@ fi
 
 # Install PATH-preceding megapixels wrapper (#107) to preload the ordered
 # GL/pipeline teardown, CAMSS stride/DNG, and monochrome Y10P helpers without
-# touching the Debian /usr/bin/megapixels binary.
+# touching the Debian /usr/bin/megapixels binary, and guard white:flash/flash_strobe
+# against libmegapixels_flash_off() no-op leaving flash_strobe=1 > 2 s.
 if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-stride-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-mono-fix.c" ] || \
@@ -677,7 +678,69 @@ for fix in \
 		export LD_PRELOAD="${fix}${LD_PRELOAD:+:${LD_PRELOAD}}"
 	fi
 done
-exec /usr/bin/megapixels "$@"
+
+strobe="/sys/class/leds/white:flash/flash_strobe"
+watcher_pid=""
+mp_pid=""
+
+reset_strobe() {
+	if [ -r "${strobe}" ] && [ -w "${strobe}" ]; then
+		read -r val < "${strobe}" 2>/dev/null || val="0"
+		if [ "${val}" = "1" ]; then
+			printf '0\n' > "${strobe}" 2>/dev/null || true
+		fi
+	fi
+}
+
+cleanup() {
+	if [ -n "${watcher_pid}" ]; then
+		kill "${watcher_pid}" 2>/dev/null || true
+		wait "${watcher_pid}" 2>/dev/null || true
+		watcher_pid=""
+	fi
+	reset_strobe
+}
+
+on_sig() {
+	if [ -n "${mp_pid}" ]; then
+		kill -TERM "${mp_pid}" 2>/dev/null || true
+	fi
+}
+
+trap on_sig INT TERM
+trap cleanup EXIT
+
+if [ -r "${strobe}" ]; then
+	parent_pid="$$"
+	(
+		ticks=0
+		while kill -0 "${parent_pid}" 2>/dev/null; do
+			if [ -w "${strobe}" ]; then
+				read -r val < "${strobe}" 2>/dev/null || val="0"
+				if [ "${val}" = "1" ]; then
+					ticks=$((ticks + 1))
+					if [ "${ticks}" -gt 10 ]; then
+						printf '0\n' > "${strobe}" 2>/dev/null || true
+						ticks=0
+					fi
+				else
+					ticks=0
+				fi
+			else
+				ticks=0
+			fi
+			sleep 0.2
+		done
+		reset_strobe
+	) >/dev/null 2>&1 &
+	watcher_pid=$!
+fi
+
+/usr/bin/megapixels "$@" &
+mp_pid=$!
+rc=0
+wait "${mp_pid}" || rc=$?
+exit "${rc}"
 EOF
 	chmod 0755 "${ROOT}/usr/local/bin/megapixels"
 fi
