@@ -52,10 +52,11 @@ Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g152c42579f3e` 
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Audio | ADSP/CDSP FastRPC, `WCD938x` + dual `tfa9874` stereo speakers, PipeWire/UCM2, `snd_pcm_drain()` fixed  | |
-| 🟡 | Camera, rear main (`imx766`) | `4096x3072` stream, DNG+JPEG, `ak7377` AF `0..4095` (#108), `white:flash` synchronized strobe with deterministic `libmegapixels_flash_off` reset (`0` faults) + app torch toggle (`brightness=255`, `app.torch`); `.dcp` and dual-LED flash open (#107) | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
-| 🟡 | Camera, ultrawide (`s5kjn1`) | `4080x3072` stream, switch, DNG+JPEG; color `.dcp` open (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
-| 🟡 | Camera, front (`imx615`) | `3280x2464` preview + native `6560x4928` capture via stride fix, DNG+JPEG; color `.dcp` open (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
+| 🟡 | Camera, rear main (`imx766`) | `4096x3072` stream, DNG+JPEG, `ak7377` AF `0..4095` (#108), dual (`2x` `white:flash`+`amber:flash`) & `1x` strobe with `libmegapixels_flash_off` reset (`0` faults), torch (`brightness=255`, restored post-strobe), `.dcp` lookup fixed; real `.dcp` (#115) & owner/cold-boot check (#107) open | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107), [#115](https://github.com/omnipha/linux-qualcomm-sm8450/issues/115) |
+| 🟡 | Camera, ultrawide (`s5kjn1`) | `4080x3072` stream, switch, DNG+JPEG; `.dcp` lookup fixed, real color `.dcp` open (#115)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107), [#115](https://github.com/omnipha/linux-qualcomm-sm8450/issues/115) |
+| 🟡 | Camera, front (`imx615`) | `3280x2464` preview + native `6560x4928` capture via stride fix, DNG+JPEG (`1920x1080` `pRAA` raw stream verified); `.dcp` lookup fixed, real color `.dcp` open (#115)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107), [#115](https://github.com/omnipha/linux-qualcomm-sm8450/issues/115) |
 | 🟡 | Camera, macro (`gc02m1`) | `1600x1200` `Y10P` stream, DNG+JPEG; stock metadata Bayer `RGGB`, physical CFA unmeasured (#107)  | [#107](https://github.com/omnipha/linux-qualcomm-sm8450/issues/107) |
+| 🟡 | Camera userspace packaging | 5 `LD_PRELOAD` fixes for `megapixels` / `libmegapixels1` / `libdng1`; upstream integration open (#116)  | [#116](https://github.com/omnipha/linux-qualcomm-sm8450/issues/116) |
 | 🔴 | Camera stabilization | `BU63169` firmware/API blocked (#53); gyro EIS clock lock + prototype only, motion video unmeasured (#109)  | [#53](https://github.com/omnipha/linux-qualcomm-sm8450/issues/53), [#109](https://github.com/omnipha/linux-qualcomm-sm8450/issues/109) |
 | ✅ | Accelerometer, orientation | SLPI accel stream, axis correction, auto-rotate verified (#102, #104)  | |
 | ✅ | Gyroscope | BMI26X stream `25.09 Hz`, frame clock lock measured (#109)  | |
