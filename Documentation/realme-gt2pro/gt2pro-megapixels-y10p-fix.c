@@ -1,33 +1,32 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
- * Runtime LD_PRELOAD monochrome Y10P support for megapixels 2.1.0-1 +
+ * Runtime LD_PRELOAD Bayer Y10P support for megapixels 2.1.0-1 +
  * libmegapixels1 0.2.3-1+b1 + libdng1 0.2.2-1 on realme GT 2 Pro (SM8450,
  * gc02m1 10-0037 rear macro, #107):
  *
+ * Without kernel/DT changes, gc02m1 10-0037 exports MEDIA_BUS_FMT_Y10_1X10
+ * (V4L2_PIX_FMT_Y10P), even though the RMX3300 sensor has a physical Bayer CFA
+ * outputting RGGB (R=(0,0), Gr=(0,1), Gb=(1,0), B=(1,1)) with GC02M1_FLIP=0x83:
+ *
  * 1. libmegapixels1 0.2.3-1+b1 lacks V4L2_PIX_FMT_Y10P / MEDIA_BUS_FMT_Y10_1X10
  *    in its format table (mode_lut[0..24]). Expose synthetic format index 25
- *    ("Y10P", 10 bpp packed, CFA=NONE) for config loading, mode selection,
- *    byte/padding sizing, and mode_snprintf() without out-of-bounds table
- *    reads.
- * 2. megapixels 2.1.0-1 (gles2_debayer_new + zbar_pipeline) only switches on
- *    Bayer 8/10/10P/12 and YUV fourccs. When called directly from the
- *    megapixels executable for Y10P, present V4L2_PIX_FMT_SRGGB10P so GLES2
- *    selects SHADER_DEBAYER_PACKED + TEXTURE_BAYER + PRECISION_HIGH (and zbar
- *    decodes 10-bit packed luminance), while splicing a monochrome FMT_Y10P
- *    branch into debayer_packed.frag via g_resources_lookup_data().
- * 3. libdng1 0.2.2-1 lacks V4L2_PIX_FMT_Y10P and hardcodes PHOTOMETRIC_CFA
- *    (32803) + CFARepeatPatternDim + CFAPattern. Map Y10P to 10-bit repacking
- *    (same MIPI RAW10 4-pixel/5-byte packing) and rewrite the Raw SubIFD tags
- *    to PHOTOMETRIC_LINEARRAW (34892) without CFA tags for valid monochrome DNG.
+ *    ("Y10P", 10 bpp packed, CFA="RGGB", pattern {0, 1, 1, 2}) for config
+ *    loading, mode selection, byte/padding sizing, and mode_snprintf() without
+ *    out-of-bounds table reads.
+ * 2. Keep V4L2_PIX_FMT_Y10P + MEDIA_BUS_FMT_Y10_1X10 when called from
+ *    libmegapixels1 so CAMSS media-ctl/VIDIOC_S_FMT validation succeeds, while
+ *    returning V4L2_PIX_FMT_SRGGB10P ('pRAA') when called directly from the
+ *    megapixels executable so GLES2 debayer_packed.frag (CFA_RGGB), zbar, and
+ *    libdng1 treat the 10-bit packed stream as Bayer RGGB.
+ * 3. Map V4L2_PIX_FMT_Y10P -> V4L2_PIX_FMT_SRGGB10P in
+ *    libdng_set_mode_from_pixfmt() as a fallback if Y10P is ever passed
+ *    directly, so libdng1 writes PHOTOMETRIC_CFA + CFAPattern={0,1,1,2}.
  */
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <stdarg.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
@@ -38,12 +37,6 @@
 #define PIXFMT_Y10P      V4L2_FOURCC_DEF('Y', '1', '0', 'P')
 #define PIXFMT_SRGGB10P  V4L2_FOURCC_DEF('p', 'R', 'A', 'A')
 #define MBUS_Y10_1X10    0x200aU
-
-#define TIFF_TAG_PHOTOMETRIC        262U
-#define DNG_TAG_CFAREPEATPATTERNDIM 33421U
-#define DNG_TAG_CFAPATTERN          33422U
-#define TIFF_PHOTOMETRIC_CFA        32803U
-#define TIFF_PHOTOMETRIC_LINEARRAW  34892U
 
 #define SYNTHETIC_Y10P_INDEX 25
 
@@ -65,24 +58,10 @@ typedef uint32_t (*w2b_fn)(int index, uint32_t width);
 typedef uint32_t (*w2p_fn)(int index, uint32_t width);
 typedef int (*mode_snprintf_fn)(char *buf, size_t maxlen, const void *mode);
 
-typedef void *(*g_resources_lookup_data_fn)(const char *path, int flags, void **error);
-typedef void *(*g_bytes_new_take_fn)(void *data, size_t size);
-typedef const void *(*g_bytes_get_data_fn)(void *bytes, size_t *size);
-typedef void (*g_bytes_unref_fn)(void *bytes);
-
 typedef int (*dng_mode_from_pixfmt_fn)(uint32_t pixfmt);
 typedef int (*libdng_set_mode_from_pixfmt_fn)(void *dng, uint32_t pixfmt);
-typedef void (*libdng_free_fn)(void *dng);
-typedef int (*libdng_write_with_thumb_fn)(void *dng, const char *path,
-					 unsigned int w, unsigned int h,
-					 const uint8_t *data, size_t len,
-					 unsigned int tw, unsigned int th,
-					 const uint8_t *thumb, size_t tlen);
-typedef int (*tiff_set_field_fn)(void *tif, uint32_t tag, ...);
-typedef int (*tiff_vset_field_fn)(void *tif, uint32_t tag, va_list ap);
 
-static __thread void *tls_mono_dng;
-static __thread int tls_writing_mono;
+static const char y10p_rggb_pattern[4] = { 0, 1, 1, 2 };
 
 static int is_megapixels(void)
 {
@@ -243,7 +222,7 @@ const char *libmegapixels_format_cfa(int index)
 		real_fn = (fmt_cfa_fn)dlsym(RTLD_NEXT, "libmegapixels_format_cfa");
 
 	if (is_megapixels() && index == y10p_index())
-		return "NONE";
+		return "RGGB";
 	return real_fn ? real_fn(index) : NULL;
 }
 
@@ -254,8 +233,8 @@ const char *libmegapixels_format_cfa_pattern(int index)
 	if (!real_fn)
 		real_fn = (fmt_cfa_fn)dlsym(RTLD_NEXT, "libmegapixels_format_cfa_pattern");
 
-	if (is_synthetic_y10p(index))
-		return NULL;
+	if (is_megapixels() && index == y10p_index())
+		return y10p_rggb_pattern;
 	return real_fn ? real_fn(index) : NULL;
 }
 
@@ -313,93 +292,6 @@ int mode_snprintf(char *buf, size_t maxlen, const void *mode_ptr)
 	return real_fn ? real_fn(buf, maxlen, mode_ptr) : 0;
 }
 
-void *g_resources_lookup_data(const char *path, int flags, void **error)
-{
-	static g_resources_lookup_data_fn real_fn;
-	static g_bytes_get_data_fn p_get_data;
-	static g_bytes_new_take_fn p_new_take;
-	static g_bytes_unref_fn p_unref;
-	void *bytes;
-
-	if (!real_fn)
-		real_fn = (g_resources_lookup_data_fn)dlsym(RTLD_NEXT, "g_resources_lookup_data");
-	if (!p_get_data)
-		p_get_data = (g_bytes_get_data_fn)dlsym(RTLD_NEXT, "g_bytes_get_data");
-	if (!p_new_take)
-		p_new_take = (g_bytes_new_take_fn)dlsym(RTLD_NEXT, "g_bytes_new_take");
-	if (!p_unref)
-		p_unref = (g_bytes_unref_fn)dlsym(RTLD_NEXT, "g_bytes_unref");
-
-	bytes = real_fn ? real_fn(path, flags, error) : NULL;
-	if (!bytes || !is_megapixels() || !path ||
-	    strcmp(path, "/org/postmarketos/Megapixels/debayer_packed.frag") != 0 ||
-	    !p_get_data || !p_new_take || !p_unref) {
-		return bytes;
-	}
-
-	size_t orig_len = 0;
-	const char *orig = (const char *)p_get_data(bytes, &orig_len);
-	if (!orig || orig_len == 0)
-		return bytes;
-
-	char *src = (char *)malloc(orig_len + 1);
-	if (!src)
-		return bytes;
-	memcpy(src, orig, orig_len);
-	src[orig_len] = '\0';
-
-	if (strstr(src, "FMT_Y10P")) {
-		free(src);
-		return bytes;
-	}
-
-	const char *cfa_anchor = "#if defined(CFA_BGGR)";
-	const char *end_anchor = "gl_FragColor = vec4(gamma_color, 1);";
-	char *p_cfa = strstr(src, cfa_anchor);
-	char *p_end = p_cfa ? strstr(p_cfa, end_anchor) : NULL;
-	if (!p_cfa || !p_end) {
-		free(src);
-		return bytes;
-	}
-	p_end += strlen(end_anchor);
-
-	static const char mono_head[] =
-		"#if defined(FMT_Y10P)\n"
-		"    float lum = max(0.0, (samples.x + samples.y + samples.z + samples.w) * 0.25 - blacklevel);\n"
-		"    float gamma_y = lum > 0.0 ? pow(lum, inv_gamma) : 0.0;\n"
-		"    gl_FragColor = vec4(vec3(gamma_y), 1);\n"
-		"#else\n";
-	static const char mono_tail[] = "\n#endif\n";
-
-	size_t head_len = (size_t)(p_cfa - src);
-	size_t mid_len = (size_t)(p_end - p_cfa);
-	size_t tail_len = strlen(p_end);
-	size_t total = head_len + sizeof(mono_head) - 1 + mid_len + sizeof(mono_tail) - 1 + tail_len;
-
-	char *patched = (char *)malloc(total + 1);
-	if (!patched) {
-		free(src);
-		return bytes;
-	}
-
-	char *out = patched;
-	memcpy(out, src, head_len);
-	out += head_len;
-	memcpy(out, mono_head, sizeof(mono_head) - 1);
-	out += sizeof(mono_head) - 1;
-	memcpy(out, p_cfa, mid_len);
-	out += mid_len;
-	memcpy(out, mono_tail, sizeof(mono_tail) - 1);
-	out += sizeof(mono_tail) - 1;
-	memcpy(out, p_end, tail_len);
-	out += tail_len;
-	*out = '\0';
-
-	free(src);
-	p_unref(bytes);
-	return p_new_take(patched, total);
-}
-
 int libdng_set_mode_from_pixfmt(void *dng, uint32_t pixfmt)
 {
 	static libdng_set_mode_from_pixfmt_fn real_fn;
@@ -411,103 +303,10 @@ int libdng_set_mode_from_pixfmt(void *dng, uint32_t pixfmt)
 		p_mode_from_pixfmt = (dng_mode_from_pixfmt_fn)dlsym(RTLD_NEXT, "dng_mode_from_pixfmt");
 
 	if (is_megapixels() && pixfmt == PIXFMT_Y10P) {
-		if (p_mode_from_pixfmt && p_mode_from_pixfmt(PIXFMT_Y10P) > 0) {
-			if (tls_mono_dng == dng)
-				tls_mono_dng = NULL;
+		if (p_mode_from_pixfmt && p_mode_from_pixfmt(PIXFMT_Y10P) > 0)
 			return real_fn ? real_fn(dng, PIXFMT_Y10P) : 0;
-		}
-		if (real_fn && real_fn(dng, PIXFMT_SRGGB10P)) {
-			tls_mono_dng = dng;
-			return 1;
-		}
-		return 0;
+		return real_fn ? real_fn(dng, PIXFMT_SRGGB10P) : 0;
 	}
 
-	if (tls_mono_dng == dng)
-		tls_mono_dng = NULL;
 	return real_fn ? real_fn(dng, pixfmt) : 0;
-}
-
-void libdng_free(void *dng)
-{
-	static libdng_free_fn real_fn;
-
-	if (!real_fn)
-		real_fn = (libdng_free_fn)dlsym(RTLD_NEXT, "libdng_free");
-
-	if (tls_mono_dng == dng)
-		tls_mono_dng = NULL;
-	if (real_fn)
-		real_fn(dng);
-}
-
-int libdng_write_with_thumbnail(void *dng, const char *path,
-				unsigned int width, unsigned int height,
-				const uint8_t *data, size_t length,
-				unsigned int thumb_width, unsigned int thumb_height,
-				const uint8_t *thumb, size_t thumb_length)
-{
-	static libdng_write_with_thumb_fn real_fn;
-	int prev_mono;
-	int rc;
-
-	if (!real_fn)
-		real_fn = (libdng_write_with_thumb_fn)dlsym(RTLD_NEXT, "libdng_write_with_thumbnail");
-	if (!real_fn)
-		return 0;
-
-	prev_mono = tls_writing_mono;
-	if (is_megapixels() && dng && dng == tls_mono_dng)
-		tls_writing_mono = 1;
-
-	rc = real_fn(dng, path, width, height, data, length,
-		     thumb_width, thumb_height, thumb, thumb_length);
-	tls_writing_mono = prev_mono;
-	return rc;
-}
-
-int TIFFSetField(void *tif, uint32_t tag, ...)
-{
-	static tiff_set_field_fn real_set;
-	static tiff_vset_field_fn real_vset;
-	va_list ap;
-	int rc;
-
-	if (!real_set) {
-		real_set = (tiff_set_field_fn)dlsym(RTLD_NEXT, "TIFFSetField");
-		if (!real_set) {
-			void *h = dlopen("libtiff.so.6", RTLD_LAZY | RTLD_NOLOAD);
-			if (h)
-				real_set = (tiff_set_field_fn)dlsym(h, "TIFFSetField");
-		}
-	}
-	if (!real_vset) {
-		real_vset = (tiff_vset_field_fn)dlsym(RTLD_NEXT, "TIFFVSetField");
-		if (!real_vset) {
-			void *h = dlopen("libtiff.so.6", RTLD_LAZY | RTLD_NOLOAD);
-			if (h)
-				real_vset = (tiff_vset_field_fn)dlsym(h, "TIFFVSetField");
-		}
-	}
-	if (!real_set || !real_vset)
-		return 0;
-
-	if (is_megapixels() && tls_writing_mono) {
-		if (tag == DNG_TAG_CFAREPEATPATTERNDIM || tag == DNG_TAG_CFAPATTERN)
-			return 1;
-		if (tag == TIFF_TAG_PHOTOMETRIC) {
-			uint32_t val;
-			va_start(ap, tag);
-			val = va_arg(ap, uint32_t);
-			va_end(ap);
-			if (val == TIFF_PHOTOMETRIC_CFA)
-				val = TIFF_PHOTOMETRIC_LINEARRAW;
-			return real_set(tif, tag, val);
-		}
-	}
-
-	va_start(ap, tag);
-	rc = real_vset(tif, tag, ap);
-	va_end(ap);
-	return rc;
 }
