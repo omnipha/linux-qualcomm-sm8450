@@ -1,0 +1,7 @@
+# Omnipha realme GT 2 Pro (SM8450) rear capture flash sysfs permissions (#107)
+#
+# Allows unprivileged camera users in group `video` to open
+# `<FlashPath>/flash_strobe` O_RDWR for megapixels capture strobe while
+# leaving `brightness` (torch) and `flash_fault` at their kernel defaults.
+
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="white:flash|amber:flash", TEST=="flash_strobe", RUN+="/bin/chgrp video /sys%p/flash_strobe", RUN+="/bin/chmod 0660 /sys%p/flash_strobe"

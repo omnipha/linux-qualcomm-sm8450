@@ -82,6 +82,9 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,sm8450.conf"
 		ln -sf realme,gt2pro.conf "${ROOT}/etc/megapixels/config/qcom,waipio-mtp.conf"
 	fi
+	if [ -f "${SRC}/82-gt2pro-camera-flash.rules" ]; then
+		install_if_present "${SRC}" "82-gt2pro-camera-flash.rules" "${ROOT}/etc/udev/rules.d" 0644
+	fi
 	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix; do
 		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
 	done
