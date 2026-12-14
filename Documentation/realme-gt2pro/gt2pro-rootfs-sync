@@ -85,7 +85,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	if [ -f "${SRC}/82-gt2pro-camera-flash.rules" ]; then
 		install_if_present "${SRC}" "82-gt2pro-camera-flash.rules" "${ROOT}/etc/udev/rules.d" 0644
 	fi
-	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix; do
+	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
 	done
 	cc_bin=""
@@ -100,7 +100,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	fi
 	if [ -n "${cc_bin}" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
-		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix; do
+		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 			if [ -f "${ROOT}/usr/local/src/${preload_name}.c" ]; then
 				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
 					"${ROOT}/usr/local/src/${preload_name}.c" \
@@ -236,7 +236,7 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
-for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix; do
+for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 	if [ -f "/usr/local/src/${preload_name}.c" ] && [ ! -f "/usr/local/lib/${preload_name}.so" ]; then
 		mkdir -p /usr/local/lib
 		for cc_bin in gcc clang; do
@@ -662,19 +662,21 @@ if [ -d "${ROOT}/etc/systemd" ]; then
 fi
 
 # Install PATH-preceding megapixels wrapper (#107) to preload the ordered
-# GL/pipeline teardown, CAMSS stride/DNG, monochrome Y10P, and deterministic
-# flash-off/torch helpers without touching the Debian /usr/bin/megapixels
-# binary, and ensure white:flash brightness/flash_strobe are reset on exit.
+# GL/pipeline teardown, CAMSS stride/DNG, monochrome Y10P, .dcp discovery, and
+# dual-LED flash/torch helpers without touching the Debian /usr/bin/megapixels
+# binary, and ensure white:flash and amber:flash are reset on exit.
 if [ -f "${ROOT}/usr/local/src/gt2pro-megapixels-quit-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-stride-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-mono-fix.c" ] || \
 	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-flash-fix.c" ] || \
+	[ -f "${ROOT}/usr/local/src/gt2pro-megapixels-dcp-fix.c" ] || \
 	[ -x "${ROOT}/usr/bin/megapixels" ]; then
 	install -d -m 0755 "${ROOT}/usr/local/bin"
 	cat > "${ROOT}/usr/local/bin/megapixels" <<'EOF'
 #!/bin/sh
 set -eu
 for fix in \
+	/usr/local/lib/gt2pro-megapixels-dcp-fix.so \
 	/usr/local/lib/gt2pro-megapixels-mono-fix.so \
 	/usr/local/lib/gt2pro-megapixels-stride-fix.so \
 	/usr/local/lib/gt2pro-megapixels-quit-fix.so \
@@ -684,22 +686,23 @@ for fix in \
 	fi
 done
 
-led_dir="/sys/class/leds/white:flash"
 mp_pid=""
 
 reset_led() {
-	if [ -r "${led_dir}/brightness" ] && [ -w "${led_dir}/brightness" ]; then
-		read -r bval < "${led_dir}/brightness" 2>/dev/null || bval="0"
-		if [ "${bval}" != "0" ]; then
-			printf '0\n' > "${led_dir}/brightness" 2>/dev/null || true
+	for led_dir in /sys/class/leds/white:flash /sys/class/leds/amber:flash; do
+		if [ -r "${led_dir}/brightness" ] && [ -w "${led_dir}/brightness" ]; then
+			read -r bval < "${led_dir}/brightness" 2>/dev/null || bval="0"
+			if [ "${bval}" != "0" ]; then
+				printf '0\n' > "${led_dir}/brightness" 2>/dev/null || true
+			fi
 		fi
-	fi
-	if [ -r "${led_dir}/flash_strobe" ] && [ -w "${led_dir}/flash_strobe" ]; then
-		read -r sval < "${led_dir}/flash_strobe" 2>/dev/null || sval="0"
-		if [ "${sval}" = "1" ]; then
-			printf '0\n' > "${led_dir}/flash_strobe" 2>/dev/null || true
+		if [ -r "${led_dir}/flash_strobe" ] && [ -w "${led_dir}/flash_strobe" ]; then
+			read -r sval < "${led_dir}/flash_strobe" 2>/dev/null || sval="0"
+			if [ "${sval}" = "1" ]; then
+				printf '0\n' > "${led_dir}/flash_strobe" 2>/dev/null || true
+			fi
 		fi
-	fi
+	done
 }
 
 on_sig() {
