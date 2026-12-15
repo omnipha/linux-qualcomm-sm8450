@@ -1,0 +1,112 @@
+From 0bf5dba3cd938ae6cf5ec7ca2effd0413b25485b Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 06:34:12 +0000
+Subject: [PATCH] movie: add VP8/VP9/Theora GStreamer fallbacks and fix audio
+ caps
+
+In mpegize.py, pipeline_264enc() checked only Gst.Registry.find_plugin("x264") and otherwise hardcoded "openh264enc bitrate=3145728 ! h264parse", failing with gst_parse_error: no element "openh264enc" when neither plugins-ugly nor plugins-bad (or ffmpeg) is installed.
+
+Check encoder element availability with Gst.ElementFactory.find() and fall back from x264enc -> openh264enc+h264parse -> vp8enc -> vp9enc -> theoraenc. Also fix sa_read() audio caps from U16LE / integer channel-mask=3 to S16LE / (bitmask)0x3 matching movie_audio_rec.c (PA_SAMPLE_S16LE), handle GStreamer bus errors in gst_convert(), create the destination parent directory in movie.sh.in, and propagate mpegize.py exit codes.
+
+For omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ movie.sh.in |  5 +++--
+ mpegize.py  | 27 ++++++++++++++++++++++++---
+ 2 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/movie.sh.in b/movie.sh.in
+index eef2866..3b64ee2 100755
+--- a/movie.sh.in
++++ b/movie.sh.in
+@@ -17,12 +17,13 @@ if [ "-$1" == "-start" ]; then
+         cd $GIGA_DIR/sm || exit 1
+ 	@LIBEXECDIR@/movie_audio_rec $FPS &
+ 	echo $! > $GIGA_DIR/audio.pid
+-	@LIBEXECDIR@/mpegize.py start $GIGA_DIR/ $DEST_NAME $FPS $MODE
++	@LIBEXECDIR@/mpegize.py start $GIGA_DIR/ $DEST_NAME $FPS $MODE || exit $?
+ elif [ "-$1" == "-stop" ]; then
+ 	kill `cat $GIGA_DIR/audio.pid`
+ 	rm $GIGA_DIR/audio.pid
++	mkdir -p "$(dirname "$DEST_NAME")"
+ 	cd $GIGA_DIR
+-	@LIBEXECDIR@/mpegize.py stop $GIGA_DIR/ $DEST_NAME $FPS $MODE
++	@LIBEXECDIR@/mpegize.py stop $GIGA_DIR/ $DEST_NAME $FPS $MODE || exit $?
+ 	echo Message: Rec
+ else
+ 	echo "Unrecognized command"
+diff --git a/mpegize.py b/mpegize.py
+index a9464e5..9088c32 100755
+--- a/mpegize.py
++++ b/mpegize.py
+@@ -24,7 +24,7 @@ def gst_convert(mega_dir, out_file, use_jpeg):
+         with open(name, "rb") as file:
+             rgb_data = file.read(10*1024*1024)
+ 
+-        caps_string = "audio/x-raw,format=U16LE,channels=2,rate=48000,layout=interleaved,channel-mask=3"
++        caps_string = "audio/x-raw,format=S16LE,channels=2,rate=48000,layout=interleaved,channel-mask=(bitmask)0x3"
+         caps = Gst.Caps.from_string(caps_string)
+ 
+         buffer = Gst.Buffer.new_wrapped(rgb_data)
+@@ -264,10 +264,18 @@ def gst_convert(mega_dir, out_file, use_jpeg):
+     audio.start_time = tm
+ 
+     def pipeline_264enc():
+-        if Gst.Registry.get().find_plugin("x264"):
++        if Gst.ElementFactory.find("x264enc"):
+             s = "x264enc bitrate=3072 speed-preset=ultrafast"
+-        else:
++        elif Gst.ElementFactory.find("openh264enc") and Gst.ElementFactory.find("h264parse"):
+             s = "openh264enc bitrate=3145728 ! h264parse"
++        elif Gst.ElementFactory.find("vp8enc"):
++            s = "vp8enc deadline=1 target-bitrate=3145728 threads=4"
++        elif Gst.ElementFactory.find("vp9enc"):
++            s = "vp9enc deadline=1 target-bitrate=3145728 threads=4"
++        elif Gst.ElementFactory.find("theoraenc"):
++            s = "theoraenc"
++        else:
++            raise RuntimeError("No supported GStreamer video encoder found")
+         return s
+ 
+     def pipeline_video():
+@@ -366,16 +374,26 @@ def gst_convert(mega_dir, out_file, use_jpeg):
+     else:
+         pipeline = pipeline_both()
+ 
++    err_seen = [False]
++
+     # Function to handle end of stream
+     def on_eos(bus, message):
+         print("End of stream")
+         pipeline.set_state(Gst.State.NULL)
+         loop.quit()
+ 
++    def on_error(bus, message):
++        err, debug = message.parse_error()
++        print("GStreamer error:", err, debug, file=sys.stderr)
++        err_seen[0] = True
++        pipeline.set_state(Gst.State.NULL)
++        loop.quit()
++
+     # Set up bus to handle messages
+     bus = pipeline.get_bus()
+     bus.add_signal_watch()
+     bus.connect("message::eos", on_eos)
++    bus.connect("message::error", on_error)
+ 
+     # Set the pipeline to the playing state
+     pipeline.set_state(Gst.State.PLAYING)
+@@ -388,6 +406,9 @@ def gst_convert(mega_dir, out_file, use_jpeg):
+         pipeline.set_state(Gst.State.NULL)
+         loop.quit()
+ 
++    if err_seen[0]:
++        raise RuntimeError("GStreamer encoding pipeline failed")
++
+ class Mpegize:
+     base = '/tmp/delme.'
+     fps = 30.5
+-- 
+2.53.0
+
