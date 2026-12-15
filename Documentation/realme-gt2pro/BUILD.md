@@ -59,8 +59,8 @@ make O=out ARCH=arm64 LLVM=1 dtbs
   - `omnipha_sm8450_defconfig` (`CONFIG_CMDLINE`) and [`build-gt2pro.sh`](../../build-gt2pro.sh) (`DEFAULT_CMDLINE`):
     `earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug printk.time=1 clk_ignore_unused pd_ignore_unused nokaslr panic=5 oops=panic`
   - [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) (`DEFAULT_CMDLINE`, used for Debian rootfs / OTA image sets):
-    `earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=http://172.16.42.2:8081/debian-rootfs-ui-arm64.img`
-  - `oops=panic panic=600` converts oopses into panics and holds 600 s before `nvmem_reboot_mode_panic` reboots to bootloader fastboot (`18d1:d00d`); [`gt2pro-kernel-update`](gt2pro-kernel-update) rejects any `boot.img` missing `panic=600` unless `--allow-no-panic-timeout` is passed. `panic_on_no_udc=1` triggers fastboot recovery if `a600000.usb` fails to bind in initramfs, and `root=PARTLABEL=linux rootfstype=ext4 rw rootwait` mounts the Debian UI rootfs.
+    `earlycon=tty0,115200n8 console=ttyGS0 console=ttyMSM0,115200n8 console=tty0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=cold no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=http://172.16.42.2:8081/debian-rootfs-ui-arm64.img`
+  - `oops=panic panic=120 reboot=cold` converts oopses into panics and, when the kernel reaches panic handling, holds 120 s before `nvmem_reboot_mode_panic` reboots to bootloader fastboot (`18d1:d00d`) with normal cold reboot behavior (`reboot=cold`). [`gt2pro-kernel-update`](gt2pro-kernel-update) enforces a single canonical decimal `panic=<1..600>` argument in the `boot.img` v4 header cmdline (failing safe on missing, `0`, out-of-range, malformed, or multiple/conflicting `panic=` arguments unless `--allow-no-panic-timeout` is passed). This guard checks only the `boot.img` header cmdline — it does not inspect `vendor_boot.img`, DT `/chosen/bootargs`, `CONFIG_CMDLINE`, or bootloader-appended parameters (which can appear before or after `boot.img` args in `/proc/cmdline`) — and a bounded `panic=` timeout does not guarantee autonomous hostless rollback (`#87`). `panic_on_no_udc=1` triggers fastboot recovery if `a600000.usb` fails to bind in initramfs, and `root=PARTLABEL=linux rootfstype=ext4 rw rootwait` mounts the Debian UI rootfs.
 
 In `sm8450-realme-gt2pro.dts`:
 
@@ -79,7 +79,7 @@ See [USB-GADGET.md](USB-GADGET.md) for initramfs hook/integration details, `gadg
 
 ### Full Image-Set & OTA Artifact Builder (`scripts/build-gt2pro-set.sh`)
 
-Use [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) for production/OTA builds on `mb009`. It exports the `oops=panic panic=600 panic_on_no_udc=1 root=PARTLABEL=linux` cmdline and invokes [`build-gt2pro.sh`](../../build-gt2pro.sh) with `--sync-defconfig --with-modules --hybrid-dtb`:
+Use [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) for production/OTA builds on `mb009`. It exports the `oops=panic panic=120 reboot=cold panic_on_no_udc=1 root=PARTLABEL=linux` cmdline and invokes [`build-gt2pro.sh`](../../build-gt2pro.sh) with `--sync-defconfig --with-modules --hybrid-dtb`:
 
 ```sh
 ./scripts/build-gt2pro-set.sh
@@ -261,7 +261,7 @@ mkbootimg \
   --header_version 4 \
   --kernel out/arch/arm64/boot/Image \
   --ramdisk initramfs.cpio.lz4 \
-  --cmdline "earlycon=tty0,115200n8 console=tty0 console=ttyMSM0,115200n8 console=ttyGS0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=600 no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait" \
+  --cmdline "earlycon=tty0,115200n8 console=ttyGS0 console=ttyMSM0,115200n8 console=tty0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=cold no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait" \
   --output boot.img
 
 mkbootimg \
@@ -278,7 +278,7 @@ mkbootimg \
   --vendor_boot vendor_boot.img
 ```
 
-If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.lz4`. Keep `cmdline` consistent with your root/initramfs setup (`console=tty0` and `console=ttyGS0` must be preserved so kernel `printk` routes to both the panel framebuffer console and the USB gadget serial console, and `panic_on_no_udc=1 oops=panic panic=600` is required by `gt2pro-kernel-update` unless `--allow-no-panic-timeout` is passed).
+If testing with an empty vendor ramdisk, provide a minimal empty cpio archive as `vendor_ramdisk.cpio.lz4`. Keep `cmdline` consistent with your root/initramfs setup (`console=tty0` and `console=ttyGS0` must be preserved so kernel `printk` routes to both the panel framebuffer console and the USB gadget serial console; a single bounded decimal `panic=<1..600>` value in the `boot.img` v4 header cmdline is required by `gt2pro-kernel-update`, which fails safe on missing, zero, out-of-range, malformed, or multiple/conflicting `panic=` arguments unless `--allow-no-panic-timeout` is passed, though this header check does not inspect `vendor_boot.img`, DT `/chosen/bootargs`, `CONFIG_CMDLINE`, or bootloader arguments).
 
 ## 5. Owner Flash and Verified Recovery Path (Unlocked Bootloader)
 
@@ -317,7 +317,7 @@ Before any write:
    - **If the kernel reaches `/init`:**
      Look for `initramfs: mounted /proc /sys /dev /dev/pts` and either `initramfs: usb gadget bound OK` + `initramfs: starting shell on /dev/ttyGS0` (followed by `/dev/ttyACM*` `1d6b:0104` appearing on the host, see [USB-GADGET.md](USB-GADGET.md)) or `initramfs: gadget-setup failed ...` with an interactive BusyBox shell on `/dev/tty0`.
    - **If the kernel fails mid-boot or reboots before `/dev/ttyACM0` comes up:**
-     `omnipha_sm8450_defconfig` sets `CONFIG_PANIC_TIMEOUT=5` (`build-gt2pro.sh` uses `panic=5 oops=panic`), whereas `scripts/build-gt2pro-set.sh` sets `oops=panic panic=120 reboot=cold panic_on_no_udc=1`. With `panic=120`, a kernel panic or oops remains on the panel (`console=tty0`) for 120 s (and systemd watchdog defaults to `RuntimeWatchdogSec=60s` / `RebootWatchdogSec=120s`, both under 5 min) before `nvmem_reboot_mode_panic` reboots into bootloader fastboot (`18d1:d00d`) for recovery (or pass `panic=0` if you want an indefinite halt). With `reboot=cold` (and `/sys/kernel/reboot/mode = cold` set in initramfs `/init` and userspace via `gt2pro-pstore-archive.service`), Linux-to-Linux resets default to PSCI `SYSTEM_RESET` cold reset; `reboot=warm` / PSCI v1.1 `SYSTEM_RESET2` is forbidden until proven safe (see `#87`).
+     `omnipha_sm8450_defconfig` sets `CONFIG_PANIC_TIMEOUT=5` (`build-gt2pro.sh` uses `panic=5 oops=panic`), whereas `scripts/build-gt2pro-set.sh` sets `oops=panic panic=120 reboot=cold panic_on_no_udc=1`. With `panic=120`, when the kernel reaches panic handling, a kernel panic or oops remains on the panel (`console=tty0`) for 120 s (and systemd watchdog defaults to `RuntimeWatchdogSec=60s` / `RebootWatchdogSec=120s`, both under 5 min) before `nvmem_reboot_mode_panic` reboots into bootloader fastboot (`18d1:d00d`) for host recovery (a bounded timeout does not guarantee hostless rollback; pass `panic=0` with `--allow-no-panic-timeout` only if you want an indefinite halt). With `reboot=cold` (and `/sys/kernel/reboot/mode = cold` set in initramfs `/init` and userspace via `gt2pro-pstore-archive.service`), Linux-to-Linux resets default to PSCI `SYSTEM_RESET` cold reset; `reboot=warm` / PSCI v1.1 `SYSTEM_RESET2` is forbidden until proven safe (see `#87`).
    - **If the screen still stays stuck on the realme logo and reboot-loops without text:**
      That indicates the failure happens before `simpledrm` / `fbcon` initializes (either inside ABL before kernel entry or very early in kernel startup prior to `arch_initcall_sync`). Recover to stock via step 6 and capture the exact timing (seconds on realme logo before reboot).
 
