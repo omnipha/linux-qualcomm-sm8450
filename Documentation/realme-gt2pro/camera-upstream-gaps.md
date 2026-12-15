@@ -25,7 +25,9 @@ Apply in dependency order (`libdng` -> `libmegapixels` -> `megapixels`).
 1. [patches/libdng/0001-libdng-use-packed-row-stride-when-writing-repacked-D.patch](patches/libdng/0001-libdng-use-packed-row-stride-when-writing-repacked-D.patch) (Gap 2)
    - Uses tightly packed row stride (`(width * bit_depth + 7) / 8`) when writing `raw_frame` after `libdng_repack()` (or when `dng->stride == 0`), allocates `packed_stride * height`, frees `raw_frame` on early error paths, and adds `write_repacked_with_stride` in `tests/check_dng.c`.
 2. [patches/libdng/0002-libdng-add-monochrome-Y10P-and-PHOTOMETRIC_LINEARRAW.patch](patches/libdng/0002-libdng-add-monochrome-Y10P-and-PHOTOMETRIC_LINEARRAW.patch) (Gap 3)
-   - Adds `V4L2_PIX_FMT_Y10P` (`CFA_NONE`, 10-bit `repack=true`) to `pixelformat_lut[]`, emits `PHOTOMETRIC_LINEARRAW` (`34892`) without `CFARepeatPatternDim`/`CFAPattern` when `cfapattern` is all zero, and adds `write_monochrome_y10p_dng` in `tests/check_dng.c`.
+   - Adds `V4L2_PIX_FMT_Y10P` (`CFA_NONE`, 10-bit `repack=true`) to `pixelformat_lut[]`, emits `PHOTOMETRIC_LINEARRAW` (`34892`) without `CFARepeatPatternDim`/`CFAPattern` in the raw SubIFD when `cfapattern` is all zero, omits color-image IFD0 tags (`ColorMatrix1/2`, `ForwardMatrix1/2`, `AsShotNeutral`, `AnalogBalance`) for monochrome so DNG readers infer `fColorPlanes == 1` matching `SamplesPerPixel == 1`, clears `cfapattern` in `libdng_read()` on `PHOTOMETRIC_LINEARRAW`, updates `write_monochrome_y10p_dng` in `tests/check_dng.c`, and adds `Y10P.dng` to `tests/test_dng_validate.sh`.
+3. [patches/libdng/0003-meson-do-not-overwrite-makedng-target-with-dumpdng.patch](patches/libdng/0003-meson-do-not-overwrite-makedng-target-with-dumpdng.patch)
+   - Assigns `dumpdng` to its own Meson variable in `meson.build` instead of overwriting `makedng`, so `meson test --suite adobe` runs `tests/test_dng_validate.sh` with `build/makedng` rather than `build/dumpdng`.
 
 ### 2. `libmegapixels` (base: tag `0.2.3` `d50bf166972df4252d127f72f90986892f3cd901` and `master` `1f86f248a835bd1cf92752a1a7cac471d65a403e`, Debian `libmegapixels 0.2.3-1`)
 
@@ -57,7 +59,8 @@ Verified sequentially with strict zero fuzz (`patch --dry-run -F0 -p1`) against 
 
 - **`libdng` @ tag `0.2.2` / `master` (`438df53`):**
   - `0001-libdng-use-packed-row-stride-when-writing-repacked-D.patch`: clean (`src/libdng.c`, `tests/check_dng.c`)
-  - `0002-libdng-add-monochrome-Y10P-and-PHOTOMETRIC_LINEARRAW.patch`: clean (`src/dng.h`, `src/libdng.c`, `src/mode.c`, `tests/check_dng.c`)
+  - `0002-libdng-add-monochrome-Y10P-and-PHOTOMETRIC_LINEARRAW.patch`: clean (`src/dng.h`, `src/libdng.c`, `src/mode.c`, `tests/check_dng.c`, `tests/test_dng_validate.sh`; re-verified `2026-12-15`)
+  - `0003-meson-do-not-overwrite-makedng-target-with-dumpdng.patch`: clean (`meson.build`; verified `2026-12-15`)
 - **`libmegapixels` @ tag `0.2.3` (`d50bf16`) and `master` (`1f86f24`):**
   - `0001-mode-add-monochrome-Y10P-MEDIA_BUS_FMT_Y10_1X10-form.patch`: clean on both `0.2.3` and `master` (`src/mode.c`, `tests/check_mode.c`)
   - `0002-flash-implement-sysfs-flash_off-multi-LED-FlashPath-.patch`: clean on both `0.2.3` and `master` (`include/libmegapixels.h`, `src/flash.c`, `src/flash.h`, `src/parse.c`, `src/pipeline.c`)
@@ -88,7 +91,7 @@ Verified full sequential `git am` + `meson setup` / `meson compile` / `meson tes
     2. `app.torch` / `app.flash-mode` call `update_io_pipeline()` with `state.burst_length == 0`, overwriting `state_io.burst_length = 0` and clearing `pipeline_changed = false`, so a subsequent `capture()` left `state_proc.burst_length == 0` (`0` DNGs written) whenever `pipeline_changed` was `false`. Guarded `state_io.burst_length` against `0`/in-flight updates in `update_state()` and forced `pipeline_changed = true` before `update_process_pipeline()` in `capture()` in `0004`.
   - *Build & install:* `meson setup build --prefix="$PREFIX" --libdir=lib --buildtype=release && meson compile -C build && meson install -C build` (rebuilt cleanly into `~/sm8450-116-env/prefix` after `0004` and `0006`, linked against isolated `libmegapixels 1.1.0` and `libdng 1.2.0`, `0` warnings in patched files); `meson setup build-debug --prefix="$PREFIX" --libdir=lib --buildtype=debug && meson compile -C build-debug` also compiled cleanly.
   - *Tests:* `meson test -C build --print-errorlogs` reported `No tests defined.` (`0` upstream automated tests).
-- *Untested / still open:* Monochrome `LinearRaw` `ColorMatrix1`/`fColorPlanes` conformance (`dng_validate` `rc=106` measured below), upstream `libdng` `meson.build` `adobe` suite invocation (`makedng` variable overwritten by `dumpdng`), upstream patch acceptance, and verification against unmodified Debian `forky/main arm64` packages remain open.
+- *Untested / still open:* Upstream patch acceptance and verification against unmodified Debian `forky/main arm64` packages remain open/not known (`libdng` monochrome `LinearRaw` conformance and `meson.build` `adobe` suite fixes were verified in the `2026-12-15` post-fix run below).
 
 ## Isolated Runtime Verification (`mb009`, `2026-12-14`)
 
@@ -129,6 +132,13 @@ Built Adobe DNG SDK `1.4` (`dng_sdk_1_4.zip`) + XMP Toolkit SDK `CC-201306` (`XM
 - **Existing captured DNGs (`/home/user/Pictures/*.dng`, `89` files):**
   - **82/89 passed** (`rc=0`, `Validation complete`, 4 CFA edge-padding warnings): `61` `imx766` (`4096x3072` CFA), `8` `s5kjn1` (`4080x3072` CFA), `2` `imx615` (`6560x4928` CFA), `4` `imx615` (`3280x2464` CFA), `7` `imx615` (`1920x1080` CFA).
   - **7/89 failed** (`rc=106`, `*** Error: Missing or invalid SamplesPerPixel (SubIFD 1) ***`): all `7` `gc02m1` (`1600x1200` `Y10P`, `2423676` B, `PhotometricInterpretation = Linear Raw`, `SamplesPerPixel = 1`). Adobe DNG SDK `1.4` (`dng_ifd.cpp` `piLinearRaw`) requires `SamplesPerPixel == fColorPlanes`; `libdng_new()` initializes a 3×3 `ColorMatrix1` (`1 0 0 0 1 0 0 0 1`), `AnalogBalance` (`1 1 1`), and `AsShotNeutral` (`1 1 1`) in `IFD0`, setting `fColorPlanes = 3` and rejecting `SamplesPerPixel = 1` on the `Linear Raw` SubIFD.
+- **Post-fix isolated `libdng` `0.2.2` (`438df53` + `0001` + `0002` + `0003`, `2026-12-15`):**
+  - Rebuilt and installed only into `/home/user/sm8450-116-env/prefix` (`meson setup build --prefix="$PREFIX" --libdir=lib -Dman-pages=disabled && meson compile -C build && meson install -C build`).
+  - `meson test -C build --print-errorlogs`: **5/5 passed** (`rc=0`; `check_mode`, `check_dng` 4 tests / 137 assertions, `check_dcp`, `check_repack`, `adobe - libdng:dng_validate`).
+  - `meson test -C build --suite adobe --print-errorlogs -v` and direct `tests/test_dng_validate.sh /home/user/sm8450-116-env/prefix/bin/makedng`: **1/1 passed** (`rc=0`), **8/8 fixtures passed** (`RGGB.dng`, `GRBG.dng`, `GBRG.dng`, `BGGR.dng`, `RG10.dng`, `SRGGB10P.dng`, `fields.dng` with 4 standard CFA edge-padding warnings each; `Y10P.dng` with `0` errors and `0` warnings).
+  - `dng_validate` on `check_dng` generated fixtures: **3/3 passed** (`test.dng` `rc=0`, `test_stride.dng` `rc=0` byte-identical sha256 `eaed24d1ac20b4cc758bf7d8c2332d954bab506252d33b550f3def0ae53ef0ce`, `test_y10p.dng` `rc=0` with `0` errors and `0` warnings).
+  - CFA Bayer byte-identity (`cmp -s` between pre-fix `438df53+0001+0002` `makedng` and post-fix `prefix/bin/makedng` on fixed `data.rgb`): `7/7` (`RGGB.dng`, `GRBG.dng`, `GBRG.dng`, `BGGR.dng`, `RG10.dng`, `SRGGB10P.dng`, `fields.dng`) byte-identical (`rc=0`).
+  - `7` `gc02m1` captures in `/home/user/Pictures/*.dng` (`1600x1200` `Y10P`, `2423676` B): unmodified pre-fix originals remain `0/7` (`rc=106`); extracting the `2400000` B raw frames via `dumpdng` and re-emitting through the rebuilt `prefix/lib/libdng.so.1.2.0` (`2423351` B, byte-identical `dumpdng` raw payload `cmp -s` `rc=0`) and `prefix/bin/makedng -w 1600 -h 1200 -p Y10P` passed **7/7** (`rc=0`, `Validation complete`, `0` errors, `0` warnings) on both paths.
 - **Preservation:** `dpkg -V megapixels libmegapixels1 libdng1` exited `0` (`clean`); `/usr/local/bin/megapixels` and all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries remain untouched.
 
 ## Acceptance Criteria Before Retiring Local `LD_PRELOAD` Fixes

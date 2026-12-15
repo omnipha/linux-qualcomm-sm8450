@@ -1,7 +1,7 @@
-From 26b2f20cc9bc343613903a23f463737a2a04e225 Mon Sep 17 00:00:00 2001
+From 222e7940272ea3d18ae3c3aff9401c2a0cc6e24d Mon Sep 17 00:00:00 2001
 From: Gregor Sprint <gregor@sprintcx.de>
 Date: Mon, 14 Dec 2026 21:31:02 +0000
-Subject: [PATCH 2/2] libdng: add monochrome Y10P and PHOTOMETRIC_LINEARRAW DNG
+Subject: [PATCH 2/3] libdng: add monochrome Y10P and PHOTOMETRIC_LINEARRAW DNG
  support
 
 Add V4L2_PIX_FMT_Y10P (10-bit MIPI packed monochrome, CFA_NONE,
@@ -9,16 +9,24 @@ repack=true) to pixelformat_lut[] and write PHOTOMETRIC_LINEARRAW
 (34892) without CFARepeatPatternDim / CFAPattern tags in the raw
 SubIFD when the mode has no CFA (cfapattern all zero).
 
+For monochrome images (cfapattern all zero), omit color-image IFD0
+tags (ColorMatrix1/2, ForwardMatrix1/2, AsShotNeutral, AnalogBalance)
+so DNG readers infer fColorPlanes == 1 matching SamplesPerPixel == 1
+on the LinearRaw SubIFD (DNG 1.4 / Adobe dng_validate forbids those
+tags on monochrome DNGs), and clear cfapattern in libdng_read() when
+the raw SubIFD is PHOTOMETRIC_LINEARRAW.
+
 Derived from Documentation/realme-gt2pro/gt2pro-megapixels-mono-fix.c
 for omnipha/linux-qualcomm-sm8450#116.
 
 Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
 ---
- src/dng.h         |  3 +++
- src/libdng.c      | 18 +++++++++++++-----
- src/mode.c        |  8 ++++++++
- tests/check_dng.c | 34 ++++++++++++++++++++++++++++++++++
- 4 files changed, 58 insertions(+), 5 deletions(-)
+ src/dng.h                  |  3 +++
+ src/libdng.c               | 45 ++++++++++++++++++++-----------
+ src/mode.c                 |  8 ++++++
+ tests/check_dng.c          | 55 ++++++++++++++++++++++++++++++++++++++
+ tests/test_dng_validate.sh |  2 ++
+ 5 files changed, 98 insertions(+), 15 deletions(-)
 
 diff --git a/src/dng.h b/src/dng.h
 index 844b7b7..b5a9151 100644
@@ -35,11 +43,11 @@ index 844b7b7..b5a9151 100644
  #define DNGTAG_CFAPATTERN 33422
  #define DNGTAG_FORWARDMATRIX1 50964
 diff --git a/src/libdng.c b/src/libdng.c
-index 3a6920f..3a859f8 100644
+index 3a6920f..75e74ea 100644
 --- a/src/libdng.c
 +++ b/src/libdng.c
-@@ -525,21 +525,29 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
- 		return 0;
+@@ -445,6 +445,11 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
+ 		thumb_height = height >> 4;
  	}
  
 +	bool is_monochrome = (dng->cfapattern[0] == 0 &&
@@ -47,7 +55,39 @@ index 3a6920f..3a859f8 100644
 +			      dng->cfapattern[2] == 0 &&
 +			      dng->cfapattern[3] == 0);
 +
- 	// Define the raw data IFD
+ 	// First IFD describes the thumbnail and contains most of the metadata
+ 	// Tags are in numerical order
+ 	TIFFSetField(tif, TIFFTAG_SUBFILETYPE, DNG_SUBFILETYPE_THUMBNAIL);
+@@ -456,16 +461,18 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
+ 	TIFFSetField(tif, TIFFTAG_ORIENTATION, dng->orientation);
+ 	TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+ 	TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+-	if(!is_empty_matrix(dng->color_matrix_1))
+-		TIFFSetField(tif, DNGTAG_COLOR_MATRIX_1, 9, dng->color_matrix_1);
+-	if(!is_empty_matrix(dng->color_matrix_2))
+-		TIFFSetField(tif, DNGTAG_COLOR_MATRIX_2, 9, dng->color_matrix_2);
+-	if(!is_empty_matrix(dng->forward_matrix_1))
+-		TIFFSetField(tif, DNGTAG_FORWARD_MATRIX_1, 9, dng->forward_matrix_1);
+-	if(!is_empty_matrix(dng->forward_matrix_2))
+-		TIFFSetField(tif, DNGTAG_FORWARD_MATRIX_2, 9, dng->forward_matrix_2);
+-	TIFFSetField(tif, DNGTAG_ASSHOTNEUTRAL, 3, dng->neutral);
+-	TIFFSetField(tif, DNGTAG_ANALOGBALANCE, 3, dng->analogbalance);
++	if (!is_monochrome) {
++		if (!is_empty_matrix(dng->color_matrix_1))
++			TIFFSetField(tif, DNGTAG_COLOR_MATRIX_1, 9, dng->color_matrix_1);
++		if (!is_empty_matrix(dng->color_matrix_2))
++			TIFFSetField(tif, DNGTAG_COLOR_MATRIX_2, 9, dng->color_matrix_2);
++		if (!is_empty_matrix(dng->forward_matrix_1))
++			TIFFSetField(tif, DNGTAG_FORWARD_MATRIX_1, 9, dng->forward_matrix_1);
++		if (!is_empty_matrix(dng->forward_matrix_2))
++			TIFFSetField(tif, DNGTAG_FORWARD_MATRIX_2, 9, dng->forward_matrix_2);
++		TIFFSetField(tif, DNGTAG_ASSHOTNEUTRAL, 3, dng->neutral);
++		TIFFSetField(tif, DNGTAG_ANALOGBALANCE, 3, dng->analogbalance);
++	}
+ 
+ 	if (dng->camera_make != NULL)
+ 		TIFFSetField(tif, TIFFTAG_MAKE, dng->camera_make);
+@@ -529,17 +536,20 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
  	TIFFSetField(tif, TIFFTAG_SUBFILETYPE, DNG_SUBFILETYPE_ORIGINAL);
  	TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, width);
  	TIFFSetField(tif, TIFFTAG_IMAGELENGTH, height);
@@ -73,6 +113,18 @@ index 3a6920f..3a859f8 100644
  	TIFFSetField(tif, DNGTAG_WHITELEVEL, 1, &dng->whitelevel);
  
  	size_t row_stride = (dng->needs_repack || dng->stride == 0) ? packed_stride : dng->stride;
+@@ -709,6 +719,11 @@ libdng_read(libdng_info *dng, const char *path)
+ 	} else {
+ 		dng->whitelevel = (1 << dng->bit_depth) - 1;
+ 	}
++	uint16_t photometric = 0;
++	if (TIFFGetField(tif, TIFFTAG_PHOTOMETRIC, &photometric) == 1 &&
++	    photometric == PHOTOMETRIC_LINEARRAW) {
++		memset(dng->cfapattern, 0, sizeof(dng->cfapattern));
++	}
+ 	if (TIFFGetField(tif, DNGTAG_CFAPATTERN, &count, &u8values) == 1) {
+ 		if (count > 4) {
+ 			fprintf(stderr, "overflow in CFAPATTERN length %d > 4\n", count);
 diff --git a/src/mode.c b/src/mode.c
 index 0d66291..ce514b2 100644
 --- a/src/mode.c
@@ -93,10 +145,10 @@ index 0d66291..ce514b2 100644
  
  int
 diff --git a/tests/check_dng.c b/tests/check_dng.c
-index def9b64..5b1155b 100644
+index def9b64..e36abb3 100644
 --- a/tests/check_dng.c
 +++ b/tests/check_dng.c
-@@ -234,11 +234,45 @@ TEST write_repacked_with_stride(void)
+@@ -234,11 +234,66 @@ TEST write_repacked_with_stride(void)
  	PASS();
  }
  
@@ -105,6 +157,10 @@ index def9b64..5b1155b 100644
 +	libdng_info info = {0};
 +	libdng_new(&info);
 +	ASSERT_EQm("Set Y10P mode", 1, libdng_set_mode_from_name(&info, "Y10P"));
++	ASSERT_EQm("Set neutral", 1, libdng_set_neutral(&info, 0.5f, 1.0f, 0.7f));
++	ASSERT_EQm("Set analog balance", 1, libdng_set_analog_balance(&info, 1.0f, 1.0f, 1.0f));
++	ASSERT_EQm("Set color matrix 1", 1,
++		libdng_set_color_matrix_1(&info, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f));
 +
 +	uint8_t src[20 * 16] = {0};
 +	ASSERT_EQm("Write Y10P DNG", 1,
@@ -115,6 +171,21 @@ index def9b64..5b1155b 100644
 +	if (im == NULL) {
 +		FAILm("Could not open test_y10p.dng");
 +	}
++	unsigned short count = 0;
++	float *fvalues = NULL;
++	ASSERT_EQ_FMTm("No ColorMatrix1 on monochrome", 0,
++		TIFFGetField(im, 50721, &count, &fvalues), "%d");
++	ASSERT_EQ_FMTm("No ColorMatrix2 on monochrome", 0,
++		TIFFGetField(im, 50722, &count, &fvalues), "%d");
++	ASSERT_EQ_FMTm("No ForwardMatrix1 on monochrome", 0,
++		TIFFGetField(im, 50964, &count, &fvalues), "%d");
++	ASSERT_EQ_FMTm("No ForwardMatrix2 on monochrome", 0,
++		TIFFGetField(im, 50965, &count, &fvalues), "%d");
++	ASSERT_EQ_FMTm("No AnalogBalance on monochrome", 0,
++		TIFFGetField(im, 50727, &count, &fvalues), "%d");
++	ASSERT_EQ_FMTm("No AsShotNeutral on monochrome", 0,
++		TIFFGetField(im, 50728, &count, &fvalues), "%d");
++
 +	int subifd_count = 0;
 +	void *ptr = NULL;
 +	toff_t subifd_offsets[2];
@@ -125,7 +196,9 @@ index def9b64..5b1155b 100644
 +	CHECK_CALL(check_int_tag(im, TIFFTAG_BITSPERSAMPLE, "Y10P_BPS", 10));
 +	CHECK_CALL(check_int_tag(im, TIFFTAG_SAMPLESPERPIXEL, "Y10P_CHANNELS", 1));
 +	CHECK_CALL(check_int_tag(im, TIFFTAG_PHOTOMETRIC, "Y10P_PHOTOMETRIC", 34892));
-+	unsigned short count = 0;
++	uint16_t *u16values = NULL;
++	ASSERT_EQ_FMTm("No CFARepeatPatternDim on LinearRaw", 0,
++		TIFFGetField(im, 33421, &count, &u16values), "%d");
 +	uint8_t *u8values = NULL;
 +	ASSERT_EQ_FMTm("No CFAPattern on LinearRaw", 0,
 +		TIFFGetField(im, 33422, &count, &u8values), "%d");
@@ -142,6 +215,26 @@ index def9b64..5b1155b 100644
  }
  
  GREATEST_MAIN_DEFS();
+diff --git a/tests/test_dng_validate.sh b/tests/test_dng_validate.sh
+index cc4e497..a4e0802 100755
+--- a/tests/test_dng_validate.sh
++++ b/tests/test_dng_validate.sh
+@@ -25,6 +25,7 @@ $makedng -w 1280 -h 720 -p BGGR -m Test,BGGR scratch/data.rgb scratch/BGGR.dng
+ 
+ $makedng -w 1280 -h 720 -p RG10 scratch/data.rgb scratch/RG10.dng
+ $makedng -w 1280 -h 720 -p SRGGB10P scratch/data.rgb scratch/SRGGB10P.dng
++$makedng -w 1280 -h 720 -p Y10P scratch/data.rgb scratch/Y10P.dng
+ 
+ $makedng --width 1280 --height 720 --pixfmt RGGB \
+   --software "Testsuite" \
+@@ -47,5 +48,6 @@ dng_validate scratch/BGGR.dng
+ 
+ dng_validate scratch/RG10.dng
+ dng_validate scratch/SRGGB10P.dng
++dng_validate scratch/Y10P.dng
+ 
+ dng_validate scratch/fields.dng
+\ No newline at end of file
 -- 
 2.53.0
 

@@ -1,0 +1,32 @@
+From 522df60ad7511be4831a334b0aef8770d855396c Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 06:58:30 +0000
+Subject: [PATCH 3/3] meson: do not overwrite makedng target with dumpdng
+
+Assign the dumpdng executable to its own variable instead of
+overwriting makedng, so the adobe test suite passes build/makedng to
+tests/test_dng_validate.sh rather than build/dumpdng.
+
+For omnipha/linux-qualcomm-sm8450#116.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ meson.build | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/meson.build b/meson.build
+index 5842ac5..90aa6b1 100644
+--- a/meson.build
++++ b/meson.build
+@@ -58,7 +58,7 @@ makedng = executable('makedng', 'util/makedng.c',
+     install: true,
+ )
+ 
+-makedng = executable('dumpdng', 'util/dumpdng.c',
++dumpdng = executable('dumpdng', 'util/dumpdng.c',
+                      link_with: libdng,
+                      include_directories: inc,
+                      install: true,
+-- 
+2.53.0
+
