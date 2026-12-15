@@ -1,0 +1,644 @@
+From e28b4d2fccf100486b3890ced906e372b85b3bd7 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 16:21:48 +0000
+Subject: [PATCH] hexagonrpcd: align nested SLPI registry directory depth
+
+When <fw_dir>/sensors/registry and <fw_dir>/sensors/registry/registry are
+both real directories (checked via lstat, matching gt2pro-sensors-init and
+Android persist/sensors/registry/), map <fw_dir>/sensors/registry/registry
+at VFS /mnt/vendor/persist/sensors/registry/registry and
+/persist/sensors/registry/registry while keeping the writable parent
+virt_rw_dir at <fw_dir>/sensors/registry for ../sns_reg_version and
+../temp.json without shadowing by stray <fw_dir>/sensors/sns_reg_version.
+
+Preserve the documented flat layout when <fw_dir>/sensors/registry/registry
+is not a real directory, using lstat S_ISREG for read-only flat
+<fw_dir>/sensors/sns_reg_version and refusing symlink traps.
+
+Update Layout A paths and add depth, alias, missing/stray version,
+read-only mapped file, and symlink-trap regression tests in
+tests/test_hexagonfs.c and tests/test_apps_std.c.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ hexagonrpcd/rpcd_builder.c |  41 ++++--
+ tests/test_apps_std.c      | 275 ++++++++++++++++++++++++++++++++++---
+ tests/test_hexagonfs.c     | 141 +++++++++++++++++++
+ 3 files changed, 429 insertions(+), 28 deletions(-)
+
+diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
+index 924ede5..879f825 100644
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -20,8 +20,10 @@
+  */
+ 
+ #include <stdarg.h>
++#include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "hexagonfs.h"
+@@ -30,10 +32,10 @@
+ #define ACDBDATA		"/acdb/"
+ #define DSP_LIBS		"/dsp/"
+ #define SENSORS_CONFIG		"/sensors/config/"
+-#define SENSORS_REGISTRY	"/sensors/registry/"
++#define SENSORS_REGISTRY	"/sensors/registry"
++#define SNS_REG_SUBDIR		"/sensors/registry/registry"
+ #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
+ #define SNS_REG_VERSION		"/sensors/sns_reg_version"
+-#define SNS_REG_SUB_VERSION	"/sensors/registry/sns_reg_version"
+ #define SYSFS_SOCINFO		"/socinfo/"
+ 
+ static struct hexagonfs_dirent *hfs_mkdir(const char *name, size_t n_ents, ...)
+@@ -184,18 +186,21 @@ static struct hexagonfs_dirent *hfs_map_or_empty(const char *name, const char *p
+  */
+ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ {
+-	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *sns_reg_version, *socinfo;
++	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_sub, *sns_reg_config, *sns_reg_version, *socinfo;
+ 	size_t n_prefix;
++	bool has_nested_registry = false;
+ 	bool has_flat_reg_version = false;
+ 	struct hexagonfs_dirent *persist_dir, *registry_dir, *vendor_dir;
++	struct stat st;
+ 
+ 	n_prefix = strlen(prefix);
+ 
+ 	acdbdata = malloc(n_prefix + strlen(ACDBDATA) + 1);
+ 	sns_cfg = malloc(n_prefix + strlen(SENSORS_CONFIG) + 1);
+ 	sns_reg = malloc(n_prefix + strlen(SENSORS_REGISTRY) + 1);
++	sns_reg_sub = malloc(n_prefix + strlen(SNS_REG_SUBDIR) + 1);
+ 	sns_reg_config = malloc(n_prefix + strlen(SNS_REG_CONFIG) + 1);
+-	sns_reg_version = malloc(n_prefix + strlen(SNS_REG_SUB_VERSION) + 1);
++	sns_reg_version = malloc(n_prefix + strlen(SNS_REG_VERSION) + 1);
+ 	socinfo = malloc(n_prefix + strlen(SYSFS_SOCINFO) + 1);
+ 
+ 	dsp_libs = malloc(n_prefix + strlen(DSP_LIBS) + strlen(dsp) + 1);
+@@ -215,15 +220,32 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 		strcat(sns_reg, SENSORS_REGISTRY);
+ 	}
+ 
++	if (sns_reg_sub != NULL) {
++		strcpy(sns_reg_sub, prefix);
++		strcat(sns_reg_sub, SNS_REG_SUBDIR);
++	}
++
++	if (sns_reg != NULL && sns_reg_sub != NULL
++	 && lstat(sns_reg, &st) == 0 && S_ISDIR(st.st_mode)
++	 && lstat(sns_reg_sub, &st) == 0 && S_ISDIR(st.st_mode)) {
++		has_nested_registry = true;
++	} else {
++		free(sns_reg_sub);
++		sns_reg_sub = NULL;
++	}
++
+ 	if (sns_reg_config != NULL) {
+ 		strcpy(sns_reg_config, prefix);
+ 		strcat(sns_reg_config, SNS_REG_CONFIG);
+ 	}
+ 
+ 	if (sns_reg_version != NULL) {
+-		strcpy(sns_reg_version, prefix);
+-		strcat(sns_reg_version, SNS_REG_VERSION);
+-		has_flat_reg_version = (access(sns_reg_version, F_OK) == 0);
++		if (!has_nested_registry) {
++			strcpy(sns_reg_version, prefix);
++			strcat(sns_reg_version, SNS_REG_VERSION);
++			has_flat_reg_version = (lstat(sns_reg_version, &st) == 0
++						&& S_ISREG(st.st_mode));
++		}
+ 		if (!has_flat_reg_version) {
+ 			free(sns_reg_version);
+ 			sns_reg_version = NULL;
+@@ -245,7 +267,10 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	 * Some platforms need this in / and some need it in /mnt/vendor. Form
+ 	 * a hard link between both locations.
+ 	 */
+-	if (has_flat_reg_version) {
++	if (has_nested_registry) {
++		registry_dir = hfs_mkdir_rw("registry", sns_reg, 1,
++					    hfs_map_rw("registry", sns_reg_sub));
++	} else if (has_flat_reg_version) {
+ 		registry_dir = hfs_mkdir_rw("registry", sns_reg, 2,
+ 					    hfs_map_rw("registry", sns_reg),
+ 					    hfs_map("sns_reg_version", sns_reg_version));
+diff --git a/tests/test_apps_std.c b/tests/test_apps_std.c
+index d68fd87..17d7a10 100644
+--- a/tests/test_apps_std.c
++++ b/tests/test_apps_std.c
+@@ -909,33 +909,33 @@ static int test_confinement_traversal_symlinks_mkdir(const struct test_fixture *
+ 				    "/mnt/vendor/persist/sensors/registry/registry/../escape_file",
+ 				    "w", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/escape_file",
++				    "/mnt/vendor/persist/sensors/registry/escape_file",
+ 				    "w", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/escape_file",
++				    "/mnt/vendor/persist/sensors/registry/escape_file",
+ 				    "r+", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/escape_file",
++				    "/mnt/vendor/persist/sensors/registry/escape_file",
+ 				    "a", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/escape_dir/pwn.txt",
++				    "/mnt/vendor/persist/sensors/registry/escape_dir/pwn.txt",
+ 				    "w", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/escape_conf",
++				    "/mnt/vendor/persist/sensors/registry/escape_conf",
+ 				    "w", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_file",
++				    "/mnt/vendor/persist/sensors/registry/registry/escape_sub_file",
+ 				    "w", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_dir/pwn.txt",
++				    "/mnt/vendor/persist/sensors/registry/registry/escape_sub_dir/pwn.txt",
+ 				    "w", &fd), AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/registry/sns_reg_version",
++				    "/mnt/vendor/persist/sensors/registry/registry/sns_reg_version",
+ 				    "w", &fd), AEE_EFAILED);
+ 
+ 	/* Layout A read via symlink still works */
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/registry/sns_reg_version",
++				    "/mnt/vendor/persist/sensors/registry/registry/sns_reg_version",
+ 				    "r", &fd), AEE_SUCCESS);
+ 	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
+ 
+@@ -950,9 +950,9 @@ static int test_confinement_traversal_symlinks_mkdir(const struct test_fixture *
+ 		      AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_mkdir(iface, "/mnt/vendor/persist/sensors/registry/missing/sub3", 0755),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_mkdir(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_dir/sub3", 0755),
++	ASSERT_EQ_U32(rpc_mkdir(iface, "/mnt/vendor/persist/sensors/registry/escape_dir/sub3", 0755),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_mkdir(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_dir/sub3", 0755),
++	ASSERT_EQ_U32(rpc_mkdir(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_sub_dir/sub3", 0755),
+ 		      AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_mkdir(iface, "/vendor/etc/sensors/sub", 0755), AEE_EUNSUPPORTED);
+ 	ASSERT_EQ_U32(rpc_mkdir(iface, "/mnt/vendor/persist/sensors/sub", 0755), AEE_EUNSUPPORTED);
+@@ -1186,15 +1186,15 @@ static int test_frename_fremove_and_confinement(const struct test_fixture *fx)
+ 	/* Symlink escapes refused for both remove and rename (old & new) */
+ 	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/../escape_file"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_dir/pwn.txt"),
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/escape_dir/pwn.txt"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_conf"),
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/escape_conf"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_file"),
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_sub_file"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_dir/pwn.txt"),
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_sub_dir/pwn.txt"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/sns_reg_version"),
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/sns_reg_version"),
+ 		      AEE_EFAILED);
+ 
+ 	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/escape_file"),
+@@ -1205,11 +1205,11 @@ static int test_frename_fremove_and_confinement(const struct test_fixture *fx)
+ 		      AEE_EFAILED);
+ 	ASSERT_EQ_U32(rpc_frename(iface, "/mnt/vendor/persist/sensors/registry/escape_dir", p_ren1),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_file"),
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/escape_sub_file"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_dir/pwn.txt"),
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/escape_sub_dir/pwn.txt"),
+ 		      AEE_EFAILED);
+-	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/registry/sns_reg_version"),
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/sns_reg_version"),
+ 		      AEE_EFAILED);
+ 
+ 	/* Missing intermediate .. refused */
+@@ -1372,7 +1372,7 @@ static int test_repeated_interleaved_and_concurrent(const struct test_fixture *f
+ 				    "/mnt/vendor/persist/sensors/registry/registry/../temp.json",
+ 				    "w", &fd), AEE_SUCCESS);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+-				    "/mnt/vendor/persist/sensors/registry/registry/registry/dummy_0_platform.config",
++				    "/mnt/vendor/persist/sensors/registry/registry/dummy_0_platform.config",
+ 				    "r", &fd_ro), AEE_SUCCESS);
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+ 				    "/mnt/vendor/persist/sensors/registry/registry/second.json",
+@@ -1423,6 +1423,239 @@ static int test_repeated_interleaved_and_concurrent(const struct test_fixture *f
+ 	return 0;
+ }
+ 
++static int check_opendir_contains(struct fastrpc_interface *iface,
++				  const char *path,
++				  const char *required_entry,
++				  const char *forbidden_entry)
++{
++	uint32_t nums[1] = { (uint32_t) (strlen(path) + 1) };
++	struct fastrpc_io_buffer inbufs[2] = {
++		{ .s = sizeof(nums), .p = nums },
++		{ .s = nums[0], .p = (void *) path },
++	};
++	struct fastrpc_io_buffer *ret_bufs = NULL;
++	uint32_t n_out = 0, rc = 0;
++	uint64_t dirh = 0;
++	struct fastrpc_interface *ifaces[3] = { NULL, iface, NULL };
++	bool found_req = false, found_forb = false;
++
++	listener_invoke_procedure(3, ifaces, 1, REMOTE_SCALARS_MAKE(26, 2, 1),
++				  &rc, inbufs, &ret_bufs, &n_out);
++	if (ret_bufs != NULL) {
++		if (rc == 0 && n_out >= 1 && ret_bufs[0].s >= sizeof(dirh))
++			dirh = *(uint64_t *) ret_bufs[0].p;
++		iobuf_free(n_out, ret_bufs);
++	}
++	ASSERT_EQ_U32(rc, AEE_SUCCESS);
++
++	for (;;) {
++		struct fastrpc_io_buffer rin[1] = { { .s = sizeof(dirh), .p = &dirh } };
++		ret_bufs = NULL;
++		n_out = 0;
++		listener_invoke_procedure(3, ifaces, 1, REMOTE_SCALARS_MAKE(28, 1, 1),
++					  &rc, rin, &ret_bufs, &n_out);
++		ASSERT_TRUE(ret_bufs != NULL && rc == 0 && n_out >= 1 && ret_bufs[0].s >= 264);
++		{
++			const uint8_t *raw = ret_bufs[0].p;
++			const char *ename = (const char *) (raw + 4);
++			uint32_t is_eof = *(const uint32_t *) (raw + 260);
++			if (!is_eof) {
++				if (required_entry && !strcmp(ename, required_entry))
++					found_req = true;
++				if (forbidden_entry && !strcmp(ename, forbidden_entry))
++					found_forb = true;
++			}
++			iobuf_free(n_out, ret_bufs);
++			if (is_eof)
++				break;
++		}
++	}
++
++	{
++		struct fastrpc_io_buffer cin[1] = { { .s = sizeof(dirh), .p = &dirh } };
++		ret_bufs = NULL;
++		n_out = 0;
++		listener_invoke_procedure(3, ifaces, 1, REMOTE_SCALARS_MAKE(27, 1, 0),
++					  &rc, cin, &ret_bufs, &n_out);
++		if (ret_bufs != NULL)
++			iobuf_free(n_out, ret_bufs);
++		ASSERT_EQ_U32(rc, AEE_SUCCESS);
++	}
++
++	ASSERT_TRUE(!required_entry || found_req);
++	ASSERT_TRUE(!forbidden_entry || !found_forb);
++	return 0;
++}
++
++static int test_registry_depth_alignment_and_aliases(const struct test_fixture *fx)
++{
++	struct hexagonfs_dirent *root;
++	struct fastrpc_interface *iface;
++	uint32_t fd = 0, n = 0, eof = 0;
++	char buf[128], fw_tmp[320], p[512];
++	size_t len = 0;
++
++	/* 1. Layout A (nested gt2pro-sensors-init): both /mnt/vendor/persist and /persist aliases */
++	root = construct_root_dir(fx->fw_a, "sdsp");
++	ASSERT_TRUE(root != NULL);
++	iface = fastrpc_apps_std_init(root);
++	ASSERT_TRUE(iface != NULL);
++
++	ASSERT_TRUE(check_opendir_contains(iface, "/mnt/vendor/persist/sensors/registry/registry",
++					   "dummy_0_platform.config", "registry") == 0);
++	ASSERT_TRUE(check_opendir_contains(iface, "/persist/sensors/registry/registry",
++					   "dummy_0_platform.config", "registry") == 0);
++
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/dummy_0_platform.config",
++				    "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 3 && memcmp(buf, "{}\n", 3) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/persist/sensors/registry/registry/dummy_0_platform.config",
++				    "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 3 && memcmp(buf, "{}\n", 3) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	/* Pre-existing sns_reg_version readable & writable via parent traversal on both aliases */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/persist/sensors/registry/registry/../sns_reg_version",
++				    "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 10 && memcmp(buf, "version=1\n", 10) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version",
++				    "w", &fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "version=1\n", 10, &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	/* Missing registry/dummy_missing fails cleanly */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/missing.config",
++				    "r", &fd), AEE_EFAILED);
++	fastrpc_apps_std_deinit(iface);
++
++	/* 2. Layout A with missing reg/sns_reg_version + stray sensors/sns_reg_version */
++	snprintf(fw_tmp, sizeof(fw_tmp), "%s/fwA_miss", fx->root);
++	mkdir(fw_tmp, 0755);
++	snprintf(p, sizeof(p), "%s/acdb", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp/sdsp", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/socinfo", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/config", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg.conf", fw_tmp); write_host_file(p, "version=1\n");
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", fw_tmp); write_host_file(p, "stray=1\n");
++	snprintf(p, sizeof(p), "%s/sensors/registry", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/registry/registry", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/registry/registry/entry.json", fw_tmp); write_host_file(p, "{\"ok\":1}\n");
++
++	root = construct_root_dir(fw_tmp, "sdsp");
++	ASSERT_TRUE(root != NULL);
++	iface = fastrpc_apps_std_init(root);
++	ASSERT_TRUE(iface != NULL);
++
++	ASSERT_TRUE(check_opendir_contains(iface, "/mnt/vendor/persist/sensors/registry/registry",
++					   "entry.json", "registry") == 0);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version",
++				    "r", &fd), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/persist/sensors/registry/registry/../sns_reg_version",
++				    "w", &fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "version=2\n", 10, &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version",
++				    "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 10 && memcmp(buf, "version=2\n", 10) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", fw_tmp);
++	ASSERT_TRUE(read_host_file(p, buf, sizeof(buf), &len) == 0 && strcmp(buf, "stray=1\n") == 0);
++	fastrpc_apps_std_deinit(iface);
++
++	/* 3. Layout B (flat man hexagonrpcd + read-only sensors/sns_reg_version) */
++	root = construct_root_dir(fx->fw_b, "sdsp");
++	ASSERT_TRUE(root != NULL);
++	iface = fastrpc_apps_std_init(root);
++	ASSERT_TRUE(iface != NULL);
++
++	ASSERT_TRUE(check_opendir_contains(iface, "/mnt/vendor/persist/sensors/registry/registry",
++					   "dummy_0_platform.config", "registry") == 0);
++	ASSERT_TRUE(check_opendir_contains(iface, "/persist/sensors/registry/registry",
++					   "dummy_0_platform.config", "registry") == 0);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/persist/sensors/registry/registry/dummy_0_platform.config",
++				    "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 3 && memcmp(buf, "{}\n", 3) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/persist/sensors/registry/registry/../sns_reg_version",
++				    "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 10 && memcmp(buf, "version=1\n", 10) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version",
++				    "w", &fd), AEE_EUNSUPPORTED);
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", fx->fw_b);
++	ASSERT_TRUE(read_host_file(p, buf, sizeof(buf), &len) == 0 && strcmp(buf, "version=1\n") == 0);
++	fastrpc_apps_std_deinit(iface);
++
++	/* 4. Symlink traps: sensors/registry/registry -> outside and sensors/sns_reg_version -> outside */
++	snprintf(fw_tmp, sizeof(fw_tmp), "%s/fw_sym", fx->root);
++	mkdir(fw_tmp, 0755);
++	snprintf(p, sizeof(p), "%s/acdb", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp/sdsp", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/socinfo", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/config", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg.conf", fw_tmp); write_host_file(p, "version=1\n");
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", fw_tmp);
++	ASSERT_TRUE(symlink("../outside/victim.txt", p) == 0);
++	snprintf(p, sizeof(p), "%s/sensors/registry", fw_tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/registry/registry", fw_tmp);
++	ASSERT_TRUE(symlink(fx->outside, p) == 0);
++
++	root = construct_root_dir(fw_tmp, "sdsp");
++	ASSERT_TRUE(root != NULL);
++	iface = fastrpc_apps_std_init(root);
++	ASSERT_TRUE(iface != NULL);
++
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version",
++				    "r", &fd), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/victim.txt",
++				    "r", &fd), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
++				    "/mnt/vendor/persist/sensors/registry/registry/registry/pwn.txt",
++				    "w", &fd), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/victim.txt"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/victim.txt",
++				  "/mnt/vendor/persist/sensors/registry/pwn.txt"), AEE_EFAILED);
++	snprintf(p, sizeof(p), "%s/victim.txt", fx->outside);
++	ASSERT_TRUE(read_host_file(p, buf, sizeof(buf), &len) == 0 && strcmp(buf, "SACRED_OUTSIDE\n") == 0);
++	fastrpc_apps_std_deinit(iface);
++
++	return 0;
++}
++
+ int main(void)
+ {
+ 	struct test_fixture fx;
+@@ -1441,6 +1674,8 @@ int main(void)
+ 		goto out;
+ 	if (test_frename_fremove_and_confinement(&fx) != 0)
+ 		goto out;
++	if (test_registry_depth_alignment_and_aliases(&fx) != 0)
++		goto out;
+ 	if (test_repeated_interleaved_and_concurrent(&fx) != 0)
+ 		goto out;
+ 
+diff --git a/tests/test_hexagonfs.c b/tests/test_hexagonfs.c
+index 6d7a924..0ac6b3b 100644
+--- a/tests/test_hexagonfs.c
++++ b/tests/test_hexagonfs.c
+@@ -185,6 +185,141 @@ out:
+ 	return ret;
+ }
+ 
++static int check_nested_registry_depth(bool present, bool stray_flat_ver, bool symlink_trap)
++{
++	char tmp[] = "/tmp/test-hexagonfs-depth.XXXXXX";
++	char p[512], ent[256], buf[32] = { 0 };
++	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD] = { NULL };
++	struct hexagonfs_dirent *root;
++	int rootfd, d_mnt = -1, d_per = -1, fd1 = -1, fd2 = -1, fd_cfg = -1, fd_cfg2 = -1;
++	bool saw_cfg = false, saw_nested_reg = false;
++	ssize_t n;
++	FILE *f;
++	int ret = 1;
++
++	if (mkdtemp(tmp) == NULL)
++		return 1;
++
++	snprintf(p, sizeof(p), "%s/acdb", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp/sdsp", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/socinfo", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/config", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/registry", tmp); mkdir(p, 0755);
++
++	if (stray_flat_ver) {
++		snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", tmp);
++		f = fopen(p, "w");
++		if (f == NULL) goto out;
++		fputs("flat=1\n", f);
++		fclose(f);
++	}
++
++	if (symlink_trap) {
++		snprintf(p, sizeof(p), "%s/outside", tmp); mkdir(p, 0700);
++		snprintf(p, sizeof(p), "%s/outside/victim.txt", tmp);
++		f = fopen(p, "w");
++		if (f == NULL) goto out;
++		fputs("SACRED\n", f);
++		fclose(f);
++		snprintf(p, sizeof(p), "%s/sensors/registry/registry", tmp);
++		if (symlink("../../outside", p) != 0) goto out;
++	} else {
++		snprintf(p, sizeof(p), "%s/sensors/registry/registry", tmp); mkdir(p, 0755);
++		snprintf(p, sizeof(p), "%s/sensors/registry/registry/dummy_0_platform.config", tmp);
++		f = fopen(p, "w");
++		if (f == NULL) goto out;
++		fputs("{}\n", f);
++		fclose(f);
++	}
++
++	if (present) {
++		snprintf(p, sizeof(p), "%s/sensors/registry/sns_reg_version", tmp);
++		f = fopen(p, "w");
++		if (f == NULL) goto out;
++		fputs("version=1\n", f);
++		fclose(f);
++	}
++
++	root = construct_root_dir(tmp, "sdsp");
++	if (root == NULL)
++		goto out;
++
++	rootfd = hexagonfs_open_root(fds, root);
++	if (rootfd < 0)
++		goto out;
++
++	d_mnt = hexagonfs_openat(fds, rootfd, rootfd, "/mnt/vendor/persist/sensors/registry/registry");
++	d_per = hexagonfs_openat(fds, rootfd, rootfd, "/persist/sensors/registry/registry");
++	if (d_mnt < 0 || d_per < 0)
++		goto out_close;
++
++	while (hexagonfs_readdir(fds, d_mnt, sizeof(ent), ent) == 0 && ent[0] != '\0') {
++		if (!strcmp(ent, "dummy_0_platform.config"))
++			saw_cfg = true;
++		if (!strcmp(ent, "registry"))
++			saw_nested_reg = true;
++	}
++
++	fd_cfg = hexagonfs_openat(fds, rootfd, rootfd,
++				  "/mnt/vendor/persist/sensors/registry/registry/dummy_0_platform.config");
++	fd_cfg2 = hexagonfs_openat(fds, rootfd, rootfd,
++				   "/persist/sensors/registry/registry/dummy_0_platform.config");
++	fd1 = hexagonfs_openat(fds, rootfd, rootfd,
++			       "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version");
++	fd2 = hexagonfs_openat(fds, rootfd, rootfd,
++			       "/persist/sensors/registry/registry/../sns_reg_version");
++
++	if (symlink_trap) {
++		int fd_vic = hexagonfs_openat(fds, rootfd, rootfd,
++					      "/mnt/vendor/persist/sensors/registry/registry/victim.txt");
++		if (fd_vic >= 0) {
++			hexagonfs_close(fds, fd_vic);
++			goto out_close;
++		}
++		if (!saw_nested_reg || fd_cfg >= 0 || fd_cfg2 >= 0)
++			goto out_close;
++	} else {
++		if (!saw_cfg || saw_nested_reg || fd_cfg < 0 || fd_cfg2 < 0)
++			goto out_close;
++		n = hexagonfs_read(fds, fd_cfg, sizeof(buf) - 1, buf);
++		if (n != 3 || strcmp(buf, "{}\n") != 0)
++			goto out_close;
++		memset(buf, 0, sizeof(buf));
++		n = hexagonfs_read(fds, fd_cfg2, sizeof(buf) - 1, buf);
++		if (n != 3 || strcmp(buf, "{}\n") != 0)
++			goto out_close;
++	}
++
++	if (present) {
++		if (fd1 < 0 || fd2 < 0)
++			goto out_close;
++		memset(buf, 0, sizeof(buf));
++		n = hexagonfs_read(fds, fd1, sizeof(buf) - 1, buf);
++		if (n != 10 || strcmp(buf, "version=1\n") != 0)
++			goto out_close;
++	} else {
++		if (fd1 != -ENOENT || fd2 != -ENOENT)
++			goto out_close;
++	}
++
++	ret = 0;
++
++out_close:
++	if (fd1 >= 0) hexagonfs_close(fds, fd1);
++	if (fd2 >= 0) hexagonfs_close(fds, fd2);
++	if (fd_cfg >= 0) hexagonfs_close(fds, fd_cfg);
++	if (fd_cfg2 >= 0) hexagonfs_close(fds, fd_cfg2);
++	if (d_mnt >= 0) hexagonfs_close(fds, d_mnt);
++	if (d_per >= 0) hexagonfs_close(fds, d_per);
++out:
++	snprintf(p, sizeof(p), "rm -rf '%s'", tmp);
++	if (system(p) != 0)
++		return 1;
++	return ret;
++}
++
+ int main(int argc, const char **argv)
+ {
+ 	int ret;
+@@ -202,6 +337,12 @@ int main(int argc, const char **argv)
+ 		return 1;
+ 	if (check_reg_version_layout(false, false))
+ 		return 1;
++	if (check_nested_registry_depth(true, false, false))
++		return 1;
++	if (check_nested_registry_depth(false, true, false))
++		return 1;
++	if (check_nested_registry_depth(false, false, true))
++		return 1;
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+
