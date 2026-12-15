@@ -16,9 +16,11 @@
  *    decodes 10-bit packed luminance), while splicing a monochrome FMT_Y10P
  *    branch into debayer_packed.frag via g_resources_lookup_data().
  * 3. libdng1 0.2.2-1 lacks V4L2_PIX_FMT_Y10P and hardcodes PHOTOMETRIC_CFA
- *    (32803) + CFARepeatPatternDim + CFAPattern. Map Y10P to 10-bit repacking
- *    (same MIPI RAW10 4-pixel/5-byte packing) and rewrite the Raw SubIFD tags
- *    to PHOTOMETRIC_LINEARRAW (34892) without CFA tags for valid monochrome DNG.
+ *    (32803) + CFARepeatPatternDim + CFAPattern plus IFD0 color-image tags.
+ *    Map Y10P to 10-bit repacking (same MIPI RAW10 4-pixel/5-byte packing),
+ *    rewrite the Raw SubIFD tags to PHOTOMETRIC_LINEARRAW (34892) without CFA
+ *    tags, and omit ColorMatrix1/2, ForwardMatrix1/2, AnalogBalance, and
+ *    AsShotNeutral so DNG 1.4 infers fColorPlanes == 1 for valid monochrome DNG.
  */
 
 #define _GNU_SOURCE
@@ -42,6 +44,12 @@
 #define TIFF_TAG_PHOTOMETRIC        262U
 #define DNG_TAG_CFAREPEATPATTERNDIM 33421U
 #define DNG_TAG_CFAPATTERN          33422U
+#define DNG_TAG_COLORMATRIX1        50721U
+#define DNG_TAG_COLORMATRIX2        50722U
+#define DNG_TAG_ANALOGBALANCE       50727U
+#define DNG_TAG_ASSHOTNEUTRAL       50728U
+#define DNG_TAG_FORWARDMATRIX1      50964U
+#define DNG_TAG_FORWARDMATRIX2      50965U
 #define TIFF_PHOTOMETRIC_CFA        32803U
 #define TIFF_PHOTOMETRIC_LINEARRAW  34892U
 
@@ -493,9 +501,17 @@ int TIFFSetField(void *tif, uint32_t tag, ...)
 		return 0;
 
 	if (is_megapixels() && tls_writing_mono) {
-		if (tag == DNG_TAG_CFAREPEATPATTERNDIM || tag == DNG_TAG_CFAPATTERN)
+		switch (tag) {
+		case DNG_TAG_CFAREPEATPATTERNDIM:
+		case DNG_TAG_CFAPATTERN:
+		case DNG_TAG_COLORMATRIX1:
+		case DNG_TAG_COLORMATRIX2:
+		case DNG_TAG_ANALOGBALANCE:
+		case DNG_TAG_ASSHOTNEUTRAL:
+		case DNG_TAG_FORWARDMATRIX1:
+		case DNG_TAG_FORWARDMATRIX2:
 			return 1;
-		if (tag == TIFF_TAG_PHOTOMETRIC) {
+		case TIFF_TAG_PHOTOMETRIC: {
 			uint32_t val;
 			va_start(ap, tag);
 			val = va_arg(ap, uint32_t);
@@ -503,6 +519,9 @@ int TIFFSetField(void *tif, uint32_t tag, ...)
 			if (val == TIFF_PHOTOMETRIC_CFA)
 				val = TIFF_PHOTOMETRIC_LINEARRAW;
 			return real_set(tif, tag, val);
+		}
+		default:
+			break;
 		}
 	}
 
