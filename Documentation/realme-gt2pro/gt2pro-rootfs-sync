@@ -64,9 +64,16 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		gt2pro-pstore-archive \
 		gt2pro-ufs-verify \
 		gt2pro-sensors-init \
+		gt2pro-deb-bundle \
 		gt2pro-rootfs-sync; do
 		install_if_present "${SRC}" "${sbin_helper}" "${ROOT}/usr/local/sbin" 0755
 	done
+	if [ -d "${SRC}/bundles" ]; then
+		for manifest_file in "${SRC}/bundles"/*.manifest; do
+			[ -f "${manifest_file}" ] || continue
+			install_if_present "${SRC}/bundles" "$(basename "${manifest_file}")" "${ROOT}/usr/local/share/gt2pro/bundles" 0644
+		done
+	fi
 	for bin_helper in \
 		gt2pro-wifi-connect \
 		gt2pro-screenshot \
@@ -205,21 +212,35 @@ LINK
 		chmod 0644 /etc/systemd/network/10-gt2pro-wlan.link
 	fi
 fi
-if [ -d /opt/wifi-debs ] && { ! command -v iw >/dev/null 2>&1 || [ ! -x /usr/sbin/rfkill ]; }; then
-	dpkg -i --force-confold /opt/wifi-debs/*.deb >/run/wifi-debs-dpkg.log 2>&1 || true
-fi
-if [ -d /opt/ssc-debs ] && { ! command -v ssccli >/dev/null 2>&1 || [ ! -x /usr/libexec/hexagonrpc/hexagonrpcd ]; }; then
-	dpkg -i --force-confold /opt/ssc-debs/*.deb >/run/ssc-debs-dpkg.log 2>&1 || true
-fi
-if [ -d /opt/ui-debs ] && { [ ! -x /usr/libexec/upowerd ] || [ ! -f /usr/share/backgrounds/gnome/blobs-d.svg ]; }; then
-	dpkg -i --force-confold /opt/ui-debs/*.deb >/run/ui-debs-dpkg.log 2>&1 || true
-fi
-if [ -d /opt/audio-debs ] && { ! command -v aplay >/dev/null 2>&1 || [ ! -d /usr/share/alsa/ucm2 ]; }; then
-	dpkg -i --force-confold /opt/audio-debs/*.deb >/run/audio-debs-dpkg.log 2>&1 || true
-fi
-if [ -d /opt/camera-debs ] && { [ ! -x /usr/bin/megapixels ] || ! command -v convert >/dev/null 2>&1 || ! command -v exiftool >/dev/null 2>&1; }; then
-	dpkg -i --force-confold /opt/camera-debs/*.deb >/run/camera-debs-dpkg.log 2>&1 || true
-fi
+early_bundle_rc=0
+run_early_bundle() {
+	bundle_name="$1"
+	shift
+	if [ -x /usr/local/sbin/gt2pro-deb-bundle ]; then
+		if ! /usr/local/sbin/gt2pro-deb-bundle install \
+			--mode direct \
+			--root / \
+			--name "${bundle_name}" \
+			--log "/run/${bundle_name}-dpkg.log" \
+			"$@"; then
+			echo "ERROR: gt2pro-early-setup: bundle ${bundle_name} failed (see /run/${bundle_name}-dpkg.log)" >&2
+			early_bundle_rc=1
+		fi
+		return 0
+	fi
+	if [ -d "/opt/${bundle_name}" ]; then
+		echo "ERROR: gt2pro-early-setup: /usr/local/sbin/gt2pro-deb-bundle missing for /opt/${bundle_name}" >&2
+		early_bundle_rc=1
+	fi
+}
+
+run_early_bundle wifi-debs --check iw --check rfkill
+run_early_bundle ssc-debs --check hexagonrpcd
+run_early_bundle ui-debs --check upower --check file:/usr/share/backgrounds/gnome/blobs-d.svg --check gnome-console --check gnome-system-monitor
+run_early_bundle audio-debs --check alsa-ucm-conf
+run_early_bundle camera-debs --check megapixels --check imagemagick --check libimage-exiftool-perl
+run_early_bundle modem-debs --check rmtfs --check libqmi-utils
+run_early_bundle gps-debs --check gpsd --check gpsd-tools
 if [ -f /usr/share/glib-2.0/schemas/me.gapixels.Megapixels.gschema.xml ] && \
 	[ -x /usr/share/megapixels/postprocess.sh ] && \
 	[ ! -f /usr/share/glib-2.0/schemas/99_gt2pro_megapixels.gschema.override ]; then
@@ -251,6 +272,7 @@ if [ -d /sys/class/net/usb0 ]; then
 	ip link set usb0 up 2>/dev/null || true
 fi
 echo "DEBIAN-ROOTFS-PID1-START" > /dev/kmsg 2>/dev/null || true
+exit "${early_bundle_rc}"
 EOF
 chmod 0755 "${ROOT}/usr/local/sbin/gt2pro-early-setup"
 

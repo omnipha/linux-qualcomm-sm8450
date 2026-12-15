@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Isolated tests for gt2pro-deb-bundle, gt2pro-rootfs-sync, and #119 bundles.
+
+Runs purely inside temporary directories and unprivileged user/mount
+namespaces (unshare -Ur -m) with synthetic configs/identities, leaving
+live / completely untouched.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+HELPER = REPO_ROOT / "Documentation/realme-gt2pro/gt2pro-deb-bundle"
+ROOTFS_SYNC = REPO_ROOT / "Documentation/realme-gt2pro/gt2pro-rootfs-sync"
+BUNDLES_DIR = REPO_ROOT / "Documentation/realme-gt2pro/bundles"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def chmod_tree_0755(root: Path, base: Path) -> None:
+    cur = root
+    while True:
+        cur.chmod(0o755)
+        if cur == base or cur.parent == cur:
+            break
+        cur = cur.parent
+
+
+def build_synth_deb(
+    out_dir: Path,
+    pkg: str,
+    ver: str = "1.0-1",
+    arch: str = "arm64",
+    depends: str = "",
+    files: dict[str, str] | None = None,
+    conffiles: list[str] | None = None,
+    postinst: str | None = None,
+) -> Path:
+    """Build a synthetic .deb archive with dpkg-deb --build."""
+    stage = out_dir / f"_build_{pkg}_{ver}"
+    if stage.exists():
+        shutil.rmtree(stage)
+    debian_dir = stage / "DEBIAN"
+    debian_dir.mkdir(parents=True)
+    stage.chmod(0o755)
+    debian_dir.chmod(0o755)
+
+    ctrl = [
+        f"Package: {pkg}",
+        f"Version: {ver}",
+        f"Architecture: {arch}",
+        "Maintainer: Synthetic Test <test@example.invalid>",
+        "Description: Synthetic test package for gt2pro-deb-bundle",
+    ]
+    if depends:
+        ctrl.append(f"Depends: {depends}")
+    ctrl_path = debian_dir / "control"
+    ctrl_path.write_text("\n".join(ctrl) + "\n", encoding="utf-8")
+    ctrl_path.chmod(0o644)
+
+    for rel, content in (files or {}).items():
+        target = stage / rel.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        chmod_tree_0755(target.parent, stage)
+        target.write_text(content, encoding="utf-8")
+        target.chmod(0o644)
+
+    if conffiles:
+        cf_path = debian_dir / "conffiles"
+        cf_path.write_text("\n".join(conffiles) + "\n", encoding="utf-8")
+        cf_path.chmod(0o644)
+
+    if postinst is not None:
+        pi = debian_dir / "postinst"
+        pi.write_text(postinst, encoding="utf-8")
+        pi.chmod(0o755)
+
+    deb_name = f"{pkg}_{ver}_{arch}.deb"
+    deb_path = out_dir / deb_name
+    subprocess.run(
+        ["dpkg-deb", "--build", "--root-owner-group", str(stage), str(deb_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    shutil.rmtree(stage)
+    return deb_path
+
+
+def write_manifest(path: Path, debs: list[tuple[str, str, str, Path]]) -> None:
+    lines = ["# Synthetic test manifest"]
+    for pkg, ver, arch, deb_path in debs:
+        lines.append(f"{pkg}\t{ver}\t{arch}\t{sha256_file(deb_path)}\t{deb_path.name}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def init_synth_dpkg_root(root: Path, status_text: str = "") -> None:
+    """Create minimal synthetic dpkg admindir & filesystem skeleton."""
+    root.mkdir(parents=True, exist_ok=True)
+    root.chmod(0o755)
+    for sub in (
+        "etc/default",
+        "etc/alternatives",
+        "opt",
+        "run",
+        "tmp",
+        "var/lib/dpkg/info",
+        "var/lib/dpkg/updates",
+        "var/lib/dpkg/triggers",
+        "var/lib/dpkg/alternatives",
+        "var/log",
+    ):
+        d = root / sub
+        d.mkdir(parents=True, exist_ok=True)
+        chmod_tree_0755(d, root)
+    (root / "var/lib/dpkg/status").write_text(status_text, encoding="utf-8")
+
+
+def unshare_available() -> bool:
+    return subprocess.run(["unshare", "-Ur", "true"], capture_output=True).returncode == 0
+
+
+def unshare_overlay_available() -> bool:
+    script = (
+        "set -e; "
+        'd=$(mktemp -d /tmp/gt2pro-cap.XXXXXX); '
+        'mkdir -p "$d/u" "$d/w" "$d/m"; '
+        'if mount -t overlay overlay -o lowerdir=/usr,upperdir="$d/u",workdir="$d/w" "$d/m" 2>/dev/null; then '
+        'umount "$d/m"; rm -rf "$d"; exit 0; fi; '
+        'rm -rf "$d" 2>/dev/null || true; exit 1'
+    )
+    res = subprocess.run(["unshare", "-Ur", "-m", "sh", "-c", script], capture_output=True)
+    return res.returncode == 0
+
+
+class DebBundleUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gt2pro-test-"))
+        self.tmp.chmod(0o755)
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.root = self.tmp / "root"
+        init_synth_dpkg_root(self.root)
+        self.arch = subprocess.check_output(
+            ["dpkg", "--print-architecture"], text=True
+        ).strip()
+
+    def run_helper(self, *args: str, userns: bool = False) -> subprocess.CompletedProcess[str]:
+        cmd = [str(HELPER), *args]
+        if userns:
+            cmd = ["unshare", "-Ur", *cmd]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    def test_missing_bundle_skips_cleanly(self) -> None:
+        absent = self.tmp / "does-not-exist"
+        empty = self.tmp / "empty-dir"
+        empty.mkdir()
+
+        for src in (absent, empty):
+            for cmd in ("verify", "stage"):
+                res = self.run_helper(
+                    cmd,
+                    "--name", "modem-debs",
+                    "--src", str(src),
+                    "--root", str(self.root),
+                    "--mode", "root",
+                    "--manifest", str(BUNDLES_DIR / "modem-debs.manifest"),
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("SKIP: modem-debs: bundle absent", res.stdout)
+
+        res = self.run_helper(
+            "install",
+            "--name", "gps-debs",
+            "--root", str(self.root),
+            "--mode", "root",
+            "--manifest", str(BUNDLES_DIR / "gps-debs.manifest"),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("SKIP: gps-debs: bundle absent", res.stdout)
+        self.assertFalse((self.root / "opt/modem-debs").exists())
+
+    def test_partial_and_corrupt_bundle_rejected(self) -> None:
+        src = self.tmp / "partial-src"
+        src.mkdir()
+        deb1 = build_synth_deb(src, "synth-a", "1.0-1", self.arch, files={"/etc/synth-a.conf": "ok\n"})
+        deb2 = build_synth_deb(src, "synth-b", "1.0-1", self.arch, files={"/etc/synth-b.conf": "ok\n"})
+        manifest = self.tmp / "partial.manifest"
+        write_manifest(manifest, [("synth-a", "1.0-1", self.arch, deb1), ("synth-b", "1.0-1", self.arch, deb2)])
+
+        # Remove second deb -> partial bundle must fail without staging anything.
+        deb2.unlink()
+        res = self.run_helper(
+            "stage", "--name", "test-debs", "--src", str(src),
+            "--root", str(self.root), "--mode", "root", "--manifest", str(manifest),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("partial bundle: missing", res.stderr)
+        self.assertFalse((self.root / "opt/test-debs").exists())
+
+        # Recreate deb2 with tampered content -> sha256 mismatch must fail.
+        deb2.write_bytes(b"corrupted-data")
+        res = self.run_helper(
+            "verify", "--name", "test-debs", "--src", str(src), "--manifest", str(manifest),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("sha256 mismatch", res.stderr)
+
+        # Valid deb with wrong version relative to manifest -> metadata mismatch.
+        deb2_wrong = build_synth_deb(src, "synth-b", "2.0-1", self.arch)
+        deb2_wrong.rename(deb2)
+        manifest_bad = self.tmp / "badmeta.manifest"
+        write_manifest(manifest_bad, [("synth-a", "1.0-1", self.arch, deb1), ("synth-b", "1.0-1", self.arch, deb2)])
+        res = self.run_helper(
+            "verify", "--name", "test-debs", "--src", str(src), "--manifest", str(manifest_bad),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("metadata mismatch", res.stderr)
+
+        # Unmanifested partial bundle missing --check package must fail.
+        unman = self.tmp / "unman"
+        unman.mkdir()
+        build_synth_deb(unman, "synth-only", "1.0-1", self.arch)
+        res = self.run_helper(
+            "verify", "--name", "unman-debs", "--src", str(unman),
+            "--check", "synth-only", "--check", "synth-missing",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing .deb for required package 'synth-missing'", res.stderr)
+
+    def test_populated_install_confold_and_idempotence(self) -> None:
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        src = self.tmp / "ok-src"
+        src.mkdir()
+        user_cfg = self.root / "etc/default/synth-gps"
+        user_cfg.write_text("# user-customized config\nDEVICES=\"/dev/pts/9\"\n", encoding="utf-8")
+
+        deb_lib = build_synth_deb(
+            src, "synth-lib", "1.2-1", self.arch,
+            files={"/usr/share/doc/synth-lib/readme": "lib\n"},
+        )
+        deb_app = build_synth_deb(
+            src, "synth-app", "1.2-1", self.arch,
+            depends="synth-lib (= 1.2-1)",
+            files={
+                "/etc/default/synth-gps": "# default upstream config\nDEVICES=\"\"\n",
+                "/usr/share/synth-app/marker": "present\n",
+            },
+            conffiles=["/etc/default/synth-gps"],
+        )
+        manifest = self.tmp / "ok.manifest"
+        write_manifest(
+            manifest,
+            [("synth-lib", "1.2-1", self.arch, deb_lib), ("synth-app", "1.2-1", self.arch, deb_app)],
+        )
+        log_file = self.tmp / "stage.log"
+
+        res = self.run_helper(
+            "stage", "--name", "synth-debs", "--src", str(src),
+            "--root", str(self.root), "--mode", "root",
+            "--manifest", str(manifest),
+            "--check", "synth-app",
+            "--check", "file:/usr/share/synth-app/marker",
+            "--log", str(log_file),
+            userns=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("OK: synth-debs: installed and verified (2 debs)", res.stdout)
+
+        # User conffile preserved (--force-confold)
+        self.assertEqual(
+            user_cfg.read_text(encoding="utf-8"),
+            "# user-customized config\nDEVICES=\"/dev/pts/9\"\n",
+        )
+        self.assertTrue((self.root / "etc/default/synth-gps.dpkg-dist").is_file())
+        self.assertTrue((self.root / "opt/synth-debs/MANIFEST").is_file())
+
+        # dpkg -V clean on installed root
+        verify = subprocess.run(
+            ["dpkg", f"--root={self.root}", f"--admindir={self.root / 'var/lib/dpkg'}", "-V", "synth-lib", "synth-app"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+
+        # Second run must be idempotent and skip dpkg -i (even if .dpkg-dist removed).
+        (self.root / "etc/default/synth-gps.dpkg-dist").unlink()
+        log2 = self.tmp / "stage2.log"
+        res2 = self.run_helper(
+            "stage", "--name", "synth-debs", "--src", str(src),
+            "--root", str(self.root), "--mode", "root",
+            "--manifest", str(manifest),
+            "--check", "synth-app",
+            "--check", "file:/usr/share/synth-app/marker",
+            "--log", str(log2),
+            userns=True,
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("SKIP: synth-debs: already installed (idempotent)", res2.stdout)
+        self.assertFalse((self.root / "etc/default/synth-gps.dpkg-dist").exists())
+
+        # Also test install subcommand idempotence directly from staged /opt/synth-debs
+        res3 = self.run_helper(
+            "install", "--name", "synth-debs",
+            "--root", str(self.root), "--mode", "root",
+            "--check", "synth-app",
+            "--check", "file:/usr/share/synth-app/marker",
+            userns=True,
+        )
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        self.assertIn("SKIP: synth-debs: already installed (idempotent)", res3.stdout)
+
+    def test_failing_install_reports_error(self) -> None:
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        # Case A: unsatisfied dependency causes dpkg -i failure (nonzero exit)
+        src = self.tmp / "fail-src"
+        src.mkdir()
+        deb_bad = build_synth_deb(
+            src, "synth-broken", "1.0-1", self.arch,
+            depends="nonexistent-dep-pkg (>= 9.9)",
+        )
+        manifest = self.tmp / "fail.manifest"
+        write_manifest(manifest, [("synth-broken", "1.0-1", self.arch, deb_bad)])
+        log_file = self.tmp / "fail.log"
+        res = self.run_helper(
+            "stage", "--name", "fail-debs", "--src", str(src),
+            "--root", str(self.root), "--mode", "root",
+            "--manifest", str(manifest), "--log", str(log_file),
+            userns=True,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("dpkg -i failed", res.stderr)
+        self.assertIn("nonexistent-dep-pkg", log_file.read_text(encoding="utf-8"))
+
+        # Case B: post-install verification failure when --check file: is absent
+        src2 = self.tmp / "missfile-src"
+        src2.mkdir()
+        deb_ok = build_synth_deb(src2, "synth-ok", "1.0-1", self.arch)
+        manifest2 = self.tmp / "missfile.manifest"
+        write_manifest(manifest2, [("synth-ok", "1.0-1", self.arch, deb_ok)])
+        res2 = self.run_helper(
+            "stage", "--name", "missfile-debs", "--src", str(src2),
+            "--root", str(self.root), "--mode", "root",
+            "--manifest", str(manifest2),
+            "--check", "file:/usr/share/never-created",
+            userns=True,
+        )
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("post-install verification failed: file:/usr/share/never-created", res2.stderr)
+
+    def test_rootfs_sync_generates_valid_early_setup(self) -> None:
+        sync_root = self.tmp / "sync-root"
+        (sync_root / "etc/systemd/system").mkdir(parents=True)
+        (sync_root / "etc/udev/rules.d").mkdir(parents=True)
+        (sync_root / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+        (sync_root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+
+        cmd = [
+            str(ROOTFS_SYNC), "--root", str(sync_root),
+            "--src", str(REPO_ROOT / "Documentation/realme-gt2pro"),
+        ]
+        if unshare_available():
+            cmd = ["unshare", "-Ur", *cmd]
+
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((sync_root / "usr/local/sbin/gt2pro-deb-bundle").is_file())
+        self.assertTrue((sync_root / "usr/local/sbin/gt2pro-early-setup").is_file())
+        for bname in ("ui-debs", "modem-debs", "gps-debs"):
+            self.assertTrue(
+                (sync_root / "usr/local/share/gt2pro/bundles" / f"{bname}.manifest").is_file()
+            )
+        sh_check = subprocess.run(
+            ["sh", "-n", str(sync_root / "usr/local/sbin/gt2pro-early-setup")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
+        early_text = (sync_root / "usr/local/sbin/gt2pro-early-setup").read_text(encoding="utf-8")
+        self.assertIn("run_early_bundle modem-debs --check rmtfs --check libqmi-utils", early_text)
+        self.assertIn("run_early_bundle gps-debs --check gpsd --check gpsd-tools", early_text)
+        self.assertIn("gnome-console --check gnome-system-monitor", early_text)
+
+
+def copy_into_chroot(src_path: Path, root: Path, copied_libs: set[str]) -> None:
+    """Copy a host binary/script and its ELF shared library dependencies into root."""
+    if not src_path.exists():
+        return
+    real = src_path.resolve()
+    rel = real.relative_to("/")
+    # Ensure everything lives under usr/ so /bin -> usr/bin, /lib -> usr/lib symlinks work.
+    if rel.parts[0] in ("bin", "sbin", "lib"):
+        rel = Path("usr") / rel
+    dst = root / rel
+    if not dst.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        chmod_tree_0755(dst.parent, root)
+        shutil.copy2(real, dst)
+        dst.chmod(0o755)
+    # Also preserve original symlink path if src_path was a symlink (e.g. /usr/bin/sh -> dash)
+    link_rel = src_path.relative_to("/")
+    if link_rel.parts[0] in ("bin", "sbin", "lib"):
+        link_rel = Path("usr") / link_rel
+    link_dst = root / link_rel
+    if link_dst != dst and not link_dst.exists():
+        link_dst.parent.mkdir(parents=True, exist_ok=True)
+        chmod_tree_0755(link_dst.parent, root)
+        shutil.copy2(real, link_dst)
+        link_dst.chmod(0o755)
+
+    ldd = subprocess.run(["ldd", str(real)], capture_output=True, text=True)
+    if ldd.returncode == 0:
+        for tok in ldd.stdout.split():
+            if tok.startswith("/") and tok not in copied_libs:
+                copied_libs.add(tok)
+                lib_p = Path(tok)
+                if lib_p.exists():
+                    lib_real = lib_p.resolve()
+                    lib_rel = lib_p.relative_to("/")
+                    if lib_rel.parts[0] in ("bin", "sbin", "lib"):
+                        lib_rel = Path("usr") / lib_rel
+                    lib_dst = root / lib_rel
+                    lib_dst.parent.mkdir(parents=True, exist_ok=True)
+                    chmod_tree_0755(lib_dst.parent, root)
+                    if not lib_dst.exists():
+                        shutil.copy2(lib_real, lib_dst)
+                        lib_dst.chmod(0o755)
+
+
+def copy_tree_writable(src: Path, dst: Path) -> None:
+    if not src.exists():
+        return
+    for p in src.rglob("*"):
+        rel = p.relative_to(src)
+        target = dst / rel
+        if p.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+            target.chmod(0o755)
+        elif p.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.parent.chmod(0o755)
+            shutil.copy2(p, target)
+            target.chmod(0o755 if (p.stat().st_mode & 0o111) else 0o644)
+
+
+class RealBundleIsolatedChrootTests(unittest.TestCase):
+    """End-to-end isolated chroot test against populated out/{ui,modem,gps}-debs."""
+
+    def test_real_bundles_in_unshare_chroot(self) -> None:
+        for bname in ("ui-debs", "modem-debs", "gps-debs"):
+            bdir = REPO_ROOT / "out" / bname
+            if not bdir.is_dir() or not list(bdir.glob("*.deb")):
+                self.skipTest(f"{bdir} not populated")
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        # Reconstruct pre-2026-12-10 base package stanzas from /var/lib/dpkg/status
+        # (only metadata, zero secrets/configs/user data).
+        dpkg_log = Path("/var/log/dpkg.log")
+        status_path = Path("/var/lib/dpkg/status")
+        if not dpkg_log.is_file() or not status_path.is_file():
+            self.skipTest("dpkg.log / status unavailable")
+
+        post_base = set()
+        for line in dpkg_log.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[2] == "install":
+                post_base.add(parts[3].split(":")[0])
+
+        base_stanzas = []
+        for stanza in status_path.read_text(encoding="utf-8", errors="ignore").strip().split("\n\n"):
+            pkg = st = None
+            for l in stanza.splitlines():
+                if l.startswith("Package: "):
+                    pkg = l.split(": ", 1)[1].strip()
+                elif l.startswith("Status: "):
+                    st = l.split(": ", 1)[1].strip()
+            if pkg and st == "install ok installed" and pkg not in post_base:
+                base_stanzas.append(stanza)
+
+        with tempfile.TemporaryDirectory(prefix="gt2pro-chroot-", dir="/tmp") as td:
+            td_path = Path(td)
+            td_path.chmod(0o755)
+            root = td_path / "root"
+            for sub in (
+                "usr/bin",
+                "usr/sbin",
+                "usr/lib",
+                "usr/local/bin",
+                "usr/local/sbin",
+                "usr/local/lib",
+                "usr/local/share",
+                "etc/default",
+                "etc/alternatives",
+                "etc/systemd/system/multi-user.target.wants",
+                "etc/systemd/system/sockets.target.wants",
+                "etc/udev/rules.d",
+                "etc/ssh/sshd_config.d",
+                "var/lib/dpkg/info",
+                "var/lib/dpkg/updates",
+                "var/lib/dpkg/triggers",
+                "var/lib/dpkg/alternatives",
+                "var/lib/systemd/deb-systemd-helper-enabled",
+                "var/log",
+                "run",
+                "tmp",
+                "dev",
+                "opt",
+                "root",
+                "home/user",
+            ):
+                d = root / sub
+                d.mkdir(parents=True, exist_ok=True)
+                chmod_tree_0755(d, td_path)
+
+            copied_libs: set[str] = set()
+            runtime_bins = [
+                "/bin/sh", "/bin/dash", "/bin/bash",
+                "/usr/bin/env", "/usr/bin/dpkg", "/usr/bin/dpkg-deb",
+                "/usr/bin/dpkg-query", "/usr/bin/dpkg-divert", "/usr/bin/dpkg-split",
+                "/usr/bin/dpkg-statoverride", "/usr/bin/dpkg-realpath",
+                "/usr/bin/dpkg-maintscript-helper", "/usr/bin/update-alternatives",
+                "/usr/bin/deb-systemd-helper", "/usr/bin/deb-systemd-invoke",
+                "/usr/bin/perl", "/usr/bin/awk", "/usr/bin/mawk",
+                "/usr/bin/sed", "/usr/bin/grep", "/usr/bin/install",
+                "/usr/bin/mkdir", "/usr/bin/rm", "/usr/bin/mv", "/usr/bin/cp",
+                "/usr/bin/ln", "/usr/bin/chmod", "/usr/bin/chown",
+                "/usr/bin/cat", "/usr/bin/printf", "/usr/bin/tar",
+                "/usr/bin/gzip", "/usr/bin/xz", "/usr/bin/zstd",
+                "/usr/bin/sha256sum", "/usr/bin/mktemp", "/usr/bin/find",
+                "/usr/bin/basename", "/usr/bin/dirname", "/usr/bin/realpath",
+                "/usr/bin/tr", "/usr/bin/sort", "/usr/bin/touch",
+                "/usr/bin/sleep", "/usr/bin/getent", "/usr/bin/id",
+                "/usr/bin/stat", "/usr/bin/readlink", "/usr/bin/true",
+                "/usr/bin/false", "/usr/bin/cut", "/usr/bin/head",
+                "/usr/bin/tail", "/usr/bin/wc", "/usr/bin/test",
+                "/usr/bin/diff", "/usr/bin/cmp", "/usr/bin/xargs",
+                "/usr/bin/expr", "/usr/bin/uname", "/usr/bin/which",
+                "/usr/bin/dpkg-trigger", "/usr/bin/run-parts",
+                "/usr/sbin/ldconfig", "/usr/sbin/start-stop-daemon",
+                "/usr/sbin/useradd", "/usr/sbin/groupadd", "/usr/sbin/usermod",
+                "/usr/sbin/update-rc.d", "/usr/sbin/aa-enabled",
+            ]
+            for bp in runtime_bins:
+                copy_into_chroot(Path(bp), root, copied_libs)
+
+            # Copy minimal perl/dpkg/adduser runtime data needed by Debian maintainer scripts.
+            for tree in (
+                "/usr/lib/aarch64-linux-gnu/perl-base",
+                "/usr/share/perl5",
+                "/usr/share/dpkg",
+                "/usr/share/adduser",
+            ):
+                p = Path(tree)
+                copy_tree_writable(p, root / p.relative_to("/"))
+
+            (root / "etc/passwd").write_text(
+                "root:x:0:0:root:/root:/bin/sh\n"
+                "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
+                "gpsd:*:100:20:GPSD system user:/run/gpsd:/bin/false\n"
+                "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+                encoding="utf-8",
+            )
+            (root / "etc/shadow").write_text(
+                "root:*:19000:0:99999:7:::\n"
+                "daemon:*:19000:0:99999:7:::\n"
+                "gpsd:!:19000::::::\n"
+                "nobody:*:19000:0:99999:7:::\n",
+                encoding="utf-8",
+            )
+            (root / "etc/group").write_text(
+                "root:x:0:\n"
+                "daemon:x:1:\n"
+                "dialout:x:20:\n"
+                "nogroup:x:65534:\n",
+                encoding="utf-8",
+            )
+            (root / "var/lib/dpkg/status").write_text(
+                "\n\n".join(base_stanzas) + "\n", encoding="utf-8"
+            )
+            # Custom synthetic /etc/default/gpsd must be preserved by --force-confold
+            (root / "etc/default/gpsd").write_text(
+                '# Synthetic custom gpsd config\nDEVICES="/dev/pts/42"\nGPSD_OPTIONS=""\nUSBAUTO="false"\n',
+                encoding="utf-8",
+            )
+
+            inner = textwrap.dedent(f"""\
+                set -eu
+                export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
+                TD="{td_path}"
+                ln -s usr/bin "$TD/root/bin"
+                ln -s usr/sbin "$TD/root/sbin"
+                ln -s usr/lib "$TD/root/lib"
+                touch "$TD/root/dev/null" "$TD/root/dev/urandom"
+                mount --bind /dev/null "$TD/root/dev/null"
+                mount --bind /dev/urandom "$TD/root/dev/urandom"
+                cleanup() {{
+                    umount "$TD/root/dev/null" 2>/dev/null || true
+                    umount "$TD/root/dev/urandom" 2>/dev/null || true
+                }}
+                trap cleanup EXIT
+                chroot "$TD/root" /sbin/ldconfig
+
+                "{ROOTFS_SYNC}" --root "$TD/root" --src "{REPO_ROOT / 'Documentation/realme-gt2pro'}"
+
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name ui-debs \
+                    --src "{REPO_ROOT / 'out/ui-debs'}" \
+                    --manifest "{BUNDLES_DIR / 'ui-debs.manifest'}" \
+                    --check upower --check file:/usr/share/backgrounds/gnome/blobs-d.svg \
+                    --check gnome-console --check gnome-system-monitor \
+                    --log "$TD/ui.log"
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name modem-debs \
+                    --src "{REPO_ROOT / 'out/modem-debs'}" \
+                    --manifest "{BUNDLES_DIR / 'modem-debs.manifest'}" \
+                    --check rmtfs --check libqmi-utils \
+                    --log "$TD/modem.log"
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name gps-debs \
+                    --src "{REPO_ROOT / 'out/gps-debs'}" \
+                    --manifest "{BUNDLES_DIR / 'gps-debs.manifest'}" \
+                    --check gpsd --check gpsd-tools \
+                    --log "$TD/gps.log"
+
+                chroot "$TD/root" dpkg -V gnome-console gnome-system-monitor rmtfs libqmi-utils gpsd gpsd-tools
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Status}}\\n' \
+                    gnome-console gnome-system-monitor rmtfs libqmi-utils gpsd gpsd-tools
+
+                grep -Fxq 'ExecStart=/usr/bin/rmtfs -r -P -s' "$TD/root/usr/lib/systemd/system/rmtfs.service"
+                [ ! -e "$TD/root/etc/systemd/system/multi-user.target.wants/rmtfs-dir.service" ]
+                grep -Fq 'DEVICES="/dev/pts/42"' "$TD/root/etc/default/gpsd"
+
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name modem-debs \
+                    --src "{REPO_ROOT / 'out/modem-debs'}" \
+                    --manifest "{BUNDLES_DIR / 'modem-debs.manifest'}" \
+                    --check rmtfs --check libqmi-utils
+                chroot "$TD/root" env TMPDIR=/tmp /usr/local/sbin/gt2pro-early-setup
+                grep -Fq 'SKIP: modem-debs: already installed (idempotent)' "$TD/root/run/modem-debs-dpkg.log"
+                grep -Fq 'SKIP: gps-debs: already installed (idempotent)' "$TD/root/run/gps-debs-dpkg.log"
+            """)
+
+            res = subprocess.run(
+                ["unshare", "-Ur", "-m", "sh", "-c", inner],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            for pkg in ("gnome-console", "gnome-system-monitor", "rmtfs", "libqmi-utils", "gpsd", "gpsd-tools"):
+                self.assertIn(f"{pkg}\t", res.stdout)
+                self.assertIn("install ok installed", res.stdout)
+            self.assertIn("SKIP: modem-debs: already installed (idempotent)", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

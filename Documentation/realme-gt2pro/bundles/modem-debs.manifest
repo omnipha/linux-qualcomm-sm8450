@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Offline Debian forky/main arm64 bundle manifest: modem-debs
+# Includes rmtfs (-r -P -s), libqmi-utils (qmicli), and their self-contained
+# non-base forky/main runtime dependencies.
+# Format: <package> <version> <arch> <sha256> <filename>
+libmbim-glib4	1.34.0-1+b1	arm64	a84671184915d94e1a2a5a52950e3879c568fd38264c66a703fb895dc609c8b9	libmbim-glib4_1.34.0-1+b1_arm64.deb
+libmbim-proxy	1.34.0-1+b1	arm64	e39efb20454e5db25d2612d157b4e2710b990356a143ad01eb67e1982b12816f	libmbim-proxy_1.34.0-1+b1_arm64.deb
+libqmi-glib5	1.38.0-1+b1	arm64	435a53f48c1f33410868f8bdb8d811f902e25f3fb9087e021cfe69b5d2c5881c	libqmi-glib5_1.38.0-1+b1_arm64.deb
+libqmi-proxy	1.38.0-1+b1	arm64	d55e59e475cda9ea1641f763bc70fd8b900bb02fe89faf112820f4c0cf511a14	libqmi-proxy_1.38.0-1+b1_arm64.deb
+libqmi-utils	1.38.0-1+b1	arm64	9b0bdba33ea47369caf677bc74687ef61fd84b2c415edfc57df6a6c0e7fc376a	libqmi-utils_1.38.0-1+b1_arm64.deb
+libqrtr-glib0	1.4.0-1+b1	arm64	b994d3d4d02eb8243afc37db7a2e2c8e62664356c52444d1a1a543921c51673a	libqrtr-glib0_1.4.0-1+b1_arm64.deb
+libqrtr1	1.2-1	arm64	094ff5a68425c486109ca9c5908ae478bd4f590affdcb1e93e8032bcc67adfe7	libqrtr1_1.2-1_arm64.deb
+rmtfs	1.3-1	arm64	2e28fa91f2ce1fbff490a1cbd6ec0ba422a332832f3410e9eae473b2e8a5f1ea	rmtfs_1.3-1_arm64.deb

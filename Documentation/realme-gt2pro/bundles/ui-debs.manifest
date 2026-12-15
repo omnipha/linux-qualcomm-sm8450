@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Offline Debian forky/main arm64 bundle manifest: ui-debs
+# Includes upower, gnome-backgrounds, iw, rfkill, gnome-console,
+# gnome-system-monitor, and their non-base forky/main runtime dependencies.
+# (libupower-glib3, libgudev-1.0-0, libpolkit-gobject-1-0 are in base rootfs.)
+# Format: <package> <version> <arch> <sha256> <filename>
+gnome-backgrounds	51.0.1-1	all	9aaf278e9ccbf50767854c6ed886db99fb1d9da9d65fd5806f24441fe90fad54	gnome-backgrounds_51.0.1-1_all.deb
+gnome-console	51.0-2	arm64	79318a88de90c23d818927ecf04ca8fded58659bdbd4ae6bd7239f548387f9f6	gnome-console_51.0-2_arm64.deb
+gnome-system-monitor	51.1-1	arm64	5402654073cef954332775d04a420c8d64a9c68c2af6f281f64ff8b004389c6a	gnome-system-monitor_51.1-1_arm64.deb
+iw	6.17-1+b1	arm64	7435913b691a6608f43fd4f7e927cc6503796ea62072ee5a50b4bc6e97d8123a	iw_6.17-1+b1_arm64.deb
+libcairomm-1.16-1	1.18.1-1	arm64	3978d29c85805bba5731d8b0f8b153ed4bb2c7f740b6740628851916db8a5b5f	libcairomm-1.16-1_1.18.1-1_arm64.deb
+libglibmm-2.68-1t64	2.90.0-1	arm64	4f06bbea4fa53ccca04ed8b3d83795483d9f6938cf8128f24cd176b21bdf6090	libglibmm-2.68-1t64_2.90.0-1_arm64.deb
+libgtkmm-4.0-0	4.24.0-2	arm64	a8b7d745de02b994220a0de8c6251a09b04b66f0728e8f00eeac0f8dae674f39	libgtkmm-4.0-0_4.24.0-2_arm64.deb
+libgtop-2.0-11	2.41.3-2+b2	arm64	1d6ab8d239f4fdd126f74c77e3d4c9ac6053260bc6f77df1416d2aa3c599e6df	libgtop-2.0-11_2.41.3-2+b2_arm64.deb
+libgtop2-common	2.41.3-2	all	c6d347abaeba81fe66c97544a316628f97ea57df4b73de77711b369927a29542	libgtop2-common_2.41.3-2_all.deb
+libimobiledevice-1.0-6	1.4.0+git20251127-2+b1	arm64	00fe936a13ab631993b43af017b284754aae2c649225c19706427f0f22129aa1	libimobiledevice-1.0-6_1.4.0+git20251127-2+b1_arm64.deb
+libimobiledevice-glue-1.0-0	1.3.3-3	arm64	dba66e5e35ca2c0c19789f656a2fb9708151b4424d94e1e61392b5d0ae8ff7f3	libimobiledevice-glue-1.0-0_1.3.3-3_arm64.deb
+libnl-3-200	3.12.0-2+b1	arm64	325179125aded39bed3732cfd02b6949db1058354ba8ab6762fdd320788f08eb	libnl-3-200_3.12.0-2+b1_arm64.deb
+libnl-genl-3-200	3.12.0-2+b1	arm64	c6cdfd92029b1964482adcb37f542f18d15a3bcc5072185a1ce5c28e46849749	libnl-genl-3-200_3.12.0-2+b1_arm64.deb
+libpangomm-2.48-1t64	2.58.0-1	arm64	0c475d4d614bfd56f0533cb11d175213e564c6901998283c27a3f92e46057b50	libpangomm-2.48-1t64_2.58.0-1_arm64.deb
+libplist-2.0-12	2.8.1-1	arm64	a735d6f5ea3b3db6240cdb129630365e545a401af1d662f7c44465ba78a12f0e	libplist-2.0-12_2.8.1-1_arm64.deb
+libsigc++-3.0-0	3.6.0-3	arm64	c83f644e7148eb4b2bb89bb7261e4707b3d82d5927024bf38b645ec03a86c583	libsigc++-3.0-0_3.6.0-3_arm64.deb
+libsimdutf35	9.3.0+really9.1.2-1	arm64	8cbe586d1a4f8be1e2628b3581180563c3bb039a6576c100d0e13d54f55f1597	libsimdutf35_9.3.0+really9.1.2-1_arm64.deb
+libusbmuxd-2.0-7	2.1.1-1+b2	arm64	2af41981ebdfc53102559e1c7149c0ac4cae46279a685de53842b847bc5d18a7	libusbmuxd-2.0-7_2.1.1-1+b2_arm64.deb
+libvte-2.91-common	0.84.1-1+b1	arm64	bef7c4ecb36774bbd0a16e5d1b76220c032625a28369b96f7d037aadc873a9ef	libvte-2.91-common_0.84.1-1+b1_arm64.deb
+libvte-2.91-gtk4-0	0.84.1-1+b1	arm64	e2458be5dc27f6571ad659bd3e66a4670afdf3abeaf79c116078cb408a7f1d04	libvte-2.91-gtk4-0_0.84.1-1+b1_arm64.deb
+rfkill	2.42.4-1	arm64	25abb34bbf4ffbd8d009488c519e85143474f94a25d19a071e366bda9f288eb0	rfkill_2.42.4-1_arm64.deb
+upower	1.91.5-1+b1	arm64	bef2074729645b1bf0fc35391d5a543be9fe3b067f1d3dc000516ea9d1a8e0d5	upower_1.91.5-1+b1_arm64.deb

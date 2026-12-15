@@ -1,0 +1,493 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Reproducible offline .deb bundle verifier, stager, and installer for
+# realme GT 2 Pro (SM8450 / mb009).
+#
+# Supports three commands:
+#   verify   Verify bundle files against an explicit manifest and/or SHA256SUMS
+#   stage    Verify source bundle, stage into <root>/opt/<name>, and install
+#   install  Verify <root>/opt/<name> and install if not already present
+
+set -eu
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:${PATH}}"
+if [ -n "${TMPDIR:-}" ] && [ ! -d "${TMPDIR}" ]; then
+	export TMPDIR=/tmp
+fi
+
+CMD="${1:-}"
+if [ -z "${CMD}" ] || [ "${CMD}" = "-h" ] || [ "${CMD}" = "--help" ]; then
+	cat <<'EOF'
+Usage: gt2pro-deb-bundle <verify|stage|install> [OPTIONS]
+
+Options:
+  --name NAME       Bundle name (e.g. ui-debs, modem-debs, gps-debs)
+  --src DIR         Source bundle directory (verify, stage)
+  --root DIR        Target root directory (default: /)
+  --manifest PATH   Explicit package/version/sha256 manifest file
+  --mode MODE       Install mode: auto | chroot | root | direct (default: auto)
+  --check SPEC      Required package name or file:/path check (repeatable)
+  --log PATH        Log file path for dpkg output
+  --dry-run         Verify and check install status without running dpkg -i
+  --allow-no-dpkg   In stage mode, leave /opt/<name> staged if target lacks dpkg
+  --sudo            Prefix rootfs writes and chroot/dpkg with sudo
+EOF
+	exit 0
+fi
+shift
+
+NAME=""
+SRC=""
+ROOT="/"
+MANIFEST=""
+MODE="auto"
+LOG_FILE=""
+DRY_RUN=0
+ALLOW_NO_DPKG=0
+USE_SUDO=0
+CHECKS_NL=""
+
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--name)
+			NAME="$2"
+			shift 2
+			;;
+		--src)
+			SRC="$2"
+			shift 2
+			;;
+		--root)
+			ROOT="$2"
+			shift 2
+			;;
+		--manifest)
+			MANIFEST="$2"
+			shift 2
+			;;
+		--mode)
+			MODE="$2"
+			shift 2
+			;;
+		--check)
+			CHECKS_NL="${CHECKS_NL}${2}
+"
+			shift 2
+			;;
+		--log)
+			LOG_FILE="$2"
+			shift 2
+			;;
+		--dry-run)
+			DRY_RUN=1
+			shift
+			;;
+		--allow-no-dpkg)
+			ALLOW_NO_DPKG=1
+			shift
+			;;
+		--sudo)
+			USE_SUDO=1
+			shift
+			;;
+		*)
+			echo "ERROR: unknown option: $1" >&2
+			exit 2
+			;;
+	esac
+done
+
+case "${CMD}" in
+	verify|stage|install) ;;
+	*)
+		echo "ERROR: unknown command: ${CMD}" >&2
+		exit 2
+		;;
+esac
+
+[ -n "${NAME}" ] || { echo "ERROR: --name is required" >&2; exit 2; }
+
+ROOT="${ROOT%/}"
+[ -n "${ROOT}" ] || ROOT=""
+
+run_priv() {
+	if [ "${USE_SUDO}" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+		sudo "$@"
+	else
+		"$@"
+	fi
+}
+
+log_msg() {
+	if [ -n "${LOG_FILE}" ]; then
+		printf '%s\n' "$1" >> "${LOG_FILE}" 2>/dev/null || true
+	fi
+	printf '%s\n' "$1"
+}
+
+err_msg() {
+	if [ -n "${LOG_FILE}" ]; then
+		printf '%s\n' "$1" >> "${LOG_FILE}" 2>/dev/null || true
+	fi
+	printf '%s\n' "$1" >&2
+}
+
+if [ -n "${LOG_FILE}" ]; then
+	mkdir -p "$(dirname "${LOG_FILE}")" 2>/dev/null || true
+	: > "${LOG_FILE}" 2>/dev/null || true
+fi
+
+resolve_mode() {
+	if [ "${MODE}" != "auto" ]; then
+		printf '%s\n' "${MODE}"
+		return 0
+	fi
+	if [ -z "${ROOT}" ]; then
+		printf 'direct\n'
+	elif [ -x "${ROOT}/usr/bin/dpkg" ]; then
+		printf 'chroot\n'
+	else
+		printf 'root\n'
+	fi
+}
+
+EFF_MODE="$(resolve_mode)"
+case "${EFF_MODE}" in
+	direct|chroot|root) ;;
+	*)
+		err_msg "ERROR: ${NAME}: invalid mode '${EFF_MODE}'"
+		exit 2
+		;;
+esac
+
+DST_DIR="${ROOT}/opt/${NAME}"
+if [ "${CMD}" = "install" ]; then
+	BUNDLE_DIR="${DST_DIR}"
+elif [ -n "${SRC}" ]; then
+	BUNDLE_DIR="${SRC%/}"
+else
+	BUNDLE_DIR="${DST_DIR}"
+fi
+
+resolve_manifest() {
+	if [ -n "${MANIFEST}" ]; then
+		printf '%s\n' "${MANIFEST}"
+		return 0
+	fi
+	if [ -f "${BUNDLE_DIR}/MANIFEST" ]; then
+		printf '%s\n' "${BUNDLE_DIR}/MANIFEST"
+		return 0
+	fi
+	if [ -f "${ROOT}/usr/local/share/gt2pro/bundles/${NAME}.manifest" ]; then
+		printf '%s\n' "${ROOT}/usr/local/share/gt2pro/bundles/${NAME}.manifest"
+		return 0
+	fi
+	return 1
+}
+
+bundle_has_content() {
+	d="$1"
+	[ -d "${d}" ] || return 1
+	for f in "${d}"/*.deb "${d}/MANIFEST" "${d}/SHA256SUMS"; do
+		if [ -f "${f}" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+if ! bundle_has_content "${BUNDLE_DIR}"; then
+	log_msg "SKIP: ${NAME}: bundle absent (${BUNDLE_DIR})"
+	exit 0
+fi
+
+ACTIVE_MANIFEST=""
+if ACTIVE_MANIFEST="$(resolve_manifest)"; then
+	if [ ! -f "${ACTIVE_MANIFEST}" ]; then
+		err_msg "ERROR: ${NAME}: manifest not found (${ACTIVE_MANIFEST})"
+		exit 2
+	fi
+fi
+
+MANIFEST_ENTRIES_NL=""
+DEB_FILES_NL=""
+
+verify_bundle_dir() {
+	bdir="$1"
+	if [ -n "${ACTIVE_MANIFEST}" ]; then
+		entry_count=0
+		while IFS="$(printf '\t')" read -r m_pkg m_ver m_arch m_sha m_file extra; do
+			case "${m_pkg}" in
+				""|\#*) continue ;;
+			esac
+			if [ -z "${m_ver}" ] || [ -z "${m_arch}" ] || [ -z "${m_sha}" ] || [ -z "${m_file}" ] || [ -n "${extra:-}" ]; then
+				err_msg "ERROR: ${NAME}: malformed manifest line in ${ACTIVE_MANIFEST}: ${m_pkg}"
+				return 2
+			fi
+			entry_count=$((entry_count + 1))
+			deb_path="${bdir}/${m_file}"
+			if [ ! -f "${deb_path}" ]; then
+				err_msg "ERROR: ${NAME}: partial bundle: missing ${m_file} (expected ${m_pkg} ${m_ver})"
+				return 2
+			fi
+			actual_sha="$(sha256sum "${deb_path}" | awk '{print $1}')"
+			if [ "${actual_sha}" != "${m_sha}" ]; then
+				err_msg "ERROR: ${NAME}: sha256 mismatch for ${m_file}: got ${actual_sha}, expected ${m_sha}"
+				return 2
+			fi
+			deb_meta="$(dpkg-deb -W --showformat='${Package}\t${Version}\t${Architecture}\n' "${deb_path}" 2>/dev/null || true)"
+			deb_pkg="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $1}')"
+			deb_ver="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $2}')"
+			deb_arch="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $3}')"
+			if [ "${deb_pkg}" != "${m_pkg}" ] || [ "${deb_ver}" != "${m_ver}" ] || [ "${deb_arch}" != "${m_arch}" ]; then
+				err_msg "ERROR: ${NAME}: metadata mismatch for ${m_file}: got '${deb_pkg} ${deb_ver} ${deb_arch}', expected '${m_pkg} ${m_ver} ${m_arch}'"
+				return 2
+			fi
+			MANIFEST_ENTRIES_NL="${MANIFEST_ENTRIES_NL}${m_pkg}	${m_ver}
+"
+			DEB_FILES_NL="${DEB_FILES_NL}${m_file}
+"
+		done < "${ACTIVE_MANIFEST}"
+		if [ "${entry_count}" -eq 0 ]; then
+			err_msg "ERROR: ${NAME}: empty manifest (${ACTIVE_MANIFEST})"
+			return 2
+		fi
+		return 0
+	fi
+
+	# Unmanifested bundle: verify SHA256SUMS if present, validate every .deb,
+	# and verify every requested package check has a backing .deb.
+	if [ -f "${bdir}/SHA256SUMS" ]; then
+		if ! (cd "${bdir}" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+			err_msg "ERROR: ${NAME}: SHA256SUMS check failed in ${bdir}"
+			return 2
+		fi
+	fi
+
+	present_pkgs_nl=""
+	deb_count=0
+	for deb_path in "${bdir}"/*.deb; do
+		[ -f "${deb_path}" ] || continue
+		deb_pkg="$(dpkg-deb -W --showformat='${Package}\n' "${deb_path}" 2>/dev/null || true)"
+		if [ -z "${deb_pkg}" ]; then
+			err_msg "ERROR: ${NAME}: corrupt deb archive $(basename "${deb_path}")"
+			return 2
+		fi
+		deb_count=$((deb_count + 1))
+		present_pkgs_nl="${present_pkgs_nl}${deb_pkg}
+"
+		DEB_FILES_NL="${DEB_FILES_NL}$(basename "${deb_path}")
+"
+	done
+	if [ "${deb_count}" -eq 0 ]; then
+		err_msg "ERROR: ${NAME}: partial bundle: no .deb packages in ${bdir}"
+		return 2
+	fi
+
+	if [ -n "${CHECKS_NL}" ]; then
+		while IFS= read -r chk; do
+			[ -n "${chk}" ] || continue
+			case "${chk}" in
+				file:*) continue ;;
+			esac
+			if ! printf '%s' "${present_pkgs_nl}" | grep -Fxq "${chk}"; then
+				err_msg "ERROR: ${NAME}: partial bundle: missing .deb for required package '${chk}' in ${bdir}"
+				return 2
+			fi
+		done <<EOF
+${CHECKS_NL}
+EOF
+	fi
+	return 0
+}
+
+verify_bundle_dir "${BUNDLE_DIR}" || exit $?
+
+if [ "${CMD}" = "verify" ]; then
+	log_msg "OK: ${NAME}: verified (${BUNDLE_DIR})"
+	exit 0
+fi
+
+# In stage mode, copy verified bundle files into <root>/opt/<name>.
+if [ "${CMD}" = "stage" ] && [ "${BUNDLE_DIR}" != "${DST_DIR}" ]; then
+	if [ "${DRY_RUN}" -eq 1 ]; then
+		log_msg "DRY-RUN: ${NAME}: verified source ${BUNDLE_DIR} for staging into ${DST_DIR}"
+	else
+		run_priv install -d -m 0755 "${ROOT}/opt" "${DST_DIR}"
+		# Clear stale deb/manifest files so partial leftovers cannot persist.
+		for old_f in "${DST_DIR}"/*.deb "${DST_DIR}/MANIFEST" "${DST_DIR}/SHA256SUMS"; do
+			if [ -e "${old_f}" ]; then
+				run_priv rm -f "${old_f}"
+			fi
+		done
+		while IFS= read -r fname; do
+			[ -n "${fname}" ] || continue
+			run_priv install -m 0644 "${BUNDLE_DIR}/${fname}" "${DST_DIR}/${fname}"
+		done <<EOF
+${DEB_FILES_NL}
+EOF
+		if [ -n "${ACTIVE_MANIFEST}" ]; then
+			run_priv install -m 0644 "${ACTIVE_MANIFEST}" "${DST_DIR}/MANIFEST"
+		fi
+		if [ -f "${BUNDLE_DIR}/SHA256SUMS" ]; then
+			run_priv install -m 0644 "${BUNDLE_DIR}/SHA256SUMS" "${DST_DIR}/SHA256SUMS"
+		fi
+		if [ "${USE_SUDO}" -eq 1 ] || [ "$(id -u)" -eq 0 ]; then
+			run_priv chown -R root:root "${DST_DIR}"
+		fi
+	fi
+fi
+
+query_pkg_info() {
+	pkg="$1"
+	case "${EFF_MODE}" in
+		direct)
+			dpkg-query -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true
+			;;
+		chroot)
+			run_priv chroot "${ROOT}" dpkg-query -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true
+			;;
+		root)
+			dpkg-query --admindir="${ROOT}/var/lib/dpkg" -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true
+			;;
+	esac
+}
+
+is_pkg_satisfied() {
+	pkg="$1"
+	min_ver="${2:-}"
+	info="$(query_pkg_info "${pkg}")"
+	st="$(printf '%s' "${info}" | awk -F'\t' '{print $1}')"
+	ver="$(printf '%s' "${info}" | awk -F'\t' '{print $2}')"
+	[ "${st}" = "install ok installed" ] || return 1
+	if [ -n "${min_ver}" ]; then
+		dpkg --compare-versions "${ver}" ge "${min_ver}" || return 1
+	fi
+	return 0
+}
+
+collect_unsatisfied_checks() {
+	missing=""
+	while IFS= read -r spec; do
+		[ -n "${spec}" ] || continue
+		case "${spec}" in
+			file:*)
+				rel="${spec#file:}"
+				if [ ! -f "${ROOT}${rel}" ]; then
+					missing="${missing} ${spec}"
+				fi
+				;;
+			*)
+				if ! is_pkg_satisfied "${spec}"; then
+					st="$(query_pkg_info "${spec}" | awk -F'\t' '{print $1}')"
+					missing="${missing} ${spec}(${st:-missing})"
+				fi
+				;;
+		esac
+	done <<EOF
+${CHECKS_NL}
+EOF
+	while IFS="$(printf '\t')" read -r m_pkg m_ver; do
+		[ -n "${m_pkg}" ] || continue
+		if ! is_pkg_satisfied "${m_pkg}" "${m_ver}"; then
+			info="$(query_pkg_info "${m_pkg}")"
+			st="$(printf '%s' "${info}" | awk -F'\t' '{print $1}')"
+			ver="$(printf '%s' "${info}" | awk -F'\t' '{print $2}')"
+			missing="${missing} ${m_pkg}(${st:-missing}:${ver:-none}<${m_ver})"
+		fi
+	done <<EOF
+${MANIFEST_ENTRIES_NL}
+EOF
+	printf '%s' "${missing}"
+}
+
+all_checks_satisfied() {
+	[ -n "${CHECKS_NL}${MANIFEST_ENTRIES_NL}" ] || return 1
+	[ -z "$(collect_unsatisfied_checks)" ]
+}
+
+if [ "${EFF_MODE}" = "chroot" ] && [ ! -x "${ROOT}/usr/bin/dpkg" ]; then
+	if [ "${ALLOW_NO_DPKG}" -eq 1 ]; then
+		log_msg "WARN: ${NAME}: ${ROOT}/usr/bin/dpkg missing; staged ${DST_DIR} for first-boot install"
+		exit 0
+	fi
+	err_msg "ERROR: ${NAME}: ${ROOT}/usr/bin/dpkg not found for chroot install"
+	exit 1
+fi
+
+if [ "${EFF_MODE}" = "root" ] && [ ! -f "${ROOT}/var/lib/dpkg/status" ]; then
+	err_msg "ERROR: ${NAME}: ${ROOT}/var/lib/dpkg/status not found for root install"
+	exit 1
+fi
+
+if all_checks_satisfied; then
+	log_msg "SKIP: ${NAME}: already installed (idempotent)"
+	exit 0
+fi
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+	log_msg "DRY-RUN: ${NAME}: install required"
+	exit 0
+fi
+
+# Build positional argument list for dpkg -i.
+set --
+if [ "${EFF_MODE}" = "chroot" ]; then
+	while IFS= read -r fname; do
+		[ -n "${fname}" ] || continue
+		set -- "$@" "/opt/${NAME}/${fname}"
+	done <<EOF
+${DEB_FILES_NL}
+EOF
+else
+	install_src="${DST_DIR}"
+	if [ "${CMD}" = "stage" ] && [ ! -d "${DST_DIR}" ]; then
+		install_src="${BUNDLE_DIR}"
+	fi
+	while IFS= read -r fname; do
+		[ -n "${fname}" ] || continue
+		set -- "$@" "${install_src}/${fname}"
+	done <<EOF
+${DEB_FILES_NL}
+EOF
+fi
+
+[ "$#" -gt 0 ] || { err_msg "ERROR: ${NAME}: no .deb files to install"; exit 2; }
+
+tmp_dpkg_log="$(mktemp "${TMPDIR:-/tmp}/gt2pro-deb-bundle.XXXXXX")"
+trap 'rm -f "${tmp_dpkg_log}"' EXIT
+
+dpkg_rc=0
+case "${EFF_MODE}" in
+	direct)
+		DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
+		;;
+	chroot)
+		run_priv chroot "${ROOT}" env TMPDIR=/tmp PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
+		;;
+	root)
+		DEBIAN_FRONTEND=noninteractive dpkg --root="${ROOT}" --admindir="${ROOT}/var/lib/dpkg" -i --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
+		;;
+esac
+
+if [ -n "${LOG_FILE}" ]; then
+	cat "${tmp_dpkg_log}" >> "${LOG_FILE}" 2>/dev/null || true
+fi
+
+if [ "${dpkg_rc}" -ne 0 ]; then
+	err_msg "ERROR: ${NAME}: dpkg -i failed (rc=${dpkg_rc})"
+	cat "${tmp_dpkg_log}" >&2
+	exit 1
+fi
+
+# Post-install verification: every check spec and every manifest package must
+# be 'install ok installed' at >= manifest version (or present for file: checks).
+failed_checks="$(collect_unsatisfied_checks)"
+
+if [ -n "${failed_checks}" ]; then
+	err_msg "ERROR: ${NAME}: post-install verification failed:${failed_checks}"
+	exit 1
+fi
+
+log_msg "OK: ${NAME}: installed and verified ($# debs)"
+exit 0

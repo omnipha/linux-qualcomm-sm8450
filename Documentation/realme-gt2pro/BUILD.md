@@ -90,10 +90,10 @@ Use [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) for produ
 In addition to `boot.img` and `vendor_boot.img` (using the stock-`dtb0`-based hybrid DTB via `tools/gt2pro_hybrid_dtb.py`), `scripts/build-gt2pro-set.sh` produces:
 
 - `out/dist/boot-payload/`: `boot.img`, `vendor_boot.img`, `Image`, `initramfs.cpio.lz4`, `sm8450-realme-gt2pro.dtb`, and `SHA256SUMS` (also synced into `/boot/` inside `ROOTFS_IMG` when present).
-- `out/dist/rootfs-sync.tar.gz`: tarball of the `gt2pro-*` helper scripts (`gt2pro-bt-init`, `gt2pro-wifi-init`, `gt2pro-udhcpc-hook`, `gt2pro-wifi-connect`, `gt2pro-reboot-fastboot`, `gt2pro-kernel-update`, `gt2pro-live-dmesg`, `gt2pro-ufs-verify`, `gt2pro-sensors-init`, `gt2pro-rootfs-sync`, `gt2pro-tap-capture.py`, `gt2pro-tap-capture-start`) consumed automatically by [`gt2pro-kernel-update`](gt2pro-kernel-update).
+- `out/dist/rootfs-sync.tar.gz`: tarball of the `gt2pro-*` helper scripts (`gt2pro-bt-init`, `gt2pro-wifi-init`, `gt2pro-udhcpc-hook`, `gt2pro-wifi-connect`, `gt2pro-reboot-fastboot`, `gt2pro-kernel-update`, `gt2pro-live-dmesg`, `gt2pro-pstore-archive`, `gt2pro-screenshot`, `gt2pro-ufs-verify`, `gt2pro-sensors-init`, `gt2pro-deb-bundle`, `gt2pro-rootfs-sync`, `gt2pro-tap-capture.py`, `gt2pro-tap-capture-start`) plus `bundles/*.manifest` consumed automatically by [`gt2pro-kernel-update`](gt2pro-kernel-update).
 - `out/dist/modules.tar.gz`: stripped `/lib/modules/<kernelrelease>` archive (including `depmod` indices) and `<rootfs>.sha256` when `ROOTFS_IMG` exists; when `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) is absent (e.g. self-hosted on-device builds on `mb009`), `scripts/build-gt2pro-set.sh` stages `INSTALL_MOD_PATH` into a temporary directory, runs `depmod -a -b`, and emits `out/dist/modules.tar.gz` into `out/dist/SHA256SUMS`. Both `rootfs-sync.tar.gz` and `modules.tar.gz` are recorded in `out/dist/SHA256SUMS` for verified OTA updates.
 - When `STOCK_VENDOR_BOOT` (`~/mb009-build/rescue/stock-partitions/vendor_boot_a_A12.img`, or `out/stock/vendor_boot_a_A12.img`) is absent on-device, `build-gt2pro.sh --hybrid-dtb` checks for `STOCK_DTB` + a verified 4-DTB `BASE_VENDOR_BOOT`, or reuses the verified 4-DTB hybrid `dtb#0` and `vendor_ramdisk` from `/boot/vendor_boot.img` (or `/boot/backup/vendor_boot_a.img`, maintained by `gt2pro-kernel-update`). If neither `STOCK_VENDOR_BOOT` nor a valid 4-DTB base image is available, `build-gt2pro.sh` refuses to silently emit an unbootable single-DTB stub `vendor_boot.img` (unless `--allow-stub-vendor-boot` is passed explicitly for non-device CI checks).
-- When `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) exists, `scripts/build-gt2pro-set.sh` also runs [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), syncs cached firmware / offline `.deb` bundles (`ssc-debs`, `ui-debs`, `audio-debs`, `camera-debs`) / sensor configs / UI overrides, installs stripped kernel modules + `depmod`, and updates `/boot/` inside the rootfs image.
+- When `ROOTFS_IMG` (`out/dist/debian-rootfs-ui-arm64.img`) exists, `scripts/build-gt2pro-set.sh` also runs [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), syncs cached firmware / offline `.deb` bundles (`ssc-debs`, `ui-debs`, `audio-debs`, `camera-debs`, `modem-debs`, `gps-debs`) via [`gt2pro-deb-bundle`](gt2pro-deb-bundle) / sensor configs / UI overrides, installs stripped kernel modules + `depmod`, and updates `/boot/` inside the rootfs image. [`gt2pro-deb-bundle`](gt2pro-deb-bundle) skips absent bundles cleanly, fails loudly on partial/corrupt bundles or failed `dpkg` verification, skips `dpkg -i` idempotently when target packages are already installed, and uses `--force-confold` without restarting live services.
 
 #### Optional Non-Git `out/` Inputs for Clean Rootfs Rebuilds
 
@@ -118,19 +118,50 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
   )
   ```
 
-- **`out/ui-debs/*.deb`**: copied to `/opt/ui-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `upower` or `gnome-backgrounds` (`blobs-d.svg`) is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback alongside `/opt/wifi-debs/` for `iw` and `rfkill`). Populate `out/ui-debs/` with `upower`, its direct runtime dependencies, and `gnome-backgrounds` (plus `iw` / `rfkill` if not already in `/opt/wifi-debs/`):
+- **`out/ui-debs/*.deb`**: verified against [`bundles/ui-debs.manifest`](bundles/ui-debs.manifest) (`22` `.deb`s, `42.52 MiB`), copied to `/opt/ui-debs/` inside `ROOTFS_IMG`, and installed via `chroot dpkg -i --force-confold` if `upower`, `gnome-backgrounds` (`blobs-d.svg`), `gnome-console`, or `gnome-system-monitor` is not yet installed (with `gt2pro-early-setup` providing a verified first-boot fallback alongside `/opt/wifi-debs/` for `iw` and `rfkill`). Populate `out/ui-debs/` from the pinned Debian `forky/main arm64` snapshot (`libupower-glib3`, `libgudev-1.0-0`, and `libpolkit-gobject-1-0` are already in the base `debian-rootfs-ui-arm64.img`, so only the `22` non-base packages are required; include those three too if starting from a slimmer base):
 
   ```sh
   mkdir -p out/ui-debs
   (
     cd out/ui-debs
     apt-get download \
-      upower:arm64 libupower-glib3:arm64 \
-      libgudev-1.0-0:arm64 libimobiledevice-1.0-6:arm64 \
-      libplist-2.0-12:arm64 libpolkit-gobject-1-0:arm64 \
-      gnome-backgrounds:all \
-      iw:arm64 rfkill:arm64
+      upower:arm64 libimobiledevice-1.0-6:arm64 libimobiledevice-glue-1.0-0:arm64 \
+      libusbmuxd-2.0-7:arm64 libplist-2.0-12:arm64 \
+      gnome-backgrounds:all iw:arm64 rfkill:arm64 libnl-3-200:arm64 libnl-genl-3-200:arm64 \
+      gnome-console:arm64 libgtop-2.0-11:arm64 libgtop2-common:all \
+      libvte-2.91-gtk4-0:arm64 libvte-2.91-common:arm64 libsimdutf35:arm64 \
+      gnome-system-monitor:arm64 libgtkmm-4.0-0:arm64 libglibmm-2.68-1t64:arm64 \
+      libcairomm-1.16-1:arm64 libpangomm-2.48-1t64:arm64 libsigc++-3.0-0:arm64
   )
+  ./Documentation/realme-gt2pro/gt2pro-deb-bundle verify --name ui-debs --src out/ui-debs --manifest Documentation/realme-gt2pro/bundles/ui-debs.manifest
+  ```
+
+- **`out/modem-debs/*.deb`**: verified against [`bundles/modem-debs.manifest`](bundles/modem-debs.manifest) (`8` `.deb`s, `1.21 MiB`), copied to `/opt/modem-debs/` inside `ROOTFS_IMG`, and installed via `chroot dpkg -i --force-confold` if `rmtfs` or `libqmi-utils` is not yet installed (with `gt2pro-early-setup` providing a verified first-boot fallback). Upstream Debian `rmtfs 1.3-1` ships `/usr/lib/systemd/system/rmtfs.service` with `ExecStart=/usr/bin/rmtfs -r -P -s` (read-only `-r`, triggered by `rmtfs.rules` on `qcom_rmtfs_mem*`) and leaves `rmtfs-dir.service` disabled; `--force-confold` preserves any local configuration without restarting running services. Populate `out/modem-debs/` with `rmtfs`, `libqmi-utils`, and their self-contained non-base runtime dependencies:
+
+  ```sh
+  mkdir -p out/modem-debs
+  (
+    cd out/modem-debs
+    apt-get download \
+      rmtfs:arm64 libqrtr1:arm64 \
+      libqmi-utils:arm64 libqmi-glib5:arm64 libqmi-proxy:arm64 \
+      libmbim-glib4:arm64 libmbim-proxy:arm64 libqrtr-glib0:arm64
+  )
+  ./Documentation/realme-gt2pro/gt2pro-deb-bundle verify --name modem-debs --src out/modem-debs --manifest Documentation/realme-gt2pro/bundles/modem-debs.manifest
+  ```
+
+- **`out/gps-debs/*.deb`**: verified against [`bundles/gps-debs.manifest`](bundles/gps-debs.manifest) (`8` `.deb`s, `1.59 MiB`), copied to `/opt/gps-debs/` inside `ROOTFS_IMG`, and installed via `chroot dpkg -i --force-confold` if `gpsd` or `gpsd-tools` is not yet installed (with `gt2pro-early-setup` providing a verified first-boot fallback). `dpkg -i --force-confold` preserves any custom `/etc/default/gpsd` and enables `gpsd.socket` (`127.0.0.1:2947`, `[::1]:2947`, `/run/gpsd.sock`) for on-demand NMEA consumption by [`gt2pro-gnss`](gt2pro-gnss). Populate `out/gps-debs/` with `gpsd`, `gpsd-tools`, and their non-base runtime dependencies:
+
+  ```sh
+  mkdir -p out/gps-debs
+  (
+    cd out/gps-debs
+    apt-get download \
+      gpsd:arm64 gpsd-tools:arm64 adduser:all \
+      libgps33:arm64 python3-gps:arm64 \
+      libbluetooth3:arm64 libusb-1.0-0:arm64 libncurses6:arm64
+  )
+  ./Documentation/realme-gt2pro/gt2pro-deb-bundle verify --name gps-debs --src out/gps-debs --manifest Documentation/realme-gt2pro/bundles/gps-debs.manifest
   ```
 
 - **`out/audio-debs/*.deb`**: copied to `/opt/audio-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `alsa-ucm-conf` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback, and `gt2pro-rootfs-sync` staging the `SM8450-HDK` UCM2 profile so PipeWire exposes `Built-in Audio` sinks/sources). Populate `out/audio-debs/` with `alsa-utils`, `alsa-ucm-conf`, and their direct runtime dependencies:

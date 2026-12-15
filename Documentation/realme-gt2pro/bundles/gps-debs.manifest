@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Offline Debian forky/main arm64 bundle manifest: gps-debs
+# Includes gpsd, gpsd-tools, and their non-base forky/main runtime dependencies.
+# Format: <package> <version> <arch> <sha256> <filename>
+adduser	3.159	all	d286185bec76106bbba85cbfc87cbec3b044fa3bedee174bbaf84e4056f66d3e	adduser_3.159_all.deb
+gpsd	3.28-3	arm64	0e405b5fdd40a18630b2b3c4b573872266302758dbc463d5ce16796e0586be6f	gpsd_3.28-3_arm64.deb
+gpsd-tools	3.28-3	arm64	38bda60007805be659f958ece140d4d0c8bd9d797df4b84d104381d36fe12bdd	gpsd-tools_3.28-3_arm64.deb
+libbluetooth3	5.88-1+b1	arm64	82408e096ffff6729123f3b16cd44ffbfadd3ba2d1eba44117ce4057cc21ad11	libbluetooth3_5.88-1+b1_arm64.deb
+libgps33	3.28-3	arm64	ce0d98f177578e6435f091a3ac21a2bc7c9a1011709565a3c760192705fc5a63	libgps33_3.28-3_arm64.deb
+libncurses6	6.6+20260608-2	arm64	bc82babdd1178af32de0ae0667abe8d81b0787bf4dc77e12aa09cf23f57825fe	libncurses6_6.6+20260608-2_arm64.deb
+libusb-1.0-0	2:1.0.30-1	arm64	b6462753bc435306e2f99349f54cacf26b2a4c49d64f4888e52dc8d2a40394bd	libusb-1.0-0_2%3a1.0.30-1_arm64.deb
+python3-gps	3.28-3	arm64	9e82c7ecba497509e0a9e35e3446a2ddd6d7da5239893bbbc56800e572a9e0f0	python3-gps_3.28-3_arm64.deb

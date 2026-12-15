@@ -47,33 +47,24 @@ stage_deb_bundle() {
 	local mnt="$1"
 	local name="$2"
 	shift 2
-	local src_dir="${OUT_DIR}/${name}"
-	local dst_dir="${mnt}/opt/${name}"
-	if [ ! -d "${src_dir}" ] || ! ls "${src_dir}"/*.deb >/dev/null 2>&1; then
-		return 0
+	local manifest="${REPO_ROOT}/Documentation/realme-gt2pro/bundles/${name}.manifest"
+	local args=(
+		stage
+		--sudo
+		--mode chroot
+		--allow-no-dpkg
+		--root "${mnt}"
+		--name "${name}"
+		--src "${OUT_DIR}/${name}"
+	)
+	if [ -f "${manifest}" ]; then
+		args+=(--manifest "${manifest}")
 	fi
-	sudo install -d -m 0755 "${mnt}/opt" "${dst_dir}"
-	sudo cp -a "${src_dir}/." "${dst_dir}/"
-	sudo chown -R root:root "${dst_dir}"
-	sudo chmod -R a+rX "${dst_dir}"
-	if [ ! -x "${mnt}/usr/bin/dpkg" ]; then
-		return 0
-	fi
-	local need_install=0
 	local check
 	for check in "$@"; do
-		case "${check}" in
-			file:*)
-				[ -f "${mnt}${check#file:}" ] || need_install=1
-				;;
-			*)
-				sudo chroot "${mnt}" dpkg-query -W -f='${Status}' "${check}" 2>/dev/null | grep -q "install ok installed" || need_install=1
-				;;
-		esac
+		args+=(--check "${check}")
 	done
-	if [ "${need_install}" -eq 1 ]; then
-		sudo DEBIAN_FRONTEND=noninteractive chroot "${mnt}" sh -c "dpkg -i --force-confold /opt/${name}/*.deb" >/dev/null 2>&1 || true
-	fi
+	"${REPO_ROOT}/Documentation/realme-gt2pro/gt2pro-deb-bundle" "${args[@]}"
 }
 
 sync_rootfs_helpers() {
@@ -201,9 +192,11 @@ EOF
 		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom"
 	fi
 	stage_deb_bundle "${mnt}" "ssc-debs" hexagonrpcd
-	stage_deb_bundle "${mnt}" "ui-debs" upower "file:/usr/share/backgrounds/gnome/blobs-d.svg"
+	stage_deb_bundle "${mnt}" "ui-debs" upower "file:/usr/share/backgrounds/gnome/blobs-d.svg" gnome-console gnome-system-monitor
 	stage_deb_bundle "${mnt}" "audio-debs" alsa-ucm-conf
 	stage_deb_bundle "${mnt}" "camera-debs" megapixels imagemagick libimage-exiftool-perl
+	stage_deb_bundle "${mnt}" "modem-debs" rmtfs libqmi-utils
+	stage_deb_bundle "${mnt}" "gps-debs" gpsd gpsd-tools
 	if [ -d "${OUT_DIR}/sensors-config/sensors" ]; then
 		sudo mkdir -p "${mnt}/var/lib/droid-juicer/sensors/sensors"
 		sudo cp -a "${OUT_DIR}/sensors-config/sensors/." "${mnt}/var/lib/droid-juicer/sensors/sensors/"
@@ -343,6 +336,7 @@ for f in \
 	gt2pro-screenshot \
 	gt2pro-ufs-verify \
 	gt2pro-sensors-init \
+	gt2pro-deb-bundle \
 	gt2pro-rootfs-sync \
 	gt2pro-tap-capture.py \
 	gt2pro-tap-capture-start; do
@@ -350,6 +344,13 @@ for f in \
 		install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" "${rootfs_sync_stage}/${f}"
 	fi
 done
+if [ -d "${REPO_ROOT}/Documentation/realme-gt2pro/bundles" ]; then
+	install -d -m 0755 "${rootfs_sync_stage}/bundles"
+	for mf in "${REPO_ROOT}/Documentation/realme-gt2pro/bundles"/*.manifest; do
+		[ -f "${mf}" ] || continue
+		install -m 0644 "${mf}" "${rootfs_sync_stage}/bundles/$(basename "${mf}")"
+	done
+fi
 update_dist_sha256() {
 	local fname="$1"
 	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then

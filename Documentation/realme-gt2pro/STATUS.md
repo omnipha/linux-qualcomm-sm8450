@@ -22,7 +22,7 @@ Measured on one unit (`mb009`, `RMX3300`), running kernel `7.3.0-g459a098911d5` 
 | ✅ | Boot, storage, reboot | UFS (`sda15`), OTA (`gt2pro-kernel-update`), hostless `ttyGS0` boot/shutdown, cold mode  | |
 | 🔴 | Recovery, pstore | Failed boots need fastboot; `ramoops` ECC unrecoverable (parked)  | [#87](https://github.com/omnipha/linux-qualcomm-sm8450/issues/87), [#91](https://github.com/omnipha/linux-qualcomm-sm8450/issues/91) |
 | ✅ | CPU frequency | 3 clusters (`1.79` / `2.50` / `2.84` GHz), `schedutil`, load scaling  | |
-| 🟡 | Persistent rootfs | Debian `forky`, `deck`/`keel`/`rudder`, 0 failed units; ad-hoc apps local only  | |
+| 🟡 | Persistent rootfs | Debian `forky`, `deck`/`keel`/`rudder`, 0 failed units; `ui-debs` (`22`), `modem-debs` (`8`), `gps-debs` (`8`) verified via [`gt2pro-deb-bundle`](gt2pro-deb-bundle) in isolated `chroot` (`6/6` tests); clean `ROOTFS_IMG` & cold-boot acceptance open | [#119](https://github.com/omnipha/linux-qualcomm-sm8450/issues/119) |
 | ✅ | Build, containers | On-device LLVM 21 aligned (`PAHOLE=0`); Docker/OCI netfilter & cgroup modules  | |
 
 ## 🖥️ Display and input
