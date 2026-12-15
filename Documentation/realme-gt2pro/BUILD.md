@@ -178,15 +178,14 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
   )
   ```
 
-- **`out/camera-debs/*.deb`**: copied to `/opt/camera-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `megapixels`, `imagemagick`, or `libimage-exiftool-perl` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback + `99_gt2pro_megapixels.gschema.override` compilation if installed at boot, and `gt2pro-rootfs-sync` staging `/etc/megapixels/config/realme,gt2pro.conf` with `qcom,sm8450.conf` / `qcom,waipio-mtp.conf` symlinks). Populate `out/camera-debs/` from the same Debian `forky` snapshot as `ROOTFS_IMG` (noting `gir1.2-glib-2.0` / `libgirepository-2.0-0` pin `libglib2.0-0t64` exact version) with `megapixels`, `imagemagick`, `libimage-exiftool-perl`, and their non-base runtime dependencies (`31` `.deb`s, `20M`):
+- **`out/camera-debs/*.deb`**: verified against [`bundles/camera-debs.manifest`](bundles/camera-debs.manifest) (`31` `.deb`s, `20M`), copied to `/opt/camera-debs/` inside `ROOTFS_IMG`, and installed via `chroot dpkg -i --force-confold` if `megapixels`, `imagemagick`, `libimage-exiftool-perl`, or the patched `+sm8450.*` package versions are not yet installed (with `gt2pro-early-setup` providing a first-boot fallback + `99_gt2pro_megapixels.gschema.override` compilation if installed at boot, and `gt2pro-rootfs-sync` staging `/etc/megapixels/config/realme,gt2pro.conf` with `qcom,sm8450.conf` / `qcom,waipio-mtp.conf` symlinks). Populate `out/camera-debs/` from the same Debian `forky` snapshot as `ROOTFS_IMG` (noting `gir1.2-glib-2.0` / `libgirepository-2.0-0` pin `libglib2.0-0t64` exact version) for `imagemagick`, `libimage-exiftool-perl`, and runtime dependencies, then run [`gt2pro-camera-debs-build`](gt2pro-camera-debs-build) to reproducibly build and stage the patched `libdng1` (`0.2.2-1+sm8450.2`), `libmegapixels1` (`0.2.3-1+sm8450.1`), and `megapixels` (`2.1.0-1+sm8450.3`) packages from [`patches/`](patches/) in an isolated sysroot (never touching live `/`):
 
   ```sh
   mkdir -p out/camera-debs
   (
     cd out/camera-debs
     apt-get download \
-      megapixels:arm64 libmegapixels1:arm64 libdng1:arm64 libconfig15:arm64 \
-      libraw-bin:arm64 libraw25:arm64 \
+      libconfig15:arm64 libraw-bin:arm64 libraw25:arm64 \
       libzbar0t64:arm64 libv4l-0t64:arm64 libv4lconvert0t64:arm64 libjson-c5:arm64 \
       python3-gi:arm64 gir1.2-gstreamer-1.0:arm64 \
       gir1.2-girepository-3.0:arm64 gir1.2-glib-2.0:arm64 libgirepository-2.0-0:arm64 \
@@ -197,6 +196,8 @@ When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional
       libimage-exiftool-perl:all perl:arm64 perl-modules-5.44:all \
       libperl5.44:arm64 libgdbm6t64:arm64 libgdbm-compat4t64:arm64
   )
+  ./Documentation/realme-gt2pro/gt2pro-camera-debs-build --bundle-dir out/camera-debs
+  ./Documentation/realme-gt2pro/gt2pro-deb-bundle verify --name camera-debs --src out/camera-debs --manifest Documentation/realme-gt2pro/bundles/camera-debs.manifest
   ```
 
   - **Standard on-device video encoding path (`#110`):** Use GStreamer via `python3-gi` (`gir1.2-gstreamer-1.0` `1.28.9-1` in `out/camera-debs/` plus `gstreamer1.0-plugins-base` `1.28.9-1` and `gstreamer1.0-plugins-good` `1.28.9-1` installed in the UI rootfs via `rudder` Recommends, providing `appsrc`, `videoconvert`, `vp8enc`, `vp9enc`, `jpegenc`, `theoraenc`, `webmmux`, `matroskamux`, `avimux`, `mp4mux`, `vp8dec`, `vp9dec`, `jpegdec`, `matroskademux`, `avidemux`, `decodebin`, and `appsink`) for on-device tooling such as [`tools/gt2pro_eis.py`](../../tools/gt2pro_eis.py) (`.webm`, `.mkv`, `.avi`). `ffmpeg` (`7:9.1-3` `forky/main` `arm64`, `.deb` `1,778,220 B` / `2,451 KiB` installed) is intentionally **not** installed or staged in `out/*-debs/`: although `mb009`'s `/dev/sda15` has `158G` free (`36G`/`204G` used), `apt-get -s install ffmpeg` pulls `67` new packages (`46.08 MiB` `.deb`s / `117.83 MiB` installed; `--no-install-recommends`: `61` packages / `44.46 MiB` `.deb`s / `113.13 MiB` installed — more than triple the entire `20M` `out/camera-debs/` bundle) while [`tools/gt2pro_eis.py`](../../tools/gt2pro_eis.py) needs nothing GStreamer cannot already provide (`90`-frame `1920x1080` `gt2pro_eis.py selftest`, `300`-frame live capture `stabilize`, and a 15-frame `320x240` `vp8enc ! webmmux` / `matroskademux ! vp8dec` round trip verified on `mb009`).
