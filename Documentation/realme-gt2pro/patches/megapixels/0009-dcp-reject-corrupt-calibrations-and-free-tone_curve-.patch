@@ -1,0 +1,158 @@
+From d92a77646f0eb3e43108a645449eda12ec31e156 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 09:20:41 +0000
+Subject: [PATCH] dcp: reject corrupt calibrations and free tone_curve on
+ switches
+
+Track calibration validity in MPCameraCalibration and check libdng_load_calibration_file() in parse_calibration_file() so corrupt .dcp files fall back to the uncalibrated preview/AAA and DNG path rather than marking has_calibration=true with zeroed matrices. Free prior calibration buffers in update_state() and cleanup_gl() via free_calibration() so tone_curve neither leaks nor carries over across camera switches, and guard tone_curve indexing in gles2_debayer_configure().
+
+For omnipha/linux-qualcomm-sm8450#117.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/dcp.c              | 30 +++++++++++++++++++++++++-----
+ src/dcp.h              |  2 ++
+ src/gles2_debayer.c    | 12 ++++++++----
+ src/process_pipeline.c | 17 ++++++++++++++---
+ 4 files changed, 49 insertions(+), 12 deletions(-)
+
+diff --git a/src/dcp.c b/src/dcp.c
+index f2c1659..92d41a5 100644
+--- a/src/dcp.c
++++ b/src/dcp.c
+@@ -151,13 +151,28 @@ find_calibration(size_t maxlen, char *conffile, const char *sensor)
+         return false;
+ }
+ 
++void
++free_calibration(struct MPCameraCalibration *calibration)
++{
++        if (calibration == NULL) {
++                return;
++        }
++        free(calibration->tone_curve);
++        free(calibration->hue_sat_map_data_1);
++        free(calibration->hue_sat_map_data_2);
++        memset(calibration, 0, sizeof(*calibration));
++}
++
+ struct MPCameraCalibration
+ parse_calibration_file(const char *path)
+ {
+         struct MPCameraCalibration result = { 0 };
+         libdng_info temp = { 0 };
+         libdng_new(&temp);
+-        libdng_load_calibration_file(&temp, path);
++        if (!libdng_load_calibration_file(&temp, path)) {
++                libdng_free(&temp);
++                return result;
++        }
+ 
+         memcpy(result.color_matrix_1, temp.color_matrix_1, 9 * sizeof(float));
+         memcpy(result.color_matrix_2, temp.color_matrix_2, 9 * sizeof(float));
+@@ -166,15 +181,20 @@ parse_calibration_file(const char *path)
+         result.illuminant_1 = temp.illuminant_1;
+         result.illuminant_2 = temp.illuminant_2;
+         if (temp.tone_curve_length > 0 && temp.tone_curve != NULL) {
+-                result.tone_curve_length = temp.tone_curve_length;
+                 result.tone_curve = malloc(temp.tone_curve_length * sizeof(float));
+-                memcpy(result.tone_curve,
+-                       temp.tone_curve,
+-                       temp.tone_curve_length * sizeof(float));
++                if (result.tone_curve != NULL) {
++                        result.tone_curve_length = temp.tone_curve_length;
++                        memcpy(result.tone_curve,
++                               temp.tone_curve,
++                               temp.tone_curve_length * sizeof(float));
++                } else {
++                        result.tone_curve_length = 0;
++                }
+         } else {
+                 result.tone_curve_length = 0;
+                 result.tone_curve = NULL;
+         }
++        result.valid = true;
+         libdng_free(&temp);
+         return result;
+ }
+diff --git a/src/dcp.h b/src/dcp.h
+index 1b7cc8e..09e4403 100644
+--- a/src/dcp.h
++++ b/src/dcp.h
+@@ -15,9 +15,11 @@ struct MPCameraCalibration {
+         float *tone_curve;
+         float *hue_sat_map_data_1;
+         float *hue_sat_map_data_2;
++        bool valid;
+ };
+ 
+ struct MPCameraCalibration parse_calibration_file(const char *path);
++void free_calibration(struct MPCameraCalibration *calibration);
+ 
+ char *mread(const char *path, long *size_out);
+ bool find_calibration(size_t size, char *conffile, const char *sensor);
+diff --git a/src/gles2_debayer.c b/src/gles2_debayer.c
+index 8cdb777..7678c14 100644
+--- a/src/gles2_debayer.c
++++ b/src/gles2_debayer.c
+@@ -236,10 +236,14 @@ gles2_debayer_configure(GLES2Debayer *self,
+ 
+         /* Color calibration curves and matrices */
+         float gamma = 1.0f;
+-        for (int i = 2; i < calibration.tone_curve_length; i += 2) {
+-                float g = calibration.tone_curve[i + 1] / calibration.tone_curve[i];
+-                if (g > gamma) {
+-                        gamma = g;
++        if (calibration.tone_curve != NULL) {
++                for (size_t i = 2; i + 1 < calibration.tone_curve_length; i += 2) {
++                        if (calibration.tone_curve[i] > 0.0f) {
++                                float g = calibration.tone_curve[i + 1] / calibration.tone_curve[i];
++                                if (g > gamma) {
++                                        gamma = g;
++                                }
++                        }
+                 }
+         }
+         glUniform1f(self->uniform_inv_gamma, 1.0f / gamma);
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+index 3f55fa1..024c267 100644
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -292,6 +292,8 @@ cleanup_gl(MPPipeline *pipeline, const void *data)
+                 gles2_debayer_free(gles2_debayer);
+                 gles2_debayer = NULL;
+         }
++        free_calibration(&state_proc.calibration);
++        has_calibration = false;
+         g_clear_object(&settings);
+ }
+ 
+@@ -1656,13 +1658,22 @@ update_state(MPPipeline *pipeline, const mp_state_proc *new_state)
+ 
+         if (camera_changed) {
+                 char cf[PATH_MAX];
++                free_calibration(&state_proc.calibration);
++                has_calibration = false;
+                 if (find_calibration(sizeof(cf), cf, state_proc.camera->name)) {
+                         state_proc.calibration = parse_calibration_file(cf);
+-                        has_calibration = true;
++                        has_calibration = state_proc.calibration.valid;
++                        if (!has_calibration) {
++                                fprintf(stderr,
++                                        "Invalid calibration file %s for %s\n",
++                                        cf,
++                                        state_proc.camera->name);
++                        }
+                 } else {
+-                        has_calibration = false;
+                         fprintf(stderr, "No calibration for %s\n", state_proc.camera->name);
+-                        memset(&state_proc.calibration, 0, sizeof(state_proc.calibration));
++                }
++                if (!has_calibration) {
++                        free_calibration(&state_proc.calibration);
+                         memcpy(state_proc.calibration.forward_matrix_1, sRGB_to_XYZD65, 9 * sizeof(float));
+                         // The below is the same as calling libmegapixels' libmegapixels_aaa_init, but as we call
+                         // libmegapixels_aaa_set_matrix, we need it to be in the calibration
+-- 
+2.53.0
+

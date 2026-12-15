@@ -1,0 +1,219 @@
+From a359761bae58233d8d32d4ca66fed079c953bf64 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 09:18:56 +0000
+Subject: [PATCH] libdng: emit and read CalibrationIlluminant1/2 tags
+
+Add libdng_set_calibration_illuminant_1/2(), initialize illuminants to LIBDNG_ILLUMINANT_UNKNOWN in libdng_new(), write CalibrationIlluminant1/2 in libdng_write_with_thumbnail() when non-monochrome and non-unknown alongside ColorMatrix1/2, read them back in libdng_read(), and cover dual-illuminant DNG output in check_dng and test_dng_validate.sh.
+
+For omnipha/linux-qualcomm-sm8450#117.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ include/libdng.h           |  6 +++++
+ src/libdng.c               | 39 +++++++++++++++++++++++++++--
+ tests/check_dng.c          | 51 ++++++++++++++++++++++++++++++++++++++
+ tests/test_dng_validate.sh |  9 +++++++
+ 4 files changed, 103 insertions(+), 2 deletions(-)
+
+diff --git a/include/libdng.h b/include/libdng.h
+index ceb4416..1ad504d 100644
+--- a/include/libdng.h
++++ b/include/libdng.h
+@@ -175,6 +175,12 @@ libdng_set_forward_matrix_1(libdng_info *dng, float v1, float v2, float v3, floa
+ EXPORT int
+ libdng_set_forward_matrix_2(libdng_info *dng, float v1, float v2, float v3, float v4, float v5, float v6, float v7, float v8, float v9);
+ 
++EXPORT int
++libdng_set_calibration_illuminant_1(libdng_info *dng, unsigned short illuminant);
++
++EXPORT int
++libdng_set_calibration_illuminant_2(libdng_info *dng, unsigned short illuminant);
++
+ EXPORT int
+ libdng_set_stride(libdng_info *dng, unsigned int stride);
+ 
+diff --git a/src/libdng.c b/src/libdng.c
+index 75e74ea..46a2a1a 100644
+--- a/src/libdng.c
++++ b/src/libdng.c
+@@ -48,6 +48,8 @@ libdng_new(libdng_info *dng)
+ 	dng->color_matrix_1[0] = 1.0f;
+ 	dng->color_matrix_1[4] = 1.0f;
+ 	dng->color_matrix_1[8] = 1.0f;
++	dng->illuminant_1 = LIBDNG_ILLUMINANT_UNKNOWN;
++	dng->illuminant_2 = LIBDNG_ILLUMINANT_UNKNOWN;
+ 
+ 	dng->cfapattern[0] = 0;
+ 	dng->cfapattern[1] = 1;
+@@ -389,6 +391,26 @@ libdng_set_forward_matrix_2(libdng_info *dng, float v1, float v2, float v3, floa
+ 	return 1;
+ }
+ 
++int
++libdng_set_calibration_illuminant_1(libdng_info *dng, unsigned short illuminant)
++{
++	if (dng == NULL)
++		return 0;
++
++	dng->illuminant_1 = illuminant;
++	return 1;
++}
++
++int
++libdng_set_calibration_illuminant_2(libdng_info *dng, unsigned short illuminant)
++{
++	if (dng == NULL)
++		return 0;
++
++	dng->illuminant_2 = illuminant;
++	return 1;
++}
++
+ int
+ libdng_set_stride(libdng_info *dng, unsigned int stride)
+ {
+@@ -462,10 +484,16 @@ libdng_write_with_thumbnail(libdng_info *dng, const char *path, unsigned int wid
+ 	TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+ 	TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+ 	if (!is_monochrome) {
+-		if (!is_empty_matrix(dng->color_matrix_1))
++		if (!is_empty_matrix(dng->color_matrix_1)) {
+ 			TIFFSetField(tif, DNGTAG_COLOR_MATRIX_1, 9, dng->color_matrix_1);
+-		if (!is_empty_matrix(dng->color_matrix_2))
++			if (dng->illuminant_1 != LIBDNG_ILLUMINANT_UNKNOWN)
++				TIFFSetField(tif, DNGTAG_CALIBRATIONILLUMINANT1, (uint16_t) dng->illuminant_1);
++		}
++		if (!is_empty_matrix(dng->color_matrix_2)) {
+ 			TIFFSetField(tif, DNGTAG_COLOR_MATRIX_2, 9, dng->color_matrix_2);
++			if (dng->illuminant_2 != LIBDNG_ILLUMINANT_UNKNOWN)
++				TIFFSetField(tif, DNGTAG_CALIBRATIONILLUMINANT2, (uint16_t) dng->illuminant_2);
++		}
+ 		if (!is_empty_matrix(dng->forward_matrix_1))
+ 			TIFFSetField(tif, DNGTAG_FORWARD_MATRIX_1, 9, dng->forward_matrix_1);
+ 		if (!is_empty_matrix(dng->forward_matrix_2))
+@@ -680,6 +708,13 @@ libdng_read(libdng_info *dng, const char *path)
+ 			dng->forward_matrix_2[i] = fvalues[i];
+ 		}
+ 	}
++	uint16_t illuminant = 0;
++	if (TIFFGetField(tif, DNGTAG_CALIBRATIONILLUMINANT1, &illuminant) == 1) {
++		dng->illuminant_1 = illuminant;
++	}
++	if (TIFFGetField(tif, DNGTAG_CALIBRATIONILLUMINANT2, &illuminant) == 1) {
++		dng->illuminant_2 = illuminant;
++	}
+ 	uint8_t mptag_version = 0;
+ 	if (TIFFGetField(tif, MPTAG_VERSION, &count, &u8values) == 1) {
+ 		if (count == 4) {
+diff --git a/tests/check_dng.c b/tests/check_dng.c
+index e36abb3..5a308c3 100644
+--- a/tests/check_dng.c
++++ b/tests/check_dng.c
+@@ -243,6 +243,10 @@ TEST write_monochrome_y10p_dng(void)
+ 	ASSERT_EQm("Set analog balance", 1, libdng_set_analog_balance(&info, 1.0f, 1.0f, 1.0f));
+ 	ASSERT_EQm("Set color matrix 1", 1,
+ 		libdng_set_color_matrix_1(&info, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f));
++	ASSERT_EQm("Set illuminant 1", 1,
++		libdng_set_calibration_illuminant_1(&info, LIBDNG_ILLUMINANT_STANDARD_A));
++	ASSERT_EQm("Set illuminant 2", 1,
++		libdng_set_calibration_illuminant_2(&info, LIBDNG_ILLUMINANT_D65));
+ 
+ 	uint8_t src[20 * 16] = {0};
+ 	ASSERT_EQm("Write Y10P DNG", 1,
+@@ -267,6 +271,11 @@ TEST write_monochrome_y10p_dng(void)
+ 		TIFFGetField(im, 50727, &count, &fvalues), "%d");
+ 	ASSERT_EQ_FMTm("No AsShotNeutral on monochrome", 0,
+ 		TIFFGetField(im, 50728, &count, &fvalues), "%d");
++	uint16_t ill = 0;
++	ASSERT_EQ_FMTm("No CalibrationIlluminant1 on monochrome", 0,
++		TIFFGetField(im, 50778, &ill), "%d");
++	ASSERT_EQ_FMTm("No CalibrationIlluminant2 on monochrome", 0,
++		TIFFGetField(im, 50779, &ill), "%d");
+ 
+ 	int subifd_count = 0;
+ 	void *ptr = NULL;
+@@ -288,12 +297,54 @@ TEST write_monochrome_y10p_dng(void)
+ 	PASS();
+ }
+ 
++TEST write_dual_illuminant_dng(void)
++{
++	libdng_info info = {0};
++	libdng_new(&info);
++	ASSERT_EQm("Set mode", 1, libdng_set_mode_from_name(&info, "RGGB"));
++	ASSERT_EQm("Set color matrix 1", 1,
++		libdng_set_color_matrix_1(&info, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f));
++	ASSERT_EQm("Set color matrix 2", 1,
++		libdng_set_color_matrix_2(&info, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f));
++	ASSERT_EQm("Set illuminant 1", 1,
++		libdng_set_calibration_illuminant_1(&info, LIBDNG_ILLUMINANT_STANDARD_A));
++	ASSERT_EQm("Set illuminant 2", 1,
++		libdng_set_calibration_illuminant_2(&info, LIBDNG_ILLUMINANT_D65));
++
++	uint8_t *raw = calloc(16 * 16, 1);
++	ASSERT_NEQ(NULL, raw);
++	ASSERT_EQm("Write dual-illuminant DNG", 1,
++		libdng_write(&info, "test_dual.dng", 16, 16, raw, 16 * 16));
++	free(raw);
++	libdng_free(&info);
++
++	TIFF *im = TIFFOpen("test_dual.dng", "r");
++	if (im == NULL) {
++		FAILm("Could not open test_dual.dng");
++	}
++	uint16_t ill1 = 0, ill2 = 0;
++	ASSERT_EQ_FMTm("Has CalibrationIlluminant1", 1, TIFFGetField(im, 50778, &ill1), "%d");
++	ASSERT_EQ_FMTm("CalibrationIlluminant1 value", LIBDNG_ILLUMINANT_STANDARD_A, ill1, "%d");
++	ASSERT_EQ_FMTm("Has CalibrationIlluminant2", 1, TIFFGetField(im, 50779, &ill2), "%d");
++	ASSERT_EQ_FMTm("CalibrationIlluminant2 value", LIBDNG_ILLUMINANT_D65, ill2, "%d");
++	TIFFClose(im);
++
++	libdng_info rinfo = {0};
++	libdng_new(&rinfo);
++	ASSERT_EQm("Read dual-illuminant DNG", 1, libdng_read(&rinfo, "test_dual.dng"));
++	ASSERT_EQ_FMTm("Readback illuminant 1", LIBDNG_ILLUMINANT_STANDARD_A, rinfo.illuminant_1, "%d");
++	ASSERT_EQ_FMTm("Readback illuminant 2", LIBDNG_ILLUMINANT_D65, rinfo.illuminant_2, "%d");
++	libdng_free(&rinfo);
++	PASS();
++}
++
+ SUITE (test_suite)
+ {
+ 		RUN_TEST(generate_simple_dng);
+ 		RUN_TEST(read_dng);
+ 		RUN_TEST(write_repacked_with_stride);
+ 		RUN_TEST(write_monochrome_y10p_dng);
++		RUN_TEST(write_dual_illuminant_dng);
+ }
+ 
+ GREATEST_MAIN_DEFS();
+diff --git a/tests/test_dng_validate.sh b/tests/test_dng_validate.sh
+index a4e0802..d231052 100755
+--- a/tests/test_dng_validate.sh
++++ b/tests/test_dng_validate.sh
+@@ -27,6 +27,9 @@ $makedng -w 1280 -h 720 -p RG10 scratch/data.rgb scratch/RG10.dng
+ $makedng -w 1280 -h 720 -p SRGGB10P scratch/data.rgb scratch/SRGGB10P.dng
+ $makedng -w 1280 -h 720 -p Y10P scratch/data.rgb scratch/Y10P.dng
+ 
++test_dir="$(cd "$(dirname "$0")" && pwd)"
++$makedng -w 1280 -h 720 -p SRGGB10P -c "$test_dir/fixture/pinephone.dcp" scratch/data.rgb scratch/dual_illuminant.dng
++
+ $makedng --width 1280 --height 720 --pixfmt RGGB \
+   --software "Testsuite" \
+   --orientation 2 \
+@@ -49,5 +52,11 @@ dng_validate scratch/BGGR.dng
+ dng_validate scratch/RG10.dng
+ dng_validate scratch/SRGGB10P.dng
+ dng_validate scratch/Y10P.dng
++if dng_validate scratch/dual_illuminant.dng 2>&1 | tee scratch/dual_illuminant.log | grep -q "Invalid CalibrationIlluminant pair"; then
++  cat scratch/dual_illuminant.log >&2
++  echo "Unexpected Invalid CalibrationIlluminant pair warning" >&2
++  exit 1
++fi
++cat scratch/dual_illuminant.log
+ 
+ dng_validate scratch/fields.dng
+\ No newline at end of file
+-- 
+2.53.0
+

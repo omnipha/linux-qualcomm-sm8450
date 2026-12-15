@@ -1,0 +1,458 @@
+From 3d0cf79c011de1e73308e65cb0fbb45e026bc6ff Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 09:19:38 +0000
+Subject: [PATCH] dcp: validate DCP bounds, require ColorMatrix1, and free
+ buffers
+
+Validate file size, IFD0 offset/tag count, tag payload bounds, and SRATIONAL denominators in libdng_load_calibration_file(), require ColorMatrix1, parse atomically without mutating caller state on failure, free temporary buffers, and free calibration arrays in libdng_free(). Add corrupt-DCP regression tests in tests/check_dcp.c.
+
+For omnipha/linux-qualcomm-sm8450#117.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/dcp.c         | 232 ++++++++++++++++++++++++++++++++--------------
+ src/libdng.c      |  35 +++++--
+ tests/check_dcp.c |  52 +++++++++++
+ 3 files changed, 244 insertions(+), 75 deletions(-)
+
+diff --git a/src/dcp.c b/src/dcp.c
+index e8d6554..91c26e7 100644
+--- a/src/dcp.c
++++ b/src/dcp.c
+@@ -10,14 +10,17 @@
+ unsigned int
+ get_int32(const unsigned char *buffer, size_t offset)
+ {
+-	return (buffer[offset + 3] << 24) | (buffer[offset + 2] << 16) |
+-		(buffer[offset + 1] << 8) | (buffer[offset]);
++	return ((unsigned int) buffer[offset + 3] << 24) |
++		((unsigned int) buffer[offset + 2] << 16) |
++		((unsigned int) buffer[offset + 1] << 8) |
++		((unsigned int) buffer[offset]);
+ }
+ 
+ unsigned int
+ get_int16(const unsigned char *buffer, size_t offset)
+ {
+-	return (buffer[offset + 1] << 8) | (buffer[offset]);
++	return ((unsigned int) buffer[offset + 1] << 8) |
++		((unsigned int) buffer[offset]);
+ }
+ 
+ float
+@@ -40,121 +43,212 @@ get_srational(unsigned char *buffer, size_t offset)
+ 	return (float) a / (float) b;
+ }
+ 
++static bool
++read_dcp_matrix(const unsigned char *buffer,
++		size_t size,
++		size_t count,
++		size_t offset,
++		unsigned int tag,
++		float dst[9])
++{
++	if (count != 9 || offset > size || 9 * 8 > size - offset) {
++		fprintf(stderr, "Invalid DCP matrix tag %u\n", tag);
++		return false;
++	}
++	for (int j = 0; j < 9; j++) {
++		int denom = (int) get_int32(buffer, offset + (j * 8) + 4);
++		if (denom == 0) {
++			fprintf(stderr, "Invalid DCP zero denominator in tag %u\n", tag);
++			return false;
++		}
++		dst[j] = get_srational((unsigned char *) buffer, offset + (j * 8));
++	}
++	return true;
++}
++
++static bool
++read_dcp_floats(const unsigned char *buffer,
++		size_t size,
++		size_t count,
++		size_t offset,
++		unsigned int tag,
++		float **out)
++{
++	if (count == 0 || offset > size || count > (size - offset) / 4) {
++		fprintf(stderr, "Invalid DCP float array tag %u\n", tag);
++		return false;
++	}
++	float *arr = malloc(count * sizeof(float));
++	if (arr == NULL) {
++		return false;
++	}
++	for (size_t j = 0; j < count; j++) {
++		arr[j] = get_float((unsigned char *) buffer, offset + (j * 4));
++	}
++	free(*out);
++	*out = arr;
++	return true;
++}
++
+ int
+ libdng_load_calibration_file(libdng_info *dng, const char *path)
+ {
+-	FILE *fp;
++	FILE *fp = NULL;
++	long fsize;
+ 	size_t size;
+-	unsigned char *buffer;
++	unsigned char *buffer = NULL;
++	libdng_info parsed = {0};
++	bool has_color_matrix_1 = false;
++	int status = 0;
++
++	if (dng == NULL || path == NULL) {
++		return 0;
++	}
+ 
+ 	fp = fopen(path, "rb");
+ 	if (fp == NULL) {
+ 		return 0;
+ 	}
+ 
+-	fseek(fp, 0, SEEK_END);
+-	size = ftell(fp);
+-	fseek(fp, 0, SEEK_SET);
+-	buffer = malloc(sizeof(char) * size);
+-	size_t ret = fread(buffer, 1, size, fp);
+-	if (ret != size) {
+-		return 0;
++	if (fseek(fp, 0, SEEK_END) != 0) {
++		goto out;
++	}
++	fsize = ftell(fp);
++	if (fsize < 8) {
++		fprintf(stderr, "DCP file too small\n");
++		goto out;
++	}
++	size = (size_t) fsize;
++	if (fseek(fp, 0, SEEK_SET) != 0) {
++		goto out;
++	}
++	buffer = malloc(size);
++	if (buffer == NULL) {
++		goto out;
++	}
++	if (fread(buffer, 1, size, fp) != size) {
++		goto out;
+ 	}
+ 	fclose(fp);
++	fp = NULL;
+ 
+ 	if (buffer[0] != 'I' || buffer[1] != 'I') {
+ 		fprintf(stderr, "Magic for DCP file incorrect\n");
+-		return 0;
++		goto out;
+ 	}
+ 	if (buffer[2] != 0x52 || buffer[3] != 0x43) {
+ 		fprintf(stderr, "Invalid DCP version\n");
+-		return 0;
++		goto out;
+ 	}
+ 
+-	unsigned int ifd0 = get_int32(buffer, 4);
++	size_t ifd0 = get_int32(buffer, 4);
++	if (ifd0 < 8 || ifd0 > size - 2) {
++		fprintf(stderr, "Invalid DCP IFD0 offset\n");
++		goto out;
++	}
+ 	unsigned int tag_count = get_int16(buffer, ifd0);
++	if (tag_count == 0 || (size_t) tag_count > (size - ifd0 - 2) / 12) {
++		fprintf(stderr, "Invalid DCP IFD0 tag count\n");
++		goto out;
++	}
+ 
+-	for (int i = 0; i < tag_count; i++) {
+-		int tag_offset = ifd0 + 2 + (i * 12);
++	for (unsigned int i = 0; i < tag_count; i++) {
++		size_t tag_offset = ifd0 + 2 + ((size_t) i * 12);
+ 		unsigned int tag = get_int16(buffer, tag_offset + 0);
+-		// unsigned int type = get_int16(buffer, tag_offset + 2);
+-		unsigned int count = get_int32(buffer, tag_offset + 4);
+-		unsigned int offset = get_int32(buffer, tag_offset + 8);
++		size_t count = get_int32(buffer, tag_offset + 4);
++		size_t offset = get_int32(buffer, tag_offset + 8);
+ 
+ 		switch (tag) {
+ 			case DNGTAG_COLOR_MATRIX_1:
+-				for (int j = 0; j < 9; j++) {
+-					float point =
+-						get_srational(buffer, offset + (j * 8));
+-					dng->color_matrix_1[j] = point;
+-				}
++				if (!read_dcp_matrix(buffer, size, count, offset, tag, parsed.color_matrix_1))
++					goto out;
++				has_color_matrix_1 = true;
+ 				break;
+ 			case DNGTAG_COLOR_MATRIX_2:
+-				for (int j = 0; j < 9; j++) {
+-					float point =
+-						get_srational(buffer, offset + (j * 8));
+-					dng->color_matrix_2[j] = point;
+-				}
++				if (!read_dcp_matrix(buffer, size, count, offset, tag, parsed.color_matrix_2))
++					goto out;
+ 				break;
+ 			case DNGTAG_FORWARD_MATRIX_1:
+-				for (int j = 0; j < 9; j++) {
+-					float point =
+-						get_srational(buffer, offset + (j * 8));
+-					dng->forward_matrix_1[j] = point;
+-				}
++				if (!read_dcp_matrix(buffer, size, count, offset, tag, parsed.forward_matrix_1))
++					goto out;
+ 				break;
+ 			case DNGTAG_FORWARD_MATRIX_2:
+-				for (int j = 0; j < 9; j++) {
+-					float point =
+-						get_srational(buffer, offset + (j * 8));
+-					dng->forward_matrix_2[j] = point;
+-				}
++				if (!read_dcp_matrix(buffer, size, count, offset, tag, parsed.forward_matrix_2))
++					goto out;
+ 				break;
+ 			case DNGTAG_CALIBRATION_ILLUMINANT_1:
+-				dng->illuminant_1 = offset;
++				if (count != 1) {
++					fprintf(stderr, "Invalid DCP CalibrationIlluminant1 count\n");
++					goto out;
++				}
++				parsed.illuminant_1 = (unsigned short) get_int16(buffer, tag_offset + 8);
+ 				break;
+ 			case DNGTAG_CALIBRATION_ILLUMINANT_2:
+-				dng->illuminant_2 = offset;
+-				break;
+-			case DNGTAG_PROFILE_TONE_CURVE:
+-				dng->tone_curve = malloc(count * sizeof(float));
+-				dng->tone_curve_length = count;
+-				for (int j = 0; j < count; j++) {
+-					dng->tone_curve[j] =
+-						get_float(buffer, offset + (j * 4));
++				if (count != 1) {
++					fprintf(stderr, "Invalid DCP CalibrationIlluminant2 count\n");
++					goto out;
+ 				}
++				parsed.illuminant_2 = (unsigned short) get_int16(buffer, tag_offset + 8);
+ 				break;
++			case DNGTAG_PROFILE_TONE_CURVE:
+ 			case DNGTAG_LINEARIZATIONTABLE:
+-				dng->tone_curve = malloc(count * sizeof(float));
+-				dng->tone_curve_length = count;
+-				for (int j = 0; j < count; j++) {
+-					dng->tone_curve[j] =
+-						get_float(buffer, offset + (j * 4));
+-				}
++				if (!read_dcp_floats(buffer, size, count, offset, tag, &parsed.tone_curve))
++					goto out;
++				parsed.tone_curve_length = count;
+ 				break;
+ 			case DNGTAG_PROFILE_HUE_SAT_MAP_DIMS:
+-				dng->hue_sat_map_dims[0] = get_int32(buffer, offset);
+-				dng->hue_sat_map_dims[1] = get_int32(buffer, offset + 4);
+-				dng->hue_sat_map_dims[2] = get_int32(buffer, offset + 8);
++				if (count < 3 || offset > size || 12 > size - offset) {
++					fprintf(stderr, "Invalid DCP HueSatMapDims\n");
++					goto out;
++				}
++				parsed.hue_sat_map_dims[0] = get_int32(buffer, offset);
++				parsed.hue_sat_map_dims[1] = get_int32(buffer, offset + 4);
++				parsed.hue_sat_map_dims[2] = get_int32(buffer, offset + 8);
+ 				break;
+ 			case DNGTAG_PROFILE_HUE_SAT_MAP_DATA_1:
+-				dng->hue_sat_map_data_1 = malloc(count * sizeof(float));
+-				for (int j = 0; j < count; j++) {
+-					dng->hue_sat_map_data_1[j] =
+-						get_float(buffer, offset + (j * 4));
+-				}
++				if (!read_dcp_floats(buffer, size, count, offset, tag, &parsed.hue_sat_map_data_1))
++					goto out;
+ 				break;
+ 			case DNGTAG_PROFILE_HUE_SAT_MAP_DATA_2:
+-				dng->hue_sat_map_data_2 = malloc(count * sizeof(float));
+-				for (int j = 0; j < count; j++) {
+-					dng->hue_sat_map_data_2[j] =
+-						get_float(buffer, offset + (j * 4));
+-				}
++				if (!read_dcp_floats(buffer, size, count, offset, tag, &parsed.hue_sat_map_data_2))
++					goto out;
+ 				break;
+ 		}
+ 	}
+ 
+-	return 1;
++	if (!has_color_matrix_1) {
++		fprintf(stderr, "DCP missing ColorMatrix1\n");
++		goto out;
++	}
++
++	free(dng->tone_curve);
++	free(dng->hue_sat_map_data_1);
++	free(dng->hue_sat_map_data_2);
++	memcpy(dng->color_matrix_1, parsed.color_matrix_1, sizeof(dng->color_matrix_1));
++	memcpy(dng->color_matrix_2, parsed.color_matrix_2, sizeof(dng->color_matrix_2));
++	memcpy(dng->forward_matrix_1, parsed.forward_matrix_1, sizeof(dng->forward_matrix_1));
++	memcpy(dng->forward_matrix_2, parsed.forward_matrix_2, sizeof(dng->forward_matrix_2));
++	dng->illuminant_1 = parsed.illuminant_1;
++	dng->illuminant_2 = parsed.illuminant_2;
++	memcpy(dng->hue_sat_map_dims, parsed.hue_sat_map_dims, sizeof(dng->hue_sat_map_dims));
++	dng->tone_curve_length = parsed.tone_curve_length;
++	dng->tone_curve = parsed.tone_curve;
++	dng->hue_sat_map_data_1 = parsed.hue_sat_map_data_1;
++	dng->hue_sat_map_data_2 = parsed.hue_sat_map_data_2;
++	parsed.tone_curve = NULL;
++	parsed.hue_sat_map_data_1 = NULL;
++	parsed.hue_sat_map_data_2 = NULL;
++	status = 1;
++
++out:
++	if (fp != NULL) {
++		fclose(fp);
++	}
++	free(buffer);
++	free(parsed.tone_curve);
++	free(parsed.hue_sat_map_data_1);
++	free(parsed.hue_sat_map_data_2);
++	return status;
+ }
+ 
+ bool
+diff --git a/src/libdng.c b/src/libdng.c
+index 46a2a1a..b2a155e 100644
+--- a/src/libdng.c
++++ b/src/libdng.c
+@@ -35,6 +35,10 @@ libdng_init()
+ void
+ libdng_new(libdng_info *dng)
+ {
++	dng->camera_make = NULL;
++	dng->camera_model = NULL;
++	dng->unique_camera_model = NULL;
++	dng->software = NULL;
+ 	dng->orientation = 1;
+ 	dng->bayer_pattern_dimensions[0] = 2;
+ 	dng->bayer_pattern_dimensions[1] = 2;
+@@ -50,6 +54,13 @@ libdng_new(libdng_info *dng)
+ 	dng->color_matrix_1[8] = 1.0f;
+ 	dng->illuminant_1 = LIBDNG_ILLUMINANT_UNKNOWN;
+ 	dng->illuminant_2 = LIBDNG_ILLUMINANT_UNKNOWN;
++	dng->hue_sat_map_dims[0] = 0;
++	dng->hue_sat_map_dims[1] = 0;
++	dng->hue_sat_map_dims[2] = 0;
++	dng->tone_curve_length = 0;
++	dng->tone_curve = NULL;
++	dng->hue_sat_map_data_1 = NULL;
++	dng->hue_sat_map_data_2 = NULL;
+ 
+ 	dng->cfapattern[0] = 0;
+ 	dng->cfapattern[1] = 1;
+@@ -151,12 +162,24 @@ libdng_set_software(libdng_info *dng, const char *software)
+ void
+ libdng_free(libdng_info *dng)
+ {
+-	if (dng->camera_make != NULL)
+-		free(dng->camera_make);
+-	if (dng->camera_model != NULL)
+-		free(dng->camera_model);
+-	if (dng->software != NULL)
+-		free(dng->software);
++	if (dng == NULL)
++		return;
++
++	free(dng->camera_make);
++	dng->camera_make = NULL;
++	free(dng->camera_model);
++	dng->camera_model = NULL;
++	free(dng->unique_camera_model);
++	dng->unique_camera_model = NULL;
++	free(dng->software);
++	dng->software = NULL;
++	free(dng->tone_curve);
++	dng->tone_curve = NULL;
++	dng->tone_curve_length = 0;
++	free(dng->hue_sat_map_data_1);
++	dng->hue_sat_map_data_1 = NULL;
++	free(dng->hue_sat_map_data_2);
++	dng->hue_sat_map_data_2 = NULL;
+ }
+ 
+ int
+diff --git a/tests/check_dcp.c b/tests/check_dcp.c
+index 499558a..2a3b571 100644
+--- a/tests/check_dcp.c
++++ b/tests/check_dcp.c
+@@ -1,4 +1,6 @@
+ #include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
+ #include <tiffio.h>
+ #include "greatest.h"
+ #include "libdng.h"
+@@ -61,12 +63,62 @@ TEST load_pinephone_dcp(void)
+ 		}
+ 
+ 	}
++	libdng_free(&info);
+ 		PASS();
+ }
+ 
++static int
++write_bytes(const char *path, const unsigned char *data, size_t len)
++{
++	FILE *fp = fopen(path, "wb");
++	if (fp == NULL)
++		return 0;
++	size_t n = fwrite(data, 1, len, fp);
++	fclose(fp);
++	return n == len;
++}
++
++TEST reject_corrupt_dcp(void)
++{
++	libdng_info info = {0};
++	libdng_new(&info);
++	ASSERT_EQ(0, libdng_load_calibration_file(&info, "does-not-exist.dcp"));
++
++	const unsigned char bad_magic[] = "NOT_A_VALID_DCP_FILE\n";
++	ASSERT_EQ(1, write_bytes("corrupt_magic.dcp", bad_magic, sizeof(bad_magic) - 1));
++	ASSERT_EQ(0, libdng_load_calibration_file(&info, "corrupt_magic.dcp"));
++
++	const unsigned char empty[] = "";
++	ASSERT_EQ(1, write_bytes("corrupt_empty.dcp", empty, 0));
++	ASSERT_EQ(0, libdng_load_calibration_file(&info, "corrupt_empty.dcp"));
++
++	/* Valid DCP magic/version but tag_count == 0 and no ColorMatrix1 */
++	const unsigned char zero_tags[10] = {'I', 'I', 0x52, 0x43, 8, 0, 0, 0, 0, 0};
++	ASSERT_EQ(1, write_bytes("corrupt_zerotags.dcp", zero_tags, sizeof(zero_tags)));
++	ASSERT_EQ(0, libdng_load_calibration_file(&info, "corrupt_zerotags.dcp"));
++
++	/* Valid header + IFD with out-of-bounds ColorMatrix1 offset */
++	const unsigned char oob_matrix[22] = {
++		'I', 'I', 0x52, 0x43, 8, 0, 0, 0,
++		1, 0,
++		0x21, 0xc6, 10, 0, 9, 0, 0, 0, 0x00, 0x10, 0, 0
++	};
++	ASSERT_EQ(1, write_bytes("corrupt_oob.dcp", oob_matrix, sizeof(oob_matrix)));
++	ASSERT_EQ(0, libdng_load_calibration_file(&info, "corrupt_oob.dcp"));
++
++	/* Info defaults must remain intact after failed loads */
++	ASSERT_IN_RANGE(1.0f, info.color_matrix_1[0], 0.0000001f);
++	ASSERT_EQ(0, info.illuminant_1);
++	ASSERT_EQ((size_t) 0, info.tone_curve_length);
++	ASSERT_EQ(NULL, info.tone_curve);
++	libdng_free(&info);
++	PASS();
++}
++
+ SUITE (test_suite)
+ {
+ 		RUN_TEST(load_pinephone_dcp);
++		RUN_TEST(reject_corrupt_dcp);
+ }
+ 
+ GREATEST_MAIN_DEFS();
+-- 
+2.53.0
+

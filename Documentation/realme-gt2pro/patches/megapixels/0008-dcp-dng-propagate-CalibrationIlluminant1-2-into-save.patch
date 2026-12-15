@@ -1,0 +1,63 @@
+From f6155a926576428f4d0a89115df41e9a90faa31f Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 09:20:18 +0000
+Subject: [PATCH] dcp, dng: propagate CalibrationIlluminant1/2 into saved DNGs
+
+Zero-initialize MPCameraCalibration in parse_calibration_file(), copy illuminant_1 and illuminant_2 from libdng_load_calibration_file(), free the temporary libdng_info, and pass CalibrationIlluminant1/2 to libdng in save_dng() when calibrated.
+
+For omnipha/linux-qualcomm-sm8450#117.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/dcp.c              | 5 ++++-
+ src/process_pipeline.c | 5 +++++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/src/dcp.c b/src/dcp.c
+index 593e588..f2c1659 100644
+--- a/src/dcp.c
++++ b/src/dcp.c
+@@ -154,7 +154,7 @@ find_calibration(size_t maxlen, char *conffile, const char *sensor)
+ struct MPCameraCalibration
+ parse_calibration_file(const char *path)
+ {
+-        struct MPCameraCalibration result;
++        struct MPCameraCalibration result = { 0 };
+         libdng_info temp = { 0 };
+         libdng_new(&temp);
+         libdng_load_calibration_file(&temp, path);
+@@ -163,6 +163,8 @@ parse_calibration_file(const char *path)
+         memcpy(result.color_matrix_2, temp.color_matrix_2, 9 * sizeof(float));
+         memcpy(result.forward_matrix_1, temp.forward_matrix_1, 9 * sizeof(float));
+         memcpy(result.forward_matrix_2, temp.forward_matrix_2, 9 * sizeof(float));
++        result.illuminant_1 = temp.illuminant_1;
++        result.illuminant_2 = temp.illuminant_2;
+         if (temp.tone_curve_length > 0 && temp.tone_curve != NULL) {
+                 result.tone_curve_length = temp.tone_curve_length;
+                 result.tone_curve = malloc(temp.tone_curve_length * sizeof(float));
+@@ -173,5 +175,6 @@ parse_calibration_file(const char *path)
+                 result.tone_curve_length = 0;
+                 result.tone_curve = NULL;
+         }
++        libdng_free(&temp);
+         return result;
+ }
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+index c187971..3f55fa1 100644
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -1220,6 +1220,11 @@ save_dng(const uint8_t *image, char *fname, int count)
+                         state_proc.calibration.forward_matrix_2[7],
+                         state_proc.calibration.forward_matrix_2[8]
+                 );
++
++                libdng_set_calibration_illuminant_1(
++                        &dng, state_proc.calibration.illuminant_1);
++                libdng_set_calibration_illuminant_2(
++                        &dng, state_proc.calibration.illuminant_2);
+         }
+ 
+         printf("Writing frame to %s, %d x %d\n", fname, state_proc.mode->width, state_proc.mode->height);
+-- 
+2.53.0
+
