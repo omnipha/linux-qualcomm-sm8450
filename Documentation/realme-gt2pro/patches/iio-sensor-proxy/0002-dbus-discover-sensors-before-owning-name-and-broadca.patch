@@ -1,0 +1,501 @@
+From 38408de9a7f9c71c94177c5de4b8bff4c3399445 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 13:07:39 +0000
+Subject: [PATCH 2/2] dbus: discover sensors before owning name and broadcast
+ Has* changes
+
+On startup, iio-sensor-proxy previously registered its D-Bus objects in
+bus_acquired_handler() and acquired net.hadess.SensorProxy before
+name_acquired_handler() ran find_sensors(). Because libssc's synchronous
+discovery/open calls iterate the default GMainContext, already-running
+clients reacting to NameOwnerChanged had their GetAll/Get calls
+dispatched mid-discovery and read Has*=false. Furthermore,
+send_dbus_event() only unicasts PropertiesChanged to clients that have
+already called Claim*(), so neither startup completion nor hotplug
+add/remove ever notified unclaimed clients.
+
+Fix both halves of the startup/hotplug discovery race:
+- When net.hadess.SensorProxy is not already owned on the bus, discover
+  and open sensors in bus_acquired_handler() before RequestName exposes
+  the bus name (and exit without claiming the name if none are found),
+  keeping the --replace path ordered after RequestName replaces any
+  existing owner.
+- Allow send_dbus_event_for_client() to broadcast availability-only Has*
+  properties (destination_bus_name == NULL) without expanding or leaking
+  sensor measurement properties to unclaimed clients, and emit those
+  broadcasts at startup completion and in send_driver_changed_dbus_event()
+  on hotplug add/remove.
+- Remove the unused local variable in bus_acquired_handler().
+- Add deterministic regression tests for startup NameOwnerChanged/GetAll,
+  --replace PropertiesChanged, and hotplug add/remove broadcasts.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/iio-sensor-proxy.c    | 167 ++++++++++++++++++++++++-----------
+ tests/integration-test.py | 180 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 298 insertions(+), 49 deletions(-)
+
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 9c7e8cd..6516965 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -40,6 +40,8 @@ typedef struct {
+ 	GDBusNodeInfo *introspection_data;
+ 	GDBusConnection *connection;
+ 	guint name_id;
++	gboolean replace;
++	gboolean sensors_discovered;
+ 	int ret;
+ 
+ 	PolkitAuthority *auth;
+@@ -239,8 +241,9 @@ send_dbus_event_for_client (SensorData     *data,
+ {
+ 	GVariantBuilder props_builder;
+ 	GVariant *props_changed = NULL;
++	gboolean is_broadcast = (destination_bus_name == NULL);
+ 
+-	g_return_if_fail (destination_bus_name != NULL);
++	g_assert (data->connection);
+ 
+ 	g_variant_builder_init (&props_builder, G_VARIANT_TYPE ("a{sv}"));
+ 
+@@ -251,11 +254,13 @@ send_dbus_event_for_client (SensorData     *data,
+ 		g_variant_builder_add (&props_builder, "{sv}", "HasAccelerometer",
+ 				       g_variant_new_boolean (has_accel));
+ 
+-		/* Send the orientation when the device appears */
++		/* Send the orientation when the device appears to claimed clients */
+ 		if (has_accel) {
+-			mask |= PROP_ACCELEROMETER_ORIENTATION;
+-			mask |= PROP_ACCELEROMETER_TILT;
+-                } else {
++			if (!is_broadcast) {
++				mask |= PROP_ACCELEROMETER_ORIENTATION;
++				mask |= PROP_ACCELEROMETER_TILT;
++			}
++		} else {
+ 			data->previous_orientation = ORIENTATION_UNDEFINED;
+ 			data->previous_tilt = TILT_UNDEFINED;
+ 		}
+@@ -278,8 +283,8 @@ send_dbus_event_for_client (SensorData     *data,
+ 		g_variant_builder_add (&props_builder, "{sv}", "HasAmbientLight",
+ 				       g_variant_new_boolean (has_als));
+ 
+-		/* Send the light level when the device appears */
+-		if (has_als)
++		/* Send the light level when the device appears to claimed clients */
++		if (has_als && !is_broadcast)
+ 			mask |= PROP_LIGHT_LEVEL;
+ 	}
+ 
+@@ -297,8 +302,8 @@ send_dbus_event_for_client (SensorData     *data,
+ 		g_variant_builder_add (&props_builder, "{sv}", "HasCompass",
+ 				       g_variant_new_boolean (has_compass));
+ 
+-		/* Send the heading when the device appears */
+-		if (has_compass)
++		/* Send the heading when the device appears to claimed clients */
++		if (has_compass && !is_broadcast)
+ 			mask |= PROP_COMPASS_HEADING;
+ 	}
+ 
+@@ -314,8 +319,8 @@ send_dbus_event_for_client (SensorData     *data,
+ 		g_variant_builder_add (&props_builder, "{sv}", "HasProximity",
+ 				       g_variant_new_boolean (has_proximity));
+ 
+-		/* Send proximity information when the device appears */
+-		if (has_proximity)
++		/* Send proximity information when the device appears to claimed clients */
++		if (has_proximity && !is_broadcast)
+ 			mask |= PROP_PROXIMITY_NEAR;
+ 	}
+ 
+@@ -377,16 +382,23 @@ static void
+ send_driver_changed_dbus_event (SensorData   *data,
+ 				DriverType    driver_type)
+ {
++	PropertiesMask mask;
++
+ 	if (driver_type == DRIVER_TYPE_ACCEL)
+-		send_dbus_event (data, PROP_HAS_ACCELEROMETER);
++		mask = PROP_HAS_ACCELEROMETER;
+ 	else if (driver_type == DRIVER_TYPE_LIGHT)
+-		send_dbus_event (data, PROP_HAS_AMBIENT_LIGHT);
++		mask = PROP_HAS_AMBIENT_LIGHT;
+ 	else if (driver_type == DRIVER_TYPE_PROXIMITY)
+-		send_dbus_event (data, PROP_HAS_PROXIMITY);
++		mask = PROP_HAS_PROXIMITY;
+ 	else if (driver_type == DRIVER_TYPE_COMPASS)
+-		send_dbus_event (data, PROP_HAS_COMPASS);
++		mask = PROP_HAS_COMPASS;
+ 	else
+ 		g_assert_not_reached ();
++
++	/* Broadcast Has* availability changes so unclaimed clients discover
++	 * hotplugged or removed sensors without leaking readings. */
++	send_dbus_event_for_client (data, NULL, mask);
++	send_dbus_event (data, mask);
+ }
+ 
+ static gboolean
+@@ -706,6 +718,64 @@ name_lost_handler (GDBusConnection *connection,
+ 	exit (0);
+ }
+ 
++static gboolean
++discover_and_open_sensors (SensorData *data)
++{
++	guint i;
++
++	if (!find_sensors (data->client, data))
++		return FALSE;
++
++	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++		SensorDevice *sensor_device;
++
++		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
++
++		if (!driver_type_exists (data, i))
++			continue;
++
++		sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
++					     driver_type_to_callback_func (data->drivers[i]->type), data);
++		if (!sensor_device) {
++			DRIVER_FOR_TYPE(i) = NULL;
++			g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
++			continue;
++		}
++
++		DEVICE_FOR_TYPE(i) = sensor_device;
++	}
++
++	if (!any_sensors_left (data))
++		return FALSE;
++
++	data->sensors_discovered = TRUE;
++	return TRUE;
++}
++
++static gboolean
++bus_name_has_owner (GDBusConnection *connection,
++		    const gchar     *name)
++{
++	g_autoptr(GVariant) reply = NULL;
++	gboolean has_owner = FALSE;
++
++	reply = g_dbus_connection_call_sync (connection,
++					     "org.freedesktop.DBus",
++					     "/org/freedesktop/DBus",
++					     "org.freedesktop.DBus",
++					     "NameHasOwner",
++					     g_variant_new ("(s)", name),
++					     G_VARIANT_TYPE ("(b)"),
++					     G_DBUS_CALL_FLAGS_NONE,
++					     -1,
++					     NULL,
++					     NULL);
++	if (reply != NULL)
++		g_variant_get (reply, "(b)", &has_owner);
++
++	return has_owner;
++}
++
+ static void
+ bus_acquired_handler (GDBusConnection *connection,
+ 		      const gchar     *name,
+@@ -720,8 +790,31 @@ bus_acquired_handler (GDBusConnection *connection,
+ 		"misc",
+ #endif
+ 		NULL
+-    };
+-	guint i;
++	};
++	gboolean has_owner;
++
++	/* Initialize udev and D-Bus state before RequestName exposes the bus name */
++	data->client = g_udev_client_new (subsystems);
++
++	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
++		data->clients[i] = create_clients_hash_table ();
++
++	data->connection = g_object_ref (connection);
++
++	has_owner = bus_name_has_owner (connection, name);
++	if (has_owner && !data->replace)
++		return;
++
++	if (!has_owner && !discover_and_open_sensors (data)) {
++		data->ret = 0;
++		g_message ("No sensors or missing kernel drivers for the sensors. Exiting");
++		if (data->name_id != 0) {
++			g_bus_unown_name (data->name_id);
++			data->name_id = 0;
++		}
++		g_main_loop_quit (data->loop);
++		return;
++	}
+ 
+ 	g_dbus_connection_register_object (connection,
+ 					   SENSOR_PROXY_DBUS_PATH,
+@@ -738,14 +831,6 @@ bus_acquired_handler (GDBusConnection *connection,
+ 					   data,
+ 					   NULL,
+ 					   NULL);
+-
+-	/* Initialize DBus clients hash table before DBus is fully exposed */
+-	data->client = g_udev_client_new (subsystems);
+-
+-	for (guint i = 0; i < NUM_SENSOR_TYPES; i++)
+-		data->clients[i] = create_clients_hash_table ();
+-
+-	data->connection = g_object_ref (connection);
+ }
+ 
+ static void
+@@ -754,36 +839,18 @@ name_acquired_handler (GDBusConnection *connection,
+ 		       gpointer         user_data)
+ {
+ 	SensorData *data = user_data;
+-	guint i;
+ 
+-	if (!find_sensors (data->client, data))
++	if (!data->sensors_discovered && !discover_and_open_sensors (data))
+ 		goto bail;
+ 
+ 	g_signal_connect (G_OBJECT (data->client), "uevent",
+ 			  G_CALLBACK (sensor_changes), data);
+ 
+-	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
+-		SensorDevice *sensor_device;
+-
+-		data->sensor_startup_dbus_invocations_delayed[i] = g_ptr_array_new ();
+-
+-		if (!driver_type_exists (data, i))
+-			continue;
+-
+-		sensor_device = driver_open (DRIVER_FOR_TYPE(i), UDEV_DEVICE_FOR_TYPE(i),
+-					     driver_type_to_callback_func (data->drivers[i]->type), data);
+-		if (!sensor_device) {
+-			DRIVER_FOR_TYPE(i) = NULL;
+-			g_clear_object (&UDEV_DEVICE_FOR_TYPE(i));
+-			continue;
+-		}
+-
+-		DEVICE_FOR_TYPE(i) = sensor_device;
+-	}
+-
+-	if (!any_sensors_left (data))
+-		goto bail;
+-
++	send_dbus_event_for_client (data, NULL,
++				    PROP_HAS_ACCELEROMETER |
++				    PROP_HAS_AMBIENT_LIGHT |
++				    PROP_HAS_PROXIMITY);
++	send_dbus_event_for_client (data, NULL, PROP_HAS_COMPASS);
+ 	send_dbus_event (data, PROP_ALL);
+ 	send_dbus_event (data, PROP_ALL_COMPASS);
+ 	return;
+@@ -801,6 +868,8 @@ setup_dbus (SensorData *data,
+ 	GBytes *bytes;
+ 	GBusNameOwnerFlags flags;
+ 
++	data->replace = replace;
++
+ 	bytes = g_resources_lookup_data ("/net/hadess/SensorProxy/net.hadess.SensorProxy.xml",
+ 					 G_RESOURCE_LOOKUP_FLAGS_NONE,
+ 					 NULL);
+diff --git a/tests/integration-test.py b/tests/integration-test.py
+index ad42f84..6c425e8 100755
+--- a/tests/integration-test.py
++++ b/tests/integration-test.py
+@@ -868,6 +868,186 @@ class Tests(dbusmock.DBusTestCase):
+ 
+         self.stop_daemon()
+ 
++    def _subscribe_dbus_discovery_events(self):
++        '''Subscribe to NameOwnerChanged and PropertiesChanged for SensorProxy.'''
++        events = []
++        noc_getall = []
++
++        def on_props(conn, sender, path, iface, sig, params, user_data):
++            iface_name, changed, invalidated = params.unpack()
++            events.append((path, iface_name, dict(changed)))
++
++        def on_noc(conn, sender, path, iface, sig, params, user_data):
++            name, old_owner, new_owner = params.unpack()
++            if name == SP and new_owner:
++                try:
++                    main_props = conn.call_sync(
++                        SP, SP_PATH, 'org.freedesktop.DBus.Properties', 'GetAll',
++                        GLib.Variant('(s)', (SP,)), GLib.VariantType('(a{sv})'),
++                        Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
++                    comp_props = conn.call_sync(
++                        SP, SP_COMPASS_PATH, 'org.freedesktop.DBus.Properties', 'GetAll',
++                        GLib.Variant('(s)', (SP_COMPASS,)), GLib.VariantType('(a{sv})'),
++                        Gio.DBusCallFlags.NONE, 5000, None).unpack()[0]
++                    noc_getall.append((new_owner, dict(main_props), dict(comp_props)))
++                except Exception as exc:
++                    noc_getall.append((new_owner, str(exc), {}))
++
++        sub_noc = self.dbus.signal_subscribe(
++            'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
++            '/org/freedesktop/DBus', SP, Gio.DBusSignalFlags.NONE, on_noc, None)
++        sub_pc = self.dbus.signal_subscribe(
++            None, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
++            None, None, Gio.DBusSignalFlags.NONE, on_props, None)
++        return events, noc_getall, (sub_noc, sub_pc)
++
++    def test_already_running_client_startup_properties(self):
++        '''already-running unclaimed client gets Has*=true on NameOwnerChanged and PropertiesChanged'''
++        self.testbed.add_device('iio', 'iio-accel', None,
++            ['in_accel_x_raw', '0',
++             'in_accel_y_raw', '-25.6',
++             'in_accel_z_raw', '0',
++             'in_accel_scale', '10',
++             'sampling_frequency', '5.2',
++             'name', 'IIO Test Accelerometer'],
++            ['NAME', '"IIO Accelerometer"',
++             'IIO_SENSOR_PROXY_TYPE', 'iio-poll-accel']
++        )
++        self.testbed.add_device('input', 'fake-compass', None,
++            [],
++            ['NAME', '"Power Button"']
++        )
++
++        events, noc_getall, subs = self._subscribe_dbus_discovery_events()
++        try:
++            env = os.environ.copy()
++            env['FAKE_COMPASS'] = '1'
++            self.start_daemon(env)
++
++            self.assertEventually(lambda: len(noc_getall) >= 1)
++            owner, main_props, comp_props = noc_getall[0]
++            self.assertIsInstance(main_props, dict, main_props)
++            self.assertEqual(main_props.get('HasAccelerometer'), True)
++            self.assertEqual(main_props.get('HasAmbientLight'), False)
++            self.assertEqual(main_props.get('HasProximity'), False)
++            self.assertEqual(comp_props.get('HasCompass'), True)
++
++            self.assertEventually(lambda: (
++                any(p == SP_PATH and c.get('HasAccelerometer') is True for p, _, c in events) and
++                any(p == SP_COMPASS_PATH and c.get('HasCompass') is True for p, _, c in events)
++            ))
++            for path, iface_name, changed in events:
++                if path == SP_PATH and 'HasAccelerometer' in changed:
++                    self.assertNotIn('AccelerometerOrientation', changed)
++                    self.assertNotIn('LightLevel', changed)
++                    self.assertNotIn('ProximityNear', changed)
++                if path == SP_COMPASS_PATH and 'HasCompass' in changed:
++                    self.assertNotIn('CompassHeading', changed)
++        finally:
++            for s in subs:
++                self.dbus.signal_unsubscribe(s)
++            self.stop_daemon()
++
++    def test_replace_already_running_client_properties(self):
++        '''--replace discovers after taking name and broadcasts Has* PropertiesChanged'''
++        self.testbed.add_device('iio', 'iio-accel', None,
++            ['in_accel_x_raw', '0',
++             'in_accel_y_raw', '-25.6',
++             'in_accel_z_raw', '0',
++             'in_accel_scale', '10',
++             'sampling_frequency', '5.2',
++             'name', 'IIO Test Accelerometer'],
++            ['NAME', '"IIO Accelerometer"',
++             'IIO_SENSOR_PROXY_TYPE', 'iio-poll-accel']
++        )
++        self.testbed.add_device('input', 'fake-compass', None,
++            [],
++            ['NAME', '"Power Button"']
++        )
++
++        # Hold net.hadess.SensorProxy on a separate connection so --replace path is exercised.
++        holder_con = Gio.DBusConnection.new_for_address_sync(
++            os.environ['DBUS_SYSTEM_BUS_ADDRESS'],
++            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
++            None, None)
++        lost_flag = []
++        holder_id = Gio.bus_own_name_on_connection(
++            holder_con, SP,
++            Gio.BusNameOwnerFlags.ALLOW_REPLACEMENT,
++            None,
++            lambda c, n: lost_flag.append('lost'))
++        self.assertEventually(lambda: holder_con.call_sync(
++            'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
++            'NameHasOwner', GLib.Variant('(s)', (SP,)), GLib.VariantType('(b)'),
++            Gio.DBusCallFlags.NONE, 5000, None).unpack()[0])
++
++        events, _, subs = self._subscribe_dbus_discovery_events()
++        try:
++            env = os.environ.copy()
++            env['G_DEBUG'] = 'fatal-criticals'
++            env['G_MESSAGES_DEBUG'] = 'all'
++            env['UMOCKDEV_DIR'] = self.testbed.get_root_dir()
++            env['FAKE_COMPASS'] = '1'
++            self.log = tempfile.NamedTemporaryFile()
++            self.daemon = subprocess.Popen(
++                [self.daemon_path, '-v', '-r'],
++                env=env, stdout=self.log, stderr=subprocess.STDOUT)
++
++            self.assertEventually(lambda: 'lost' in lost_flag)
++            self.assertEventually(lambda: (
++                any(p == SP_PATH and c.get('HasAccelerometer') is True for p, _, c in events) and
++                any(p == SP_COMPASS_PATH and c.get('HasCompass') is True for p, _, c in events)
++            ))
++            self.assertEqual(self.get_dbus_property('HasAccelerometer'), True)
++            self.assertEqual(self.get_compass_dbus_property('HasCompass'), True)
++        finally:
++            for s in subs:
++                self.dbus.signal_unsubscribe(s)
++            Gio.bus_unown_name(holder_id)
++            holder_con.close_sync(None)
++            self.stop_daemon()
++
++    def test_hotplug_add_remove_broadcasts_has_properties(self):
++        '''hotplug add/remove broadcasts Has* PropertiesChanged to unclaimed clients'''
++        self.testbed.add_device('input', 'fake-compass', None,
++            [],
++            ['NAME', '"Power Button"']
++        )
++        env = os.environ.copy()
++        env['FAKE_COMPASS'] = '1'
++        self.start_daemon(env)
++        self.assertEqual(self.get_dbus_property('HasAccelerometer'), False)
++        self.assertEqual(self.get_compass_dbus_property('HasCompass'), True)
++
++        events, _, subs = self._subscribe_dbus_discovery_events()
++        try:
++            accel = self.testbed.add_device('iio', 'iio-accel', None,
++                ['in_accel_x_raw', '0',
++                 'in_accel_y_raw', '-25.6',
++                 'in_accel_z_raw', '0',
++                 'in_accel_scale', '10',
++                 'sampling_frequency', '5.2',
++                 'name', 'IIO Test Accelerometer'],
++                ['NAME', '"IIO Accelerometer"',
++                 'IIO_SENSOR_PROXY_TYPE', 'iio-poll-accel']
++            )
++            self.testbed.uevent(accel, 'add')
++            self.assertEventually(lambda: any(
++                p == SP_PATH and c.get('HasAccelerometer') is True for p, _, c in events))
++            for p, _, c in events:
++                if p == SP_PATH and c.get('HasAccelerometer') is True:
++                    self.assertNotIn('AccelerometerOrientation', c)
++
++            events.clear()
++            self.testbed.uevent(accel, 'remove')
++            self.assertEventually(lambda: any(
++                p == SP_PATH and c.get('HasAccelerometer') is False for p, _, c in events))
++            self.assertEqual(self.get_dbus_property('HasAccelerometer'), False)
++        finally:
++            for s in subs:
++                self.dbus.signal_unsubscribe(s)
++            self.stop_daemon()
++
+     def test_udev_fastrpc_sdsp_rules(self):
+         '''udev rules match fastrpc-sdsp (all 4 SSC types) and skip fastrpc-sdsp-secure'''
+         top_srcdir = os.getenv('top_srcdir', '.')
+-- 
+2.53.0
+

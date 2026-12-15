@@ -1,0 +1,101 @@
+From f2bd1ae206f4139bbc6fc4ae94c85cab44d9d0fb Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 13:05:58 +0000
+Subject: [PATCH 1/2] udev: enable ssc-accel/ssc-proximity and match exact
+ fastrpc-sdsp
+
+In Debian iio-sensor-proxy 3.9-1, data/80-iio-sensor-proxy.rules omits
+ssc-accel and ssc-proximity on SDSP and uses KERNEL=="fastrpc-sdsp*",
+which matches both /dev/fastrpc-sdsp and /dev/fastrpc-sdsp-secure when
+present and triggers duplicate SSC discovery.
+
+Match KERNEL=="fastrpc-sdsp" exactly, enable ssc-accel, ssc-light,
+ssc-proximity, and ssc-compass, and add a udevadm regression test in
+tests/integration-test.py covering both fastrpc-sdsp and
+fastrpc-sdsp-secure.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ data/80-iio-sensor-proxy.rules |  2 +-
+ tests/integration-test.py      | 44 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/data/80-iio-sensor-proxy.rules b/data/80-iio-sensor-proxy.rules
+index fa8a4b3..96a5ab2 100644
+--- a/data/80-iio-sensor-proxy.rules
++++ b/data/80-iio-sensor-proxy.rules
+@@ -22,7 +22,7 @@ SUBSYSTEM=="input", ENV{ID_INPUT_ACCELEROMETER}=="1", ENV{IIO_SENSOR_PROXY_TYPE}
+ # Some devices expose the sensors via a separate SDSP while others re-use ADSP.
+ # These DSPs expose itself as /dev/fastrpc-* in the misc subsystem.
+ SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
+-SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
++SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-light ssc-proximity ssc-compass"
+ 
+ ENV{IIO_SENSOR_PROXY_TYPE}=="", GOTO="iio_sensor_proxy_end"
+ 
+diff --git a/tests/integration-test.py b/tests/integration-test.py
+index 23bf623..ad42f84 100755
+--- a/tests/integration-test.py
++++ b/tests/integration-test.py
+@@ -24,6 +24,7 @@ import dbus
+ import dbusmock
+ import gi
+ import tempfile
++import shutil
+ import psutil
+ import subprocess
+ import unittest
+@@ -867,6 +868,49 @@ class Tests(dbusmock.DBusTestCase):
+ 
+         self.stop_daemon()
+ 
++    def test_udev_fastrpc_sdsp_rules(self):
++        '''udev rules match fastrpc-sdsp (all 4 SSC types) and skip fastrpc-sdsp-secure'''
++        top_srcdir = os.getenv('top_srcdir', '.')
++        rules_src = os.path.join(top_srcdir, 'data', '80-iio-sensor-proxy.rules')
++
++        sdsp = self.testbed.add_device('misc', 'fastrpc-sdsp', None, [],
++            ['DEVNAME', '/dev/fastrpc-sdsp'])
++        sdsp_sec = self.testbed.add_device('misc', 'fastrpc-sdsp-secure', None, [],
++            ['DEVNAME', '/dev/fastrpc-sdsp-secure'])
++
++        if not shutil.which('udevadm') or not shutil.which('unshare'):
++            self.skipTest('udevadm or unshare not available')
++
++        probe = subprocess.run(['unshare', '-U', '-r', '-m', 'true'], capture_output=True, text=True)
++        if probe.returncode != 0:
++            self.skipTest('user+mount namespace unavailable: ' + probe.stderr.strip())
++
++        with tempfile.TemporaryDirectory() as rules_dir:
++            shutil.copy(rules_src, os.path.join(rules_dir, '80-iio-sensor-proxy.rules'))
++            env = os.environ.copy()
++            env['UMOCKDEV_DIR'] = self.testbed.get_root_dir()
++
++            def run_udev(devpath):
++                cmd = [
++                    'unshare', '-U', '-r', '-m', 'sh', '-c',
++                    'mount -t tmpfs tmpfs /etc/udev/rules.d && '
++                    'mount -t tmpfs tmpfs /usr/lib/udev/rules.d && '
++                    'cp "$1/80-iio-sensor-proxy.rules" /usr/lib/udev/rules.d/ && '
++                    'udevadm test --action=add "$2"',
++                    'sh', rules_dir, devpath,
++                ]
++                res = subprocess.run(cmd, env=env, capture_output=True, text=True)
++                self.assertEqual(res.returncode, 0, res.stderr)
++                return res.stdout + '\n' + res.stderr
++
++            out_sdsp = run_udev(sdsp)
++            self.assertIn('IIO_SENSOR_PROXY_TYPE=ssc-accel ssc-light ssc-proximity ssc-compass', out_sdsp)
++            self.assertIn('SYSTEMD_WANTS=iio-sensor-proxy.service', out_sdsp)
++
++            out_sec = run_udev(sdsp_sec)
++            self.assertNotIn('IIO_SENSOR_PROXY_TYPE=', out_sec)
++            self.assertNotIn('SYSTEMD_WANTS=iio-sensor-proxy.service', out_sec)
++
+     #
+     # Helper methods
+     #
+-- 
+2.53.0
+
