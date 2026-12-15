@@ -141,6 +141,46 @@ Built Adobe DNG SDK `1.4` (`dng_sdk_1_4.zip`) + XMP Toolkit SDK `CC-201306` (`XM
   - `7` `gc02m1` captures in `/home/user/Pictures/*.dng` (`1600x1200` `Y10P`, `2423676` B): unmodified pre-fix originals remain `0/7` (`rc=106`); extracting the `2400000` B raw frames via `dumpdng` and re-emitting through the rebuilt `prefix/lib/libdng.so.1.2.0` (`2423351` B, byte-identical `dumpdng` raw payload `cmp -s` `rc=0`) and `prefix/bin/makedng -w 1600 -h 1200 -p Y10P` passed **7/7** (`rc=0`, `Validation complete`, `0` errors, `0` warnings) on both paths.
 - **Preservation:** `dpkg -V megapixels libmegapixels1 libdng1` exited `0` (`clean`); `/usr/local/bin/megapixels` and all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries remain untouched.
 
+## Isolated Debian `forky/main` Source Packages (`2026-12-15`)
+
+Fetched the three unmodified Debian `forky/main` source packages into user-owned `/home/user/sm8450-116-env/srcpkg/` via an isolated APT configuration (`/home/user/sm8450-116-env/apt/`), applied the matching patch series as `3.0 (quilt)` `debian/patches/`, and generated source-only package artifacts with `dpkg-source -b` (`1.23.12`) without installing/removing/replacing any system package or modifying `/usr`, `/etc`, `/usr/local`, or `/home/user/sm8450-116-env/prefix`.
+
+1. **`libdng`** (`0.2.2-1` -> `0.2.2-1+sm8450.1`):
+   - **Patch order (`debian/patches/series`, `patch -F0 -p1` clean):**
+     1. `0001-libdng-use-packed-row-stride-when-writing-repacked-D.patch`
+     2. `0002-libdng-add-monochrome-Y10P-and-PHOTOMETRIC_LINEARRAW.patch`
+     3. `0003-meson-do-not-overwrite-makedng-target-with-dumpdng.patch`
+   - **`dpkg-source -b` exit code:** `0` (`dpkg-source -x` re-extraction exit code `0`, `meson compile` + `meson test` `5/5` passed including `adobe - libdng:dng_validate`).
+   - **Artifact SHA-256:**
+     - `libdng_0.2.2-1+sm8450.1.dsc` (`1248` B): `9041625064de813fee26da7b52a5b9fa7b0f0c1e7bf40775d254012041640774`
+     - `libdng_0.2.2-1+sm8450.1.debian.tar.xz` (`7524` B): `eaff9012b1be7fc655dc50658bbc9ef8b0405901a3f7290245f903a8fcf395b4`
+     - `libdng_0.2.2.orig.tar.bz2` (`959677` B): `07e211d7bb71b1cc59969d840e43daaef114025bb9a0d7d9f885ab0f860dc3be`
+
+2. **`libmegapixels`** (`0.2.3-1` -> `0.2.3-1+sm8450.1`):
+   - **Patch order (`debian/patches/series`, `patch -F0 -p1` clean):**
+     1. `0001-mode-add-monochrome-Y10P-MEDIA_BUS_FMT_Y10_1X10-form.patch`
+     2. `0002-flash-implement-sysfs-flash_off-multi-LED-FlashPath-.patch`
+   - **Packaging metadata:** Added the 9 new `libmegapixels.so.1` symbols from `0002` to `debian/libmegapixels1.symbols` at `0.2.3-1+sm8450.1`.
+   - **`dpkg-source -b` exit code:** `0` (`dpkg-source -x` re-extraction exit code `0`, `meson compile` + `meson test` `1/1` passed).
+   - **Artifact SHA-256:**
+     - `libmegapixels_0.2.3-1+sm8450.1.dsc` (`1353` B): `eb02d8f1b44d853e2cf3157cc20595d6a7421022c442d8a9bbc79133c440b940`
+     - `libmegapixels_0.2.3-1+sm8450.1.debian.tar.xz` (`7592` B): `525f318707994a123d72011c0f613f77803735a6f35cf89f28753641f4f11ed8`
+     - `libmegapixels_0.2.3.orig.tar.bz2` (`48612` B): `7afc02cb681b83ce984e15dc22dcdc1ddd125f5fba68fa248c263e38ca22f563`
+
+3. **`megapixels`** (`2.1.0-1` -> `2.1.0-1+sm8450.1`):
+   - **Patch order (`debian/patches/series`, `patch -F0 -p1` clean after `2.1.0-1` rebase of `0001`, `0002`, `0005`):**
+     1. `0001-pipeline-enable-ordered-teardown-in-release-builds.patch` (rebased `src/main.c` hunk 2 trailing context `static bool` -> `bool` at `2.1.0` lines 1517-1542)
+     2. `0002-camera-use-driver-reported-mode-stride-instead-of-8-.patch` (rebased `src/process_pipeline.c` hunk 4 `rotation` -> `state_proc.camera_rotation` pre-`1ea4030`)
+     3. `0003-debayer-zbar-add-monochrome-Y10P-support.patch`
+     4. `0004-flash-add-torch-toggle-and-multi-LED-flash-mode-cont.patch`
+     5. `0005-dcp-fix-calibration-search-path-loop-leak-and-file-c.patch` (rebased `src/dcp.c` hunk 2 with upstream `f76ec99` `%s.conf` -> `%s,%s.dcp` user config lookup)
+     6. `0006-movie-add-VP8-VP9-Theora-GStreamer-fallbacks-and-fix.patch`
+   - **`dpkg-source -b` exit code:** `0` (`dpkg-source -x` re-extraction exit code `0`, `meson compile` `21/21` targets clean, `meson test` `No tests defined.`).
+   - **Artifact SHA-256:**
+     - `megapixels_2.1.0-1+sm8450.1.dsc` (`1335` B): `4e71a4ff42259ae372a5d23383198b4f0bb9bfefb560728c183e842caf1b59d9`
+     - `megapixels_2.1.0-1+sm8450.1.debian.tar.xz` (`16436` B): `1f565ba6edd484e74a0856b40dfd3ae66d2c8f431ae5628284a780bd5fb98304`
+     - `megapixels_2.1.0.orig.tar.gz` (`1794289` B): `8f00d44f9e03fe108d29fcb60f67cfc8bb846994f96d3712116b6b3ad62535e3`
+
 ## Acceptance Criteria Before Retiring Local `LD_PRELOAD` Fixes
 
 Keep all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries and `/usr/local/bin/megapixels` in place until Debian `forky/main arm64` packages ship all five fixes and each item is re-measured on `mb009` with `dpkg -V megapixels libmegapixels1 libdng1` clean and `LD_PRELOAD` unset:
