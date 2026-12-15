@@ -590,6 +590,85 @@ class DebBundleUnitTests(unittest.TestCase):
         self.assertEqual(exact_fail.returncode, 0, exact_fail.stderr)
         self.assertIn("DRY-RUN: camera-debs: install required", exact_fail.stdout)
 
+    def test_unmanifested_wifi_debs_newer_dep_partial_and_corrupt(self) -> None:
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        wifi_src = self.tmp / "wifi-src"
+        wifi_src.mkdir()
+        deb_dep_old = build_synth_deb(wifi_src, "synth-libdw", "0.197-1", self.arch, files={"/usr/share/synth-libdw/v": "old\n"})
+        deb_iw = build_synth_deb(wifi_src, "synth-iw", "6.17-1+b1", self.arch, files={"/usr/sbin/synth-iw": "iw\n"})
+        deb_rfkill = build_synth_deb(wifi_src, "synth-rfkill", "2.42.4-1", self.arch, files={"/usr/sbin/synth-rfkill": "rfkill\n"})
+
+        newer_src = self.tmp / "wifi-newer"
+        newer_src.mkdir()
+        deb_dep_new = build_synth_deb(newer_src, "synth-libdw", "0.197-2", self.arch, files={"/usr/share/synth-libdw/v": "new\n"})
+
+        # 1. All installed with newer dependency -> idempotent skip
+        root_ok = self.tmp / "wifi-root-ok"
+        init_synth_dpkg_root(root_ok)
+        seed_dpkg_install(root_ok, deb_dep_new, deb_iw, deb_rfkill)
+        copy_tree_writable(wifi_src, root_ok / "opt/wifi-debs")
+        res_skip = self.run_helper(
+            "install", "--name", "wifi-debs", "--root", str(root_ok), "--mode", "root",
+            "--check", "synth-iw", "--check", "synth-rfkill",
+            userns=True,
+        )
+        self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
+        self.assertIn("SKIP: wifi-debs: already installed (idempotent)", res_skip.stdout)
+
+        # 2. Missing synth-iw while synth-libdw is newer -> installs synth-iw without downgrading synth-libdw
+        root_miss = self.tmp / "wifi-root-miss"
+        init_synth_dpkg_root(root_miss)
+        seed_dpkg_install(root_miss, deb_dep_new, deb_rfkill)
+        copy_tree_writable(wifi_src, root_miss / "opt/wifi-debs")
+        res_inst = self.run_helper(
+            "install", "--name", "wifi-debs", "--root", str(root_miss), "--mode", "root",
+            "--check", "synth-iw", "--check", "synth-rfkill",
+            userns=True,
+        )
+        self.assertEqual(res_inst.returncode, 0, res_inst.stderr + res_inst.stdout)
+        self.assertIn("OK: wifi-debs: installed and verified (3 debs)", res_inst.stdout)
+        q_wifi = subprocess.check_output(
+            ["dpkg-query", f"--admindir={root_miss / 'var/lib/dpkg'}", "-W", "-f=${Package}\t${Version}\n",
+             "synth-libdw", "synth-iw", "synth-rfkill"],
+            text=True,
+        )
+        self.assertIn("synth-libdw\t0.197-2", q_wifi)
+        self.assertIn("synth-iw\t6.17-1+b1", q_wifi)
+
+        # 3. Partial wifi-debs (missing rfkill) -> explicit failure
+        (root_ok / "opt/wifi-debs" / deb_rfkill.name).unlink()
+        res_part = self.run_helper(
+            "install", "--name", "wifi-debs", "--root", str(root_ok), "--mode", "root",
+            "--check", "synth-iw", "--check", "synth-rfkill",
+        )
+        self.assertNotEqual(res_part.returncode, 0)
+        self.assertIn("missing .deb for required package 'synth-rfkill'", res_part.stderr)
+
+        # 4. Corrupt deb in wifi-debs -> explicit failure
+        (root_ok / "opt/wifi-debs" / deb_rfkill.name).write_bytes(b"corrupt-deb")
+        res_bad = self.run_helper(
+            "install", "--name", "wifi-debs", "--root", str(root_ok), "--mode", "root",
+            "--check", "synth-iw", "--check", "synth-rfkill",
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("corrupt deb archive", res_bad.stderr)
+
+        # 5. If real /opt/wifi-debs and /var/lib/dpkg/status exist (on mb009), verify actual bundle skips cleanly
+        live_wifi = Path("/opt/wifi-debs")
+        live_status = Path("/var/lib/dpkg/status")
+        if live_wifi.is_dir() and list(live_wifi.glob("*.deb")) and live_status.is_file():
+            root_live = self.tmp / "wifi-root-live"
+            init_synth_dpkg_root(root_live, live_status.read_text(encoding="utf-8", errors="ignore"))
+            copy_tree_writable(live_wifi, root_live / "opt/wifi-debs")
+            res_live = self.run_helper(
+                "install", "--name", "wifi-debs", "--root", str(root_live), "--mode", "root",
+                "--check", "iw", "--check", "rfkill",
+            )
+            self.assertEqual(res_live.returncode, 0, res_live.stderr)
+            self.assertIn("SKIP: wifi-debs: already installed (idempotent)", res_live.stdout)
+
     def test_corrupted_missing_version_data_and_bypass_rejected(self) -> None:
         src = self.tmp / "ver-err-src"
         src.mkdir()
@@ -1408,6 +1487,41 @@ class SensorMigrationTests(unittest.TestCase):
         self.assertFalse((root / "var/backups/gt2pro-sensor-migration").exists())
         self._assert_camera_preloads_intact(root)
 
+    def _run_overlay_chroot(self, root: Path, work: Path, inner_body: str) -> subprocess.CompletedProcess[str]:
+        ovl_script = textwrap.dedent(f"""\
+            set -eu
+            export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
+            WORK="{work}"
+            ROOT="{root}"
+            mkdir -p "$WORK/usr-u" "$WORK/usr-w" "$WORK/mnt" "$WORK/mnt/opt" "$WORK/mnt/run" "$WORK/mnt/tmp" "$WORK/mnt/dev"
+            mkdir -p "$WORK/mnt/usr" "$WORK/mnt/etc" "$WORK/mnt/var" "$WORK/mnt/usr/local"
+            mount --bind "$ROOT" "$WORK/mnt"
+            ln -sfn usr/bin "$WORK/mnt/bin"
+            ln -sfn usr/sbin "$WORK/mnt/sbin"
+            ln -sfn usr/lib "$WORK/mnt/lib"
+            mount -t overlay overlay -o lowerdir=/usr,upperdir="$WORK/usr-u",workdir="$WORK/usr-w" "$WORK/mnt/usr"
+            mount --bind "$ROOT/usr/local" "$WORK/mnt/usr/local"
+            touch "$WORK/mnt/dev/null" "$WORK/mnt/dev/urandom"
+            mount --bind /dev/null "$WORK/mnt/dev/null"
+            mount --bind /dev/urandom "$WORK/mnt/dev/urandom"
+            mkdir -p "$WORK/mnt/etc/alternatives"
+            mount --bind /etc/alternatives "$WORK/mnt/etc/alternatives"
+            cleanup() {{
+                umount "$WORK/mnt/etc/alternatives" 2>/dev/null || true
+                umount "$WORK/mnt/dev/null" 2>/dev/null || true
+                umount "$WORK/mnt/dev/urandom" 2>/dev/null || true
+                umount "$WORK/mnt/usr/local" 2>/dev/null || true
+                umount "$WORK/mnt/usr" 2>/dev/null || true
+                umount "$WORK/mnt" 2>/dev/null || true
+            }}
+            trap cleanup EXIT
+            chroot "$WORK/mnt" /sbin/ldconfig
+        """) + textwrap.dedent(inner_body)
+        return subprocess.run(
+            ["unshare", "-Ur", "-m", "sh", "-c", ovl_script],
+            capture_output=True, text=True,
+        )
+
     def test_overlay_chroot_early_setup_absent_corrupt_and_upgrade_flows(self) -> None:
         if not unshare_overlay_available():
             self.skipTest("unshare overlayfs unavailable")
@@ -1458,35 +1572,7 @@ class SensorMigrationTests(unittest.TestCase):
         if stamp_path.exists():
             stamp_path.unlink()
 
-        ovl_script = textwrap.dedent(f"""\
-            set -eu
-            export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
-            WORK="{work}"
-            ROOT="{root}"
-            mkdir -p "$WORK/usr-u" "$WORK/usr-w" "$WORK/mnt" "$WORK/mnt/opt" "$WORK/mnt/run" "$WORK/mnt/tmp" "$WORK/mnt/dev"
-            mkdir -p "$WORK/mnt/usr" "$WORK/mnt/etc" "$WORK/mnt/var" "$WORK/mnt/usr/local"
-            mount --bind "$ROOT" "$WORK/mnt"
-            ln -sfn usr/bin "$WORK/mnt/bin"
-            ln -sfn usr/sbin "$WORK/mnt/sbin"
-            ln -sfn usr/lib "$WORK/mnt/lib"
-            mount -t overlay overlay -o lowerdir=/usr,upperdir="$WORK/usr-u",workdir="$WORK/usr-w" "$WORK/mnt/usr"
-            mount --bind "$ROOT/usr/local" "$WORK/mnt/usr/local"
-            touch "$WORK/mnt/dev/null" "$WORK/mnt/dev/urandom"
-            mount --bind /dev/null "$WORK/mnt/dev/null"
-            mount --bind /dev/urandom "$WORK/mnt/dev/urandom"
-            mkdir -p "$WORK/mnt/etc/alternatives"
-            mount --bind /etc/alternatives "$WORK/mnt/etc/alternatives"
-            cleanup() {{
-                umount "$WORK/mnt/etc/alternatives" 2>/dev/null || true
-                umount "$WORK/mnt/dev/null" 2>/dev/null || true
-                umount "$WORK/mnt/dev/urandom" 2>/dev/null || true
-                umount "$WORK/mnt/usr/local" 2>/dev/null || true
-                umount "$WORK/mnt/usr" 2>/dev/null || true
-                umount "$WORK/mnt" 2>/dev/null || true
-            }}
-            trap cleanup EXIT
-            chroot "$WORK/mnt" /sbin/ldconfig
-
+        ovl_res = self._run_overlay_chroot(root, work, f"""\
             # Case 1: Absent /opt/ssc-debs on stock root -> exit 0, fallback intact, .so rebuilt
             chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup
             grep -Fq 'SKIP: ssc-debs: bundle absent' "$ROOT/run/ssc-debs-dpkg.log"
@@ -1542,11 +1628,160 @@ class SensorMigrationTests(unittest.TestCase):
             bkp_n=$(find "$ROOT/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d | wc -l)
             [ "$bkp_n" -eq 1 ]
         """)
-        ovl_res = subprocess.run(
-            ["unshare", "-Ur", "-m", "sh", "-c", ovl_script],
-            capture_output=True, text=True,
-        )
         self.assertEqual(ovl_res.returncode, 0, f"STDOUT:\n{ovl_res.stdout}\nSTDERR:\n{ovl_res.stderr}")
+
+    def test_live_like_deploy_and_wifi_debs_early_setup_in_overlay_chroot(self) -> None:
+        if not unshare_overlay_available():
+            self.skipTest("unshare overlayfs unavailable")
+
+        work = self.tmp / "live-like-ovl"
+        work.mkdir()
+        root = self._init_root("live-like-root")
+
+        # Seed dpkg status: use live /var/lib/dpkg/status when /opt/wifi-debs exists and sensor pkgs are patched,
+        # otherwise synthesize patched sensor + wifi packages.
+        live_wifi = Path("/opt/wifi-debs")
+        live_status = Path("/var/lib/dpkg/status")
+        use_real_wifi = live_wifi.is_dir() and bool(list(live_wifi.glob("*.deb"))) and live_status.is_file()
+        if use_real_wifi:
+            (root / "var/lib/dpkg/status").write_text(
+                live_status.read_text(encoding="utf-8", errors="ignore"),
+                encoding="utf-8",
+            )
+            copy_tree_writable(live_wifi, root / "opt/wifi-debs")
+            # Ensure patched sensor versions exist in status even if run on an older rootfs
+            st_check = subprocess.run(
+                ["dpkg-query", f"--admindir={root / 'var/lib/dpkg'}", "-W", "-f=${Version}", "hexagonrpcd"],
+                capture_output=True, text=True,
+            )
+            if st_check.returncode != 0 or "+sm8450.6" not in st_check.stdout:
+                use_real_wifi = False
+        if not use_real_wifi:
+            wifi_dir = root / "opt/wifi-debs"
+            wifi_dir.mkdir(parents=True, exist_ok=True)
+            build_synth_deb(wifi_dir, "iw", "6.17-1+b1", self.arch)
+            build_synth_deb(wifi_dir, "rfkill", "2.42.4-1", self.arch)
+            build_synth_deb(wifi_dir, "libdw1t64", "0.197-1", self.arch)
+            self._write_dpkg_status(root, {
+                "hexagonrpcd": "0.4.0-2+sm8450.6",
+                "libhexagonrpc0.4": "0.4.0-2+sm8450.6",
+                "iio-sensor-proxy": "3.9-1+sm8450.2",
+                "iw": "6.17-1+b1",
+                "rfkill": "2.42.4-1",
+                "libdw1t64": "0.197-2",
+            })
+
+        # Seed pre-deploy live-like files: old rootfs-sync/early-setup, managed sensor preload, camera preloads, custom files
+        (root / "usr/local/sbin/gt2pro-rootfs-sync").write_text("#!/bin/sh\n# old rootfs-sync\n", encoding="utf-8")
+        (root / "usr/local/sbin/gt2pro-rootfs-sync").chmod(0o755)
+        (root / "usr/local/sbin/gt2pro-early-setup").write_text("#!/bin/sh\n# old early-setup\n", encoding="utf-8")
+        (root / "usr/local/sbin/gt2pro-early-setup").chmod(0o755)
+        (root / "etc/systemd/system/hexagonrpcd.service.d").mkdir(parents=True, exist_ok=True)
+        (root / "etc/systemd/system/iio-sensor-proxy.service.d").mkdir(parents=True, exist_ok=True)
+        (root / "etc/systemd/system/hexagonrpcd.service.d/99-custom.conf").write_text("[Service]\nNice=-5\n", encoding="utf-8")
+        (root / "etc/udev/rules.d/99-local.rules").write_text("# local rule\n", encoding="utf-8")
+        shutil.copy2(self.src / "gt2pro-sensor-proxy-fix.c", root / "usr/local/src/gt2pro-sensor-proxy-fix.c")
+        cc = shutil.which("gcc") or shutil.which("clang")
+        if cc:
+            subprocess.run(
+                [cc, "-shared", "-fPIC", "-O2", str(root / "usr/local/src/gt2pro-sensor-proxy-fix.c"),
+                 "-o", str(root / "usr/local/lib/gt2pro-sensor-proxy-fix.so"), "-ldl", "-lpthread"],
+                check=True,
+            )
+            (root / "usr/local/lib/gt2pro-sensor-proxy-fix.so").chmod(0o755)
+        for cam_name in self.CAMERA_PRELOADS:
+            shutil.copy2(self.src / f"{cam_name}.c", root / "usr/local/src" / f"{cam_name}.c")
+            (root / "usr/local/lib" / f"{cam_name}.so").write_bytes(b"\x7fELF-cam-preload")
+        (root / "usr/local/bin/megapixels").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (root / "usr/local/bin/megapixels").chmod(0o755)
+
+        # Stage generated gt2pro-early-setup from committed gt2pro-rootfs-sync in an isolated staging root
+        stage_root = self.tmp / "stage-gen"
+        (stage_root / "etc/systemd/system").mkdir(parents=True)
+        (stage_root / "etc/udev/rules.d").mkdir(parents=True)
+        (stage_root / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+        (stage_root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+        gen_cmd = [str(ROOTFS_SYNC), "--root", str(stage_root), "--src", str(self.src)]
+        if unshare_available():
+            gen_cmd = ["unshare", "-Ur", *gen_cmd]
+        subprocess.run(gen_cmd, check=True, capture_output=True, text=True)
+
+        # Perform reversible deploy of targeted files only (without running live rootfs-sync or retiring sensor artifacts)
+        deploy_bkp = root / "var/backups/gt2pro-rootfs-deploy/20261215T000000Z"
+        deploy_bkp.mkdir(parents=True)
+        for rel in ("usr/local/sbin/gt2pro-rootfs-sync", "usr/local/sbin/gt2pro-early-setup"):
+            dst = root / rel
+            bkp = deploy_bkp / rel
+            bkp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dst, bkp)
+        bkp_sums = subprocess.check_output(
+            ["sha256sum", "usr/local/sbin/gt2pro-rootfs-sync", "usr/local/sbin/gt2pro-early-setup"],
+            cwd=deploy_bkp, text=True,
+        )
+        (deploy_bkp / "SHA256SUMS").write_text(bkp_sums, encoding="utf-8")
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=deploy_bkp, check=True, capture_output=True)
+
+        shutil.copy2(self.src / "gt2pro-rootfs-sync", root / "usr/local/sbin/gt2pro-rootfs-sync")
+        (root / "usr/local/sbin/gt2pro-rootfs-sync").chmod(0o755)
+        shutil.copy2(HELPER, root / "usr/local/sbin/gt2pro-deb-bundle")
+        (root / "usr/local/sbin/gt2pro-deb-bundle").chmod(0o755)
+        shutil.copy2(stage_root / "usr/local/sbin/gt2pro-early-setup", root / "usr/local/sbin/gt2pro-early-setup")
+        (root / "usr/local/sbin/gt2pro-early-setup").chmod(0o755)
+        (root / "usr/local/share/gt2pro/bundles").mkdir(parents=True, exist_ok=True)
+        for m in BUNDLES_DIR.glob("*.manifest"):
+            shutil.copy2(m, root / "usr/local/share/gt2pro/bundles" / m.name)
+            (root / "usr/local/share/gt2pro/bundles" / m.name).chmod(0o644)
+
+        # Verify deployed hashes match repo source & generated early-setup, and sensor artifact is NOT retired during deploy
+        self.assertEqual(sha256_file(root / "usr/local/sbin/gt2pro-rootfs-sync"), sha256_file(self.src / "gt2pro-rootfs-sync"))
+        self.assertEqual(sha256_file(root / "usr/local/sbin/gt2pro-deb-bundle"), sha256_file(HELPER))
+        self.assertEqual(
+            sha256_file(root / "usr/local/sbin/gt2pro-early-setup"),
+            sha256_file(stage_root / "usr/local/sbin/gt2pro-early-setup"),
+        )
+        self.assertTrue((root / "usr/local/src/gt2pro-sensor-proxy-fix.c").is_file())
+        if cc:
+            self.assertTrue((root / "usr/local/lib/gt2pro-sensor-proxy-fix.so").is_file())
+
+        # Corrupt wifi-debs probe first -> explicit failure without touching sensor fallback or custom files
+        first_deb = next((root / "opt/wifi-debs").glob("*.deb"))
+        saved_deb_bytes = first_deb.read_bytes()
+        first_deb.write_bytes(b"corrupt")
+        ovl_bad = self._run_overlay_chroot(root, work / "bad", """\
+            set +e
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup 2>"$WORK/wifi-bad.err"
+            rc=$?
+            set -e
+            [ "$rc" -ne 0 ]
+            grep -Fq 'bundle wifi-debs failed' "$WORK/wifi-bad.err"
+        """)
+        self.assertEqual(ovl_bad.returncode, 0, f"STDOUT:\n{ovl_bad.stdout}\nSTDERR:\n{ovl_bad.stderr}")
+        first_deb.write_bytes(saved_deb_bytes)
+
+        # Normal live-like early-setup + repeated sync/early-setup idempotence
+        ovl_ok = self._run_overlay_chroot(root, work / "ok", f"""\
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup
+            grep -Fq 'SKIP: wifi-debs: already installed (idempotent)' "$ROOT/run/wifi-debs-dpkg.log"
+            grep -Fq 'SKIP: ssc-debs: bundle absent' "$ROOT/run/ssc-debs-dpkg.log"
+            [ ! -e "$ROOT/usr/local/src/gt2pro-sensor-proxy-fix.c" ]
+            [ ! -e "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+            [ -f "$ROOT/etc/systemd/system/hexagonrpcd.service.d/99-custom.conf" ]
+            [ -f "$ROOT/etc/udev/rules.d/99-local.rules" ]
+            [ -f "$ROOT/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
+            [ -x "$ROOT/usr/local/bin/megapixels" ]
+            bkp_dir=$(find "$ROOT/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d)
+            [ "$(printf '%s\n' "$bkp_dir" | wc -l)" -eq 1 ]
+            (cd "$bkp_dir" && sha256sum -c SHA256SUMS >/dev/null)
+
+            "{ROOTFS_SYNC}" --root "$ROOT" --src "{self.src}"
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup
+            grep -Fq 'SKIP: wifi-debs: already installed (idempotent)' "$ROOT/run/wifi-debs-dpkg.log"
+            [ ! -e "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+            [ ! -e "$ROOT/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+            bkp_n=$(find "$ROOT/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d | wc -l)
+            [ "$bkp_n" -eq 1 ]
+        """)
+        self.assertEqual(ovl_ok.returncode, 0, f"STDOUT:\n{ovl_ok.stdout}\nSTDERR:\n{ovl_ok.stderr}")
 
 
 if __name__ == "__main__":
