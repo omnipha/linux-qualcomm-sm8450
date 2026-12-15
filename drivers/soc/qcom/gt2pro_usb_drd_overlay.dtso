@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2026 Omnipha
+ *
+ * Runtime DT overlay for realme GT 2 Pro (SM8450 / RE547F) legacy hybrid DTBs
+ * that declare /soc/usb-ml@a600000 with dr_mode = "peripheral" and omit the
+ * usb-role-switch and PMIC-GLINK Type-C connector OF graph.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/soc/usb-ml@a600000";
+
+		__overlay__ {
+			dr_mode = "otg";
+			usb-role-switch;
+			role-switch-default-mode = "peripheral";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					usb_ml_hs_ep: endpoint {
+					};
+				};
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc/qcom,pmic_glink/connector@0";
+
+		__overlay__ {
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					pmic_glink_hs_in_ep: endpoint {
+						remote-endpoint = <&usb_ml_hs_ep>;
+					};
+				};
+			};
+		};
+	};
+};

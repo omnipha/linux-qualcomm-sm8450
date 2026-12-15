@@ -1519,10 +1519,25 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\tsnps,dis-u1-entry-quirk;
 \t\t\tsnps,dis-u2-entry-quirk;
 \t\t\tqcom,select-utmi-as-pipe-clk;
-\t\t\tdr_mode = "peripheral";
+\t\t\tdr_mode = "otg";
+\t\t\tusb-role-switch;
+\t\t\trole-switch-default-mode = "peripheral";
 \t\t\tmaximum-speed = "high-speed";
 \t\t\tphys = <0x57b>;
 \t\t\tphy-names = "usb2-phy";
+
+\t\t\tports {
+\t\t\t\t#address-cells = <1>;
+\t\t\t\t#size-cells = <0>;
+
+\t\t\t\tport@0 {
+\t\t\t\t\treg = <0>;
+
+\t\t\t\t\tendpoint {
+\t\t\t\t\t\tphandle = <0x901>;
+\t\t\t\t\t};
+\t\t\t\t};
+\t\t\t};
 \t\t};
 
 \t\tgeniqup-ml@8c0000 {
@@ -2916,6 +2931,19 @@ def patch_remoteprocs(dts: str) -> str:
 \t\t\t\treg = <0>;
 \t\t\t\tpower-role = "dual";
 \t\t\t\tdata-role = "dual";
+
+\t\t\t\tports {
+\t\t\t\t\t#address-cells = <1>;
+\t\t\t\t\t#size-cells = <0>;
+
+\t\t\t\t\tport@0 {
+\t\t\t\t\t\treg = <0>;
+
+\t\t\t\t\t\tendpoint {
+\t\t\t\t\t\t\tremote-endpoint = <0x901>;
+\t\t\t\t\t\t};
+\t\t\t\t\t};
+\t\t\t\t};
 \t\t\t};
 \t\t};
 

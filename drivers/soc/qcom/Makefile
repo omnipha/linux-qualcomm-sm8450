@@ -44,3 +44,5 @@ obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 obj-$(CONFIG_QCOM_SM8450_FBPATTERN) += gt2pro_fbpattern.o
 obj-$(CONFIG_QCOM_SM8450_FBCONSOLE) += gt2pro_fbconsole.o
 obj-$(CONFIG_QCOM_OPLUS_SENSOR_DEVINFO) += oplus_sensor_devinfo.o
+gt2pro-usb-drd-y := gt2pro_usb_drd.o gt2pro_usb_drd_overlay.dtbo.o
+obj-$(CONFIG_QCOM_GT2PRO_USB_DRD_FIXUP) += gt2pro-usb-drd.o

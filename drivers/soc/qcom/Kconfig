@@ -360,3 +360,12 @@ config QCOM_OPLUS_SENSOR_DEVINFO
 	  Populate Qualcomm SMEM item 130 (0x82) from the bootloader DTBO
 	  /soc/oplus_sensor node so stock Oplus SLPI SSC sensor drivers
 	  (such as alsps/tcs3701 and cct_rear/tcs3408) can probe hardware.
+
+config QCOM_GT2PRO_USB_DRD_FIXUP
+	bool "realme GT 2 Pro boot_a USB DRD DT overlay fixup"
+	depends on ARCH_QCOM && OF_OVERLAY && USB_DWC3_QCOM
+	help
+	  Apply an arch_initcall DT overlay on realme GT 2 Pro (SM8450) when
+	  the bootloader DTB still sets /soc/usb-ml@a600000 dr_mode="peripheral"
+	  without usb-role-switch or PMIC-GLINK Type-C connector ports,
+	  enabling DWC3 OTG role switching from boot_a alone.

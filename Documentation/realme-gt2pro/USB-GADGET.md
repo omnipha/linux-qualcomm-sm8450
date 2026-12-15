@@ -20,7 +20,7 @@ All required drivers and console hooks are built into the kernel (`=y`) so the g
 ### Device Tree (`arch/arm64/boot/dts/qcom/sm8450-realme-gt2pro.dts`)
 
 - `/chosen/bootargs` is set to `"console=ttyGS0"`.
-- `&usb_1` (`usb@a600000`) is enabled in USB 2.0 peripheral mode (`dr_mode = "peripheral"`, `maximum-speed = "high-speed"`, `qcom,select-utmi-as-pipe-clk`, `phys = <&usb_1_hsphy>`).
+- `&usb_1` (`usb@a600000`) is enabled in USB 2.0 OTG mode (`dr_mode = "otg"`, `role-switch-default-mode = "peripheral"`, `maximum-speed = "high-speed"`, `qcom,select-utmi-as-pipe-clk`, `phys = <&usb_1_hsphy>`) and linked to `pmic-glink` `connector@0` for Type-C dual-role switching. On legacy `vendor_boot_a` hybrid DTBs that still declare `dr_mode = "peripheral"`, `CONFIG_QCOM_GT2PRO_USB_DRD_FIXUP=y` (`drivers/soc/qcom/gt2pro_usb_drd.c`) applies an `arch_initcall` DT overlay from `boot_a` before platform device population (disable with `gt2pro_usb_drd=0`).
 - `&usb_1_hsphy` (`phy@88e3000`) is enabled with its RPMh regulator supplies (`pm8350_l5`, `pm8350c_l1`, `pm8350_l2`).
 
 ### Boot Console Flow
