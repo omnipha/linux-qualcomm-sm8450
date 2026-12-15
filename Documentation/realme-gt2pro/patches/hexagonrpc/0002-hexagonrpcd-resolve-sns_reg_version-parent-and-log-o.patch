@@ -1,0 +1,268 @@
+From badf91d13b4ee02554d25641d67c6b1680301d8d Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 14:05:48 +0000
+Subject: [PATCH] hexagonrpcd: resolve sns_reg_version parent and log openat
+ errno
+
+In hexagonrpcd 0.4.0-2 (and upstream), construct_root_dir() places
+hfs_map("registry", sns_reg) inside a single-entry virtual directory
+"registry" under /mnt/vendor/persist/sensors/ and /persist/sensors/.
+When SLPI opens .../registry/registry/../sns_reg_version, pop_dir()
+returns to that virtual directory and fails with -ENOENT even when
+sns_reg_version exists on disk. Additionally, apps_std_fopen_with_env()
+logs strerror(errno) instead of strerror(-fd), printing stale errno
+when virt_dir_openat() returns -ENOENT without setting errno.
+
+Map sns_reg_version inside the virtual registry parent (checking
+<prefix>/sensors/sns_reg_version then <prefix>/sensors/registry/sns_reg_version),
+log strerror(-fd) on openat failure, and add hexagonfs_openat()
+regression checks in tests/test_hexagonfs.c.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ hexagonrpcd/apps_std.c     |   2 +-
+ hexagonrpcd/rpcd_builder.c |  24 +++++++-
+ tests/meson.build          |   2 +
+ tests/test_hexagonfs.c     | 109 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 133 insertions(+), 4 deletions(-)
+
+diff --git a/hexagonrpcd/apps_std.c b/hexagonrpcd/apps_std.c
+index 06519f8..9b4cbc4 100644
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -192,7 +192,7 @@ static uint32_t apps_std_fopen_with_env(void *data,
+ 	if (fd < 0) {
+ 		fprintf(stderr, "Could not open %s: %s\n",
+ 				(const char *) inbufs[3].p,
+-				strerror(errno));
++				strerror(-fd));
+ 		return AEE_EFAILED;
+ 	}
+ 
+diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
+index d374958..7deb282 100644
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -22,6 +22,7 @@
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ #include "hexagonfs.h"
+ 
+@@ -31,6 +32,8 @@
+ #define SENSORS_CONFIG		"/sensors/config/"
+ #define SENSORS_REGISTRY	"/sensors/registry/"
+ #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
++#define SNS_REG_VERSION		"/sensors/sns_reg_version"
++#define SNS_REG_SUB_VERSION	"/sensors/registry/sns_reg_version"
+ #define SYSFS_SOCINFO		"/socinfo/"
+ 
+ static struct hexagonfs_dirent *hfs_mkdir(const char *name, size_t n_ents, ...)
+@@ -111,7 +114,7 @@ static struct hexagonfs_dirent *hfs_map_or_empty(const char *name, const char *p
+  */
+ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ {
+-	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *socinfo;
++	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *sns_reg_version, *socinfo;
+ 	size_t n_prefix;
+ 	struct hexagonfs_dirent *persist_dir, *vendor_dir;
+ 
+@@ -121,6 +124,7 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	sns_cfg = malloc(n_prefix + strlen(SENSORS_CONFIG) + 1);
+ 	sns_reg = malloc(n_prefix + strlen(SENSORS_REGISTRY) + 1);
+ 	sns_reg_config = malloc(n_prefix + strlen(SNS_REG_CONFIG) + 1);
++	sns_reg_version = malloc(n_prefix + strlen(SNS_REG_SUB_VERSION) + 1);
+ 	socinfo = malloc(n_prefix + strlen(SYSFS_SOCINFO) + 1);
+ 
+ 	dsp_libs = malloc(n_prefix + strlen(DSP_LIBS) + strlen(dsp) + 1);
+@@ -145,6 +149,19 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 		strcat(sns_reg_config, SNS_REG_CONFIG);
+ 	}
+ 
++	if (sns_reg_version != NULL) {
++		strcpy(sns_reg_version, prefix);
++		strcat(sns_reg_version, SNS_REG_VERSION);
++		if (access(sns_reg_version, F_OK) != 0) {
++			strcpy(sns_reg_version, prefix);
++			strcat(sns_reg_version, SNS_REG_SUB_VERSION);
++			if (access(sns_reg_version, F_OK) != 0) {
++				strcpy(sns_reg_version, prefix);
++				strcat(sns_reg_version, SNS_REG_VERSION);
++			}
++		}
++	}
++
+ 	if (socinfo != NULL) {
+ 		strcpy(socinfo, prefix);
+ 		strcat(socinfo, SYSFS_SOCINFO);
+@@ -162,8 +179,9 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	 */
+ 	persist_dir = hfs_mkdir("persist", 1,
+ 				hfs_mkdir("sensors", 1,
+-					hfs_mkdir("registry", 1,
+-						hfs_map("registry", sns_reg)
++					hfs_mkdir("registry", 2,
++						hfs_map("registry", sns_reg),
++						hfs_map("sns_reg_version", sns_reg_version)
+ 					)
+ 				)
+ 		      );
+diff --git a/tests/meson.build b/tests/meson.build
+index e7303c7..f7d5578 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -20,6 +20,8 @@ test_hexagonfs = executable('test_hexagonfs',
+   'test_hexagonfs.c',
+   '../hexagonrpcd/hexagonfs.c',
+   '../hexagonrpcd/hexagonfs_mapped.c',
++  '../hexagonrpcd/hexagonfs_virt_dir.c',
++  '../hexagonrpcd/rpcd_builder.c',
+   c_args : cflags,
+   include_directories : include,
+ )
+diff --git a/tests/test_hexagonfs.c b/tests/test_hexagonfs.c
+index ae9ee7a..6d7a924 100644
+--- a/tests/test_hexagonfs.c
++++ b/tests/test_hexagonfs.c
+@@ -19,13 +19,18 @@
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+  */
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <libhexagonrpc/fastrpc.h>
+ #include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "../hexagonrpcd/hexagonfs.h"
++#include "../hexagonrpcd/rpcd_builder.h"
+ 
+ static int test_mapped_seq_read(const char *path)
+ {
+@@ -83,6 +88,103 @@ static int test_mapped_seq_read(const char *path)
+ 	return 0;
+ }
+ 
++static int check_reg_version_layout(bool flat_layout, bool present)
++{
++	char tmp[] = "/tmp/test-hexagonfs-reg.XXXXXX";
++	char p[512];
++	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD] = { NULL };
++	struct hexagonfs_dirent *root;
++	int rootfd, fd1, fd2, fd_tmp;
++	char buf[32] = { 0 };
++	ssize_t n;
++	FILE *f;
++	int ret = 1;
++
++	if (mkdtemp(tmp) == NULL)
++		return 1;
++
++	snprintf(p, sizeof(p), "%s/acdb", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/dsp/sdsp", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/socinfo", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/config", tmp); mkdir(p, 0755);
++	snprintf(p, sizeof(p), "%s/sensors/registry", tmp); mkdir(p, 0755);
++
++	if (present) {
++		if (flat_layout)
++			snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", tmp);
++		else
++			snprintf(p, sizeof(p), "%s/sensors/registry/sns_reg_version", tmp);
++
++		f = fopen(p, "w");
++		if (f == NULL)
++			goto out;
++		fputs("version=1\n", f);
++		fclose(f);
++	}
++
++	root = construct_root_dir(tmp, "sdsp");
++	if (root == NULL)
++		goto out;
++
++	rootfd = hexagonfs_open_root(fds, root);
++	if (rootfd < 0)
++		goto out;
++
++	fd1 = hexagonfs_openat(fds, rootfd, rootfd,
++			       "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version");
++	fd2 = hexagonfs_openat(fds, rootfd, rootfd,
++			       "/persist/sensors/registry/registry/../sns_reg_version");
++	fd_tmp = hexagonfs_openat(fds, rootfd, rootfd,
++				  "/mnt/vendor/persist/sensors/registry/registry/../temp.json");
++
++	if (fd_tmp != -ENOENT)
++		goto out_close;
++
++	if (present) {
++		if (fd1 < 0 || fd2 < 0)
++			goto out_close;
++		n = hexagonfs_read(fds, fd1, sizeof(buf) - 1, buf);
++		if (n != 10 || strcmp(buf, "version=1\n") != 0)
++			goto out_close;
++		memset(buf, 0, sizeof(buf));
++		n = hexagonfs_read(fds, fd2, sizeof(buf) - 1, buf);
++		if (n != 10 || strcmp(buf, "version=1\n") != 0)
++			goto out_close;
++	} else {
++		if (fd1 != -ENOENT || fd2 != -ENOENT)
++			goto out_close;
++	}
++
++	ret = 0;
++
++out_close:
++	if (fd1 >= 0)
++		hexagonfs_close(fds, fd1);
++	if (fd2 >= 0)
++		hexagonfs_close(fds, fd2);
++	if (fd_tmp >= 0)
++		hexagonfs_close(fds, fd_tmp);
++out:
++	if (present) {
++		if (flat_layout)
++			snprintf(p, sizeof(p), "%s/sensors/sns_reg_version", tmp);
++		else
++			snprintf(p, sizeof(p), "%s/sensors/registry/sns_reg_version", tmp);
++		unlink(p);
++	}
++	snprintf(p, sizeof(p), "%s/sensors/registry", tmp); rmdir(p);
++	snprintf(p, sizeof(p), "%s/sensors/config", tmp); rmdir(p);
++	snprintf(p, sizeof(p), "%s/sensors", tmp); rmdir(p);
++	snprintf(p, sizeof(p), "%s/socinfo", tmp); rmdir(p);
++	snprintf(p, sizeof(p), "%s/dsp/sdsp", tmp); rmdir(p);
++	snprintf(p, sizeof(p), "%s/dsp", tmp); rmdir(p);
++	snprintf(p, sizeof(p), "%s/acdb", tmp); rmdir(p);
++	rmdir(tmp);
++	return ret;
++}
++
+ int main(int argc, const char **argv)
+ {
+ 	int ret;
+@@ -94,5 +196,12 @@ int main(int argc, const char **argv)
+ 	if (ret)
+ 		return ret;
+ 
++	if (check_reg_version_layout(true, true))
++		return 1;
++	if (check_reg_version_layout(false, true))
++		return 1;
++	if (check_reg_version_layout(false, false))
++		return 1;
++
+ 	return 0;
+ }
+-- 
+2.53.0
+

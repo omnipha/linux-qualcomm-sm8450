@@ -23,11 +23,23 @@ Upstream tracking document and reference patches for [issue #73](https://github.
 - **Reference patch (`patch --dry-run -p1 -d /` verified against installed `hexagonrpcd 0.4.0-2` `/usr/bin/hexagonrpcd`):** [patches/hexagonrpcd-0.4.0-2-sm8450-sdsp.patch](patches/hexagonrpcd-0.4.0-2-sm8450-sdsp.patch) (adds `"qcom,sm8450"` alongside `"qcom,sdm845"` to default `hexagonrpcd_device=/dev/fastrpc-sdsp` and `hexagonrpcd_dsp=sdsp`).
 - **Hybrid-DTB caveat on `mb009`:** When booting the `gt2pro_hybrid_dtb.py` image with stock ABL and `dtbo_ferrari`, live `/proc/device-tree/compatible` is `qcom,waipio-mtp qcom,waipio qcom,mtp` rather than `qcom,sm8450`. Upstream SM8450 DTs expose `"qcom,sm8450"`.
 
-### 2. `hexagonrpcd` VFS `..` traversal & write refusals (`hexagonrpcd 0.4.0-2`, unpatched here)
+### 2. `hexagonrpcd` VFS `..` traversal, directory-depth mismatch & write refusals (`hexagonrpcd 0.4.0-2` & upstream `3702396`)
 
-- **Installed state:** `hexagonrpcd(1)` maps `sensors/registry` to `/mnt/vendor/persist/sensors/registry/registry`. On `mb009`, SLPI repeatedly opens `/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version` (`10` `No such file or directory` read errors + `10` write refusals in boot journal, even with [`gt2pro-sensors-init`](gt2pro-sensors-init) creating `registry/sns_reg_version -> ../sns_reg_version`) and `/mnt/vendor/persist/sensors/registry/registry/../temp.json` (`3,460` `Tried to open ... for writing` refusals in the `2026-12-14` boot journal, continuing on runtime queries).
-- **Impact:** Delays initial SLPI registry readiness (`~36–39 s` after `hexagonrpcd` startup on cold boot: `05:33:14` -> `iio-sensor-proxy` ready at `05:33:53`), exceeding `libssc`'s `30 s` SUID wait if `iio-sensor-proxy` starts immediately.
+- **Installed & upstream source root causes (`hexagonrpcd/hexagonfs.c`, `rpcd_builder.c`, `apps_std.c`, `listener.c`):**
+  - **Virtual-parent `..` traversal (`hexagonfs.c` `pop_dir()` + `rpcd_builder.c`):** `rpcd_builder.c` mounts `<fw_dir>/sensors/registry/` as `hfs_map("registry", sns_reg)` inside a single-entry virtual directory (`hfs_mkdir("registry", 1, ...)` at `/mnt/vendor/persist/sensors/registry` and `/persist/sensors/registry`). When SLPI opens `/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version`, `hexagonfs_openat()` enters mapped `registry` and `..` calls `pop_dir()`, returning to the virtual directory (`hexagonfs_virt_dir_ops`) whose static entry list contains only `"registry"`, returning `-ENOENT` (`rc=1` `AEE_EFAILED`) even when `sns_reg_version` exists on disk.
+  - **Stale `errno` logging (`apps_std.c`):** `apps_std_fopen_with_env()` logs `strerror(errno)` instead of `strerror(-fd)` on `hexagonfs_openat()` failure; because `virt_dir_openat()` returns `-ENOENT` without setting `errno`, isolated calls with `errno=0` log `Success` instead of `No such file or directory`.
+  - **Host/VFS registry depth mismatch (`rpcd_builder.c` vs [`gt2pro-sensors-init`](gt2pro-sensors-init)):** `rpcd_builder.c` (`#define SENSORS_REGISTRY "/sensors/registry/"`, matching `hexagonrpcd(1)`) maps `<fw_dir>/sensors/registry/` to VFS `/mnt/vendor/persist/sensors/registry/registry`, whereas `gt2pro-sensors-init` mirrors Android `persist/sensors/registry/` (`sns_reg_version` at `<fw_dir>/sensors/registry/sns_reg_version` and `245` registry files one level deeper at `<fw_dir>/sensors/registry/registry/`). Consequently, `apps_std_opendir("/mnt/vendor/persist/sensors/registry/registry")` exposes only `sns_reg_version` and the nested `registry/` subdir rather than the `245` registry files directly; SLPI initializes sensors from `/vendor/etc/sensors/config/` (`47` JSON files patched with identity `.placement` by `gt2pro-sensors-init`).
+  - **Unconditional write refusal & missing `fwrite`/listener exit (`apps_std.c`, `listener.c`, `hexagonrpcd.service`):** `apps_std_fopen_with_env()` rejects `rw_mode == 'w' || rw_mode == 'a'` with `AEE_EUNSUPPORTED` (`20`, `"Tried to open ... for writing"`), `apps_std_procs[]` leaves `freopen` (`[1]`), `fwrite` (`[5]`), and `mkdir` (`[29]`) as `NULL` (with no `rename`/`unlink`), `listener.c` terminates `run_fastrpc_listener()` if any `NULL` proc slot is invoked, and `debian/hexagonrpcd.service` enforces `ProtectSystem=strict` with no `ReadWritePaths=`. Upstream `linux-msm/hexagonrpc` `HEAD` (`3702396`, past `v0.5.0`) retains all of these behaviors.
+- **Measured live boot timing (`mb009`, `boot_id` `20a23f5c-4223-422f-8b18-48e21095b58a`):**
+  - `gt2pro-sensors-init.service` runs `11:43:07.741..11:43:07.842`; `hexagonrpcd.service` starts `11:43:13.758` (`ExecStartPost=/bin/sleep 2` finishes `11:43:16.384`).
+  - `11:43:14.386..11:43:14.479`: `10` `Could not open .../sns_reg_version: No such file or directory` (~`10.3 ms`/retry, `92.8 ms`).
+  - `11:43:14.489..11:43:14.582`: `10` `Tried to open .../sns_reg_version for writing` (~`10.3 ms`/retry, `92.7 ms`).
+  - `11:43:14.916..11:44:02.032`: `3,420` `Tried to open .../temp.json for writing` (`342` write attempts x `10` retries, `47.117 s` total), delaying SLPI SUID readiness past `libssc2` (`0.4.4-2.1`)'s `30 s` timeout (`'registry' sensor unavailable after %ds, is hexagonrpcd running?`) until `iio-sensor-proxy` finishes `ExecStartPre` at `11:44:03.387`.
+  - Post-boot runtime (`11:50:09.862..11:50:10.065`, coinciding with `keel` DSI-1 modeset at `11:50:09.858`): `20` additional `.../temp.json` write refusals (`2` x `10` retries, `202.5 ms`), totalling `20` `sns_reg_version` lines and `3,450` `for writing` lines in the boot journal.
 - **Active local workaround:** `/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf` orders `After=hexagonrpcd.service` and runs `ExecStartPre` probing `ssccli --sensor compass --timeout 1` (up to two attempts with `1 s` sleep).
+- **Source-level quilt/git patches (against Debian `hexagonrpc 0.4.0-2`, tested in isolation only):**
+  - [patches/hexagonrpc/0001-debian-bin-hexagonrpcd-select-sdsp-for-qcom-sm8450.patch](patches/hexagonrpc/0001-debian-bin-hexagonrpcd-select-sdsp-for-qcom-sm8450.patch): adds `"qcom,sm8450"` alongside `"qcom,sdm845"` in `debian/bin/hexagonrpcd`.
+  - [patches/hexagonrpc/0002-hexagonrpcd-resolve-sns_reg_version-parent-and-log-o.patch](patches/hexagonrpc/0002-hexagonrpcd-resolve-sns_reg_version-parent-and-log-o.patch): maps `sns_reg_version` inside the virtual `persist/sensors/registry` parent (`<prefix>/sensors/sns_reg_version` or `<prefix>/sensors/registry/sns_reg_version` when present), fixes `strerror(-fd)` in `apps_std_fopen_with_env()`, and adds `tests/test_hexagonfs.c` `..` traversal regression checks. *Note:* `temp.json` write refusals (`AEE_EUNSUPPORTED`) remain unpatched by design pending upstream write/read-only-registry consensus and live cold-boot measurement.
 
 ### 3. `/usr/lib/udev/rules.d/80-iio-sensor-proxy.rules` omits `ssc-accel`/`ssc-proximity` and uses `fastrpc-sdsp*` glob (`iio-sensor-proxy 3.9-1`)
 
@@ -98,6 +110,42 @@ UNDER_JHBUILD=1 JHBUILD_PREFIX="$DEBROOT/usr" top_builddir=/nonexistent top_srcd
 
 *Scope boundary:* All tests above ran against isolated `Gio.TestDBus` / `UMockdev.Testbed` / `unshare` instances; live distro packages remain `3.9-1` with local overrides intact, and cold-boot acceptance without overrides (plus `hexagonrpcd` `qcom,sm8450` / `..` / write handling and `#104` SLPI X/Y axis negation) remains open under `#73`.
 
+## Isolated `hexagonrpc 0.4.0-2` Source Verification & Build (`2026-12-15`)
+
+Verified in an isolated user-owned workspace (`/home/user/sm8450-73-hex/`) on `mb009` (`RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `20a23f5c-4223-422f-8b18-48e21095b58a`) using synthetic temporary directories and `unshare -U -r -m` mocks (zero unit calibration/user data, without touching `/usr`, `/etc`, `/var/lib/droid-juicer`, or restarting `hexagonrpcd`/`iio-sensor-proxy`/`deck`; `dpkg -V hexagonrpcd iio-sensor-proxy libssc2 libssc-bin` clean):
+
+### Source & Build Artifact Identity (SHA-256)
+
+- **Upstream Debian `forky/main arm64` source (`hexagonrpc 0.4.0-2`):**
+  - `hexagonrpc_0.4.0-2.dsc` (`2234` B): `7e9abe86de83f5635e73625958702a33f0f71e3ee2b6d3e31f73d6b586ee7aa1`
+  - `hexagonrpc_0.4.0.orig.tar.gz` (`41978` B): `fe742549a2672902d59a90dafd741a9a0acbeca059e07ff5130e2b525a66574f`
+  - `hexagonrpc_0.4.0-2.debian.tar.xz` (`5728` B): `67bb853f436fce2333321fbce0be0ff19edd03809a0a15baa6b0466a64ce4730`
+- **Staged patches (`patch -F0 -p1` clean on `hexagonrpc 0.4.0-2`):**
+  - `0001-debian-bin-hexagonrpcd-select-sdsp-for-qcom-sm8450.patch` (`1141` B): `81003486092086c1129702988cfcb864ef4c065a89f14afe7b180158ed0ed89d`
+  - `0002-hexagonrpcd-resolve-sns_reg_version-parent-and-log-o.patch` (`8714` B): `d749de78b65a1368e4d9c286100b698f9038d668f55209371056fcc9b5e23227`
+- **Isolated `3.0 (quilt)` package rebuild (`dpkg-source -b` `rc=0`, `dpkg-source -x` `rc=0`, `dpkg-buildpackage -us -uc -b -d` `rc=0`, `meson test` `2/2` passed):**
+  - `hexagonrpc_0.4.0-2+sm8450.1.dsc` (`1387` B): `d9e56d35dd92f0822b0eed916a7d6657a95631a8a49e929c0307df05a607b785`
+  - `hexagonrpc_0.4.0-2+sm8450.1.debian.tar.xz` (`8272` B): `74b168a4f35591946d404f8ad079cdbb5419070143ea14e36c970c3c8bb3d567`
+  - `hexagonrpcd_0.4.0-2+sm8450.1_arm64.deb` (`24328` B): `3cf74011de7ae9d89f8cd57c39580e328bf006ee0a413233d3bfd15acf45dd64` (`Depends: udev, systemd | systemd-standalone-sysusers | systemd-sysusers, libc6 (>= 2.34), libhexagonrpc0.4 (>= 0.4.0)`, zero `RPATH`/`RUNPATH`)
+  - `libhexagonrpc0.4_0.4.0-2+sm8450.1_arm64.deb` (`7400` B): `1e51108717607666e76910a198ff12d636511abe567504a1ecd1568b45531a63`
+
+### Before vs After Isolated Test Results (Synthetic Mocks, Not Installed Live)
+
+1. **`/usr/bin/hexagonrpcd` DT wrapper (`unshare -U -r -m` bind-mounting synthetic `/proc/device-tree/compatible` and argv-stub `/usr/libexec/hexagonrpc/hexagonrpcd`):**
+   - **Before (installed `0.4.0-2`):** `qcom,sdm845` -> `-f /dev/fastrpc-sdsp -d sdsp -s -R /var/lib/droid-juicer/sensors/`; `qcom,sm8450` and `qcom,waipio` -> `-f /dev/fastrpc-adsp -d adsp -s -R /var/lib/droid-juicer/sensors/`.
+   - **After (`debroot` `0.4.0-2+sm8450.1`):** `qcom,sm8450` -> `-f /dev/fastrpc-sdsp -d sdsp -s -R /var/lib/droid-juicer/sensors/`; `qcom,waipio` -> still `-f /dev/fastrpc-adsp -d adsp -s -R /var/lib/droid-juicer/sensors/`.
+2. **`apps_std_interface` & `hexagonfs_openat()` (`repro_0.4.0-2` / `repro_upstream` `3702396` vs `repro_patched` on synthetic Layout A [`gt2pro-sensors-init` hierarchy] & Layout B [`man hexagonrpcd` flat + `sensors/sns_reg_version`]):**
+   - **Before (`0.4.0-2` and upstream `3702396`):**
+     - `apps_std_fopen_with_env` (`"r"`) on `/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version` and `/persist/sensors/registry/registry/../sns_reg_version` both fail with `rc=1` (`AEE_EFAILED`, internal `-ENOENT`), logging stale `strerror(errno)` (`Success` when `errno=0`) even when `sns_reg_version` exists in both `sensors/registry/` and `sensors/registry/registry/`.
+     - `apps_std_fopen_with_env` (`"w"`) on `../sns_reg_version` and `../temp.json` returns `rc=20` (`AEE_EUNSUPPORTED`, `"Tried to open ... for writing"`); `procs[1]` (`freopen`), `procs[5]` (`fwrite`), and `procs[29]` (`mkdir`) are `NULL`.
+     - `apps_std_opendir("/mnt/vendor/persist/sensors/registry/registry")` lists `. .. sns_reg_version registry` in Layout A (hiding `dummy_0_platform.config` one directory deeper) vs `. .. dummy_0_platform.config sns_reg_version` in Layout B.
+   - **After (`0.4.0-2+sm8450.1`):**
+     - `apps_std_fopen_with_env` (`"r"`) on `/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version` and `/persist/sensors/registry/registry/../sns_reg_version` both succeed (`rc=0`, reading `10` bytes `"version=1\n"`) in both Layout A and Layout B.
+     - When `sns_reg_version` is absent, `apps_std_fopen_with_env` logs `No such file or directory` (`strerror(-fd)`) instead of stale `errno`.
+     - `../temp.json` (`"w"`) still returns `rc=20` (`AEE_EUNSUPPORTED`); `meson test` passes `2/2` (`fastrpc:iobuffer`, `fastrpc:hexagonfs` with 3 new `..` layout/missing checks).
+
+*Scope boundary:* Live `hexagonrpcd` remains `0.4.0-2` with local overrides untouched; whether resolving `sns_reg_version` and aligning `gt2pro-sensors-init` registry depth reduces SLPI `temp.json` write retries on cold boot is unmeasured and requires rebuilt-package cold-boot testing under `#73`.
+
 ## Acceptance Notes Before Retiring Local Drop-ins
 
 Keep all three local drop-ins active until every item in the corresponding group is verified on cold boot with upgraded distro packages:
@@ -108,6 +156,6 @@ Keep all three local drop-ins active until every item in the corresponding group
 2. **Retiring `/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules`:**
    - Packaged `80-iio-sensor-proxy.rules` includes `ssc-accel`, `ssc-light`, `ssc-proximity`, and `ssc-compass` on `fastrpc-sdsp` without matching `fastrpc-sdsp-secure` (`0` duplicate SSC discovery lines under `G_MESSAGES_DEBUG=all`).
 3. **Retiring `/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf` (and `LD_PRELOAD=/usr/local/lib/gt2pro-sensor-proxy-fix.so`):**
-   - `hexagonrpcd` resolves `..` registry paths / write handling (or `iio-sensor-proxy` / `libssc` waits reliably for SLPI SUIDs beyond `30 s`) without `ExecStartPre` `ssccli` polling.
+   - `hexagonrpcd` resolves `..` `sns_reg_version` paths cleanly (`0` `sns_reg_version: No such file or directory` and `0` `sns_reg_version for writing` lines) and host `sensors/registry` file depth matches `rpcd_builder.c` (`SENSORS_REGISTRY`), AND either `hexagonrpcd` handles SLPI `temp.json` writes / read-only registry cleanly or `iio-sensor-proxy`/`libssc` cold-boot SUID discovery succeeds beyond SLPI registry startup without `ExecStartPre` `ssccli` retry overrides (verified via rebuilt-package cold boot).
    - `iio-sensor-proxy` either owns `net.hadess.SensorProxy` after `find_sensors()` or broadcasts `PropertiesChanged` on `Has*` updates so already-running `deck`, `gsd-power`, and `gsd-media-keys` claim sensors on cold boot without `LD_PRELOAD`.
    - Upright SLPI accel axis orientation (`#104`: `normal` when upright, verified via `monitor-sensor` and `deck`/`keel` `DisplayConfig` transform `0`) is handled cleanly without `gt2pro-sensor-proxy-fix.so` X/Y negation.

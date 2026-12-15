@@ -1,0 +1,34 @@
+From 10471e70f86b5011e11ee1e24c3167cf5426076a Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 14:05:47 +0000
+Subject: [PATCH] debian/bin/hexagonrpcd: select sdsp for qcom,sm8450
+
+Debian hexagonrpc 0.4.0-2's /usr/bin/hexagonrpcd wrapper only matches
+"qcom,sdm670" and "qcom,sdm845", falling back to /dev/fastrpc-adsp and
+-d adsp on qcom,sm8450.
+
+Add "qcom,sm8450" alongside "qcom,sdm845" so upstream SM8450 DTs select
+/dev/fastrpc-sdsp and -d sdsp by default.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ debian/bin/hexagonrpcd | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/debian/bin/hexagonrpcd b/debian/bin/hexagonrpcd
+index 4c414ba..8cce206 100755
+--- a/debian/bin/hexagonrpcd
++++ b/debian/bin/hexagonrpcd
+@@ -8,7 +8,7 @@ if [ -z "$@" ]; then
+ 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-adsp-secure"}
+ 				break
+ 				;;
+-			"qcom,sdm845")
++			"qcom,sdm845"|"qcom,sm8450")
+ 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-sdsp"}
+ 				hexagonrpcd_dsp=${hexagonrpcd_dsp:-"sdsp"}
+ 				break
+-- 
+2.53.0
+
