@@ -706,6 +706,62 @@ def write_sha256sums(out_dir: Path) -> Path:
     return sums
 
 
+def write_bundle_metadata(bundle_dir: Path) -> Path:
+    rows: list[tuple[str, str, str, str, str]] = []
+    seen_pkgs: dict[str, str] = {}
+    for deb in sorted(bundle_dir.glob("*.deb")):
+        info = subprocess.check_output(
+            ["dpkg-deb", "-W", "--showformat=${Package}\t${Version}\t${Architecture}\n", str(deb)],
+            text=True,
+        ).strip()
+        parts = info.split("\t")
+        if len(parts) != 3 or not all(parts):
+            raise RuntimeError(f"corrupt deb metadata in {deb}")
+        pkg, ver, arch = parts
+        if pkg in seen_pkgs:
+            raise RuntimeError(f"duplicate package {pkg} in {bundle_dir}: {seen_pkgs[pkg]} and {deb.name}")
+        seen_pkgs[pkg] = deb.name
+        rows.append((pkg, ver, arch, sha256_file(deb), deb.name))
+
+    if not rows:
+        raise RuntimeError(f"no .deb packages found in {bundle_dir}")
+
+    pkg_versions = {pkg: (ver, fname) for pkg, ver, _arch, _sha, fname in rows}
+    for src_pkg, meta in SOURCES.items():
+        expected_deb = meta["runtime_deb"]
+        pkg_name = expected_deb.split("_", 1)[0]
+        expected_ver = meta["target_version"]
+        if pkg_name not in pkg_versions:
+            raise RuntimeError(f"missing patched package {pkg_name} in {bundle_dir}")
+        actual_ver, actual_fname = pkg_versions[pkg_name]
+        if actual_ver != expected_ver or actual_fname != expected_deb:
+            raise RuntimeError(
+                f"unexpected {pkg_name} in {bundle_dir}: {actual_fname} ({actual_ver}) != {expected_deb} ({expected_ver})"
+            )
+        dsc_path = bundle_dir / f"{src_pkg}_{expected_ver}.dsc"
+        if not dsc_path.is_file():
+            raise RuntimeError(f"missing source identity {dsc_path.name} in {bundle_dir}")
+
+    versions_lines = [
+        "# SPDX-License-Identifier: BSD-3-Clause",
+        "# Bundle-local package version and SHA-256 record for unmanifested camera-debs.",
+        "# Format: <package> <version> <arch> <sha256> <filename>",
+    ]
+    for pkg, ver, arch, sha, fname in rows:
+        versions_lines.append(f"{pkg}\t{ver}\t{arch}\t{sha}\t{fname}")
+    versions_file = bundle_dir / "VERSIONS"
+    versions_file.write_text("\n".join(versions_lines) + "\n", encoding="utf-8")
+    versions_file.chmod(0o644)
+
+    # Write SHA256SUMS over VERSIONS and *.deb so unmanifested gt2pro-deb-bundle stage/install verifies them.
+    sum_entries = [f"{sha256_file(versions_file)}  {versions_file.name}"]
+    sum_entries.extend(f"{sha}  {fname}" for _pkg, _ver, _arch, sha, fname in rows)
+    bundle_sums = bundle_dir / "SHA256SUMS"
+    bundle_sums.write_text("\n".join(sum_entries) + "\n", encoding="utf-8")
+    bundle_sums.chmod(0o644)
+    return versions_file
+
+
 def update_bundle_dir(out_dir: Path, bundle_dir: Path) -> None:
     bundle_dir.mkdir(parents=True, exist_ok=True)
     stale_deb_prefixes = ("libdng1_", "libmegapixels1_", "megapixels_")
@@ -725,14 +781,7 @@ def update_bundle_dir(out_dir: Path, bundle_dir: Path) -> None:
             shutil.copy2(src_f, dst_f)
             dst_f.chmod(0o644)
 
-    # Write SHA256SUMS over *.deb so unmanifested gt2pro-deb-bundle stage/install verifies them.
-    deb_sums = [
-        f"{sha256_file(deb)}  {deb.name}"
-        for deb in sorted(bundle_dir.glob("*.deb"))
-    ]
-    bundle_sums = bundle_dir / "SHA256SUMS"
-    bundle_sums.write_text("\n".join(deb_sums) + "\n", encoding="utf-8")
-    bundle_sums.chmod(0o644)
+    write_bundle_metadata(bundle_dir)
 
 
 def update_dist_sha256(bundle_dir: Path, dist_dir: Path) -> None:
@@ -774,6 +823,11 @@ def main() -> int:
         help="Skip populating --bundle-dir and updating out/dist/SHA256SUMS",
     )
     parser.add_argument(
+        "--refresh-versions",
+        action="store_true",
+        help="Regenerate VERSIONS and SHA256SUMS in --bundle-dir from existing .debs and update out/dist/SHA256SUMS",
+    )
+    parser.add_argument(
         "--cache-dir",
         type=Path,
         action="append",
@@ -784,6 +838,13 @@ def main() -> int:
     parser.add_argument("--suite", default=DEFAULT_SUITE, help="Debian suite")
     parser.add_argument("--refresh-apt", action="store_true", help="Force isolated apt-get update")
     args = parser.parse_args()
+
+    if args.refresh_versions:
+        bundle_dir = args.bundle_dir.resolve()
+        versions_file = write_bundle_metadata(bundle_dir)
+        update_dist_sha256(bundle_dir, args.dist_dir.resolve())
+        print((bundle_dir / "SHA256SUMS").read_text(encoding="utf-8"), end="")
+        return 0
 
     work_dir = ensure_private_dir(args.work_dir.resolve())
     out_dir = ensure_private_dir((args.out_dir or (work_dir / "out")).resolve())

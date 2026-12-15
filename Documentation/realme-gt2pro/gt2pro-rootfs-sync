@@ -238,7 +238,7 @@ run_early_bundle wifi-debs --check iw --check rfkill
 run_early_bundle ssc-debs --check hexagonrpcd
 run_early_bundle ui-debs --check upower --check file:/usr/share/backgrounds/gnome/blobs-d.svg --check gnome-console --check gnome-system-monitor
 run_early_bundle audio-debs --check alsa-ucm-conf
-run_early_bundle camera-debs --check megapixels --check imagemagick --check libimage-exiftool-perl
+run_early_bundle camera-debs --require-versions --check megapixels --check imagemagick --check libimage-exiftool-perl
 run_early_bundle modem-debs --check rmtfs --check libqmi-utils
 run_early_bundle gps-debs --check gpsd --check gpsd-tools
 if [ -f /usr/share/glib-2.0/schemas/me.gapixels.Megapixels.gschema.xml ] && \

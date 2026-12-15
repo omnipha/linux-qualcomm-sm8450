@@ -64,7 +64,8 @@ record_camera_debs_sha256() {
 	[ -f "${DIST_DIR}/SHA256SUMS" ] || : > "${DIST_DIR}/SHA256SUMS"
 	local f rel_f
 	shopt -s nullglob
-	for f in "${cam_dir}"/*+sm8450.*.deb "${cam_dir}"/*+sm8450.*.dsc "${cam_dir}"/*+sm8450.*.debian.tar.xz; do
+	for f in "${cam_dir}"/*+sm8450.*.deb "${cam_dir}"/*+sm8450.*.dsc "${cam_dir}"/*+sm8450.*.debian.tar.xz "${cam_dir}/VERSIONS" "${cam_dir}/SHA256SUMS"; do
+		[ -f "${f}" ] || continue
 		rel_f="$(realpath --relative-to="${DIST_DIR}" "${f}")"
 		update_dist_sha256 "${rel_f}"
 	done
@@ -95,6 +96,8 @@ stage_deb_bundle() {
 	)
 	if [ -f "${manifest}" ]; then
 		args+=(--manifest "${manifest}")
+	elif [ "${name}" = "camera-debs" ]; then
+		args+=(--require-versions)
 	fi
 	local check
 	for check in "$@"; do

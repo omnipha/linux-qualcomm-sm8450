@@ -21,16 +21,18 @@ if [ -z "${CMD}" ] || [ "${CMD}" = "-h" ] || [ "${CMD}" = "--help" ]; then
 Usage: gt2pro-deb-bundle <verify|stage|install> [OPTIONS]
 
 Options:
-  --name NAME       Bundle name (e.g. ui-debs, modem-debs, gps-debs)
-  --src DIR         Source bundle directory (verify, stage)
-  --root DIR        Target root directory (default: /)
-  --manifest PATH   Explicit package/version/sha256 manifest file
-  --mode MODE       Install mode: auto | chroot | root | direct (default: auto)
-  --check SPEC      Required package name or file:/path check (repeatable)
-  --log PATH        Log file path for dpkg output
-  --dry-run         Verify and check install status without running dpkg -i
-  --allow-no-dpkg   In stage mode, leave /opt/<name> staged if target lacks dpkg
-  --sudo            Prefix rootfs writes and chroot/dpkg with sudo
+  --name NAME         Bundle name (e.g. ui-debs, modem-debs, gps-debs)
+  --src DIR           Source bundle directory (verify, stage)
+  --root DIR          Target root directory (default: /)
+  --manifest PATH     Explicit package/version/sha256 manifest file
+  --versions PATH     Explicit bundle-local VERSIONS file (unmanifested bundles)
+  --require-versions  Require manifest or verified bundle-local VERSIONS + SHA256SUMS
+  --mode MODE         Install mode: auto | chroot | root | direct (default: auto)
+  --check SPEC        Required package[>=ver|=ver] or file:/path check (repeatable)
+  --log PATH          Log file path for dpkg output
+  --dry-run           Verify and check install status without running dpkg -i
+  --allow-no-dpkg     In stage mode, leave /opt/<name> staged if target lacks dpkg
+  --sudo              Prefix rootfs writes and chroot/dpkg with sudo
 EOF
 	exit 0
 fi
@@ -40,6 +42,8 @@ NAME=""
 SRC=""
 ROOT="/"
 MANIFEST=""
+VERSIONS_FILE=""
+REQUIRE_VERSIONS=0
 MODE="auto"
 LOG_FILE=""
 DRY_RUN=0
@@ -64,6 +68,14 @@ while [ "$#" -gt 0 ]; do
 		--manifest)
 			MANIFEST="$2"
 			shift 2
+			;;
+		--versions)
+			VERSIONS_FILE="$2"
+			shift 2
+			;;
+		--require-versions)
+			REQUIRE_VERSIONS=1
+			shift
 			;;
 		--mode)
 			MODE="$2"
@@ -185,10 +197,22 @@ resolve_manifest() {
 	return 1
 }
 
+resolve_versions() {
+	if [ -n "${VERSIONS_FILE}" ]; then
+		printf '%s\n' "${VERSIONS_FILE}"
+		return 0
+	fi
+	if [ -f "${BUNDLE_DIR}/VERSIONS" ]; then
+		printf '%s\n' "${BUNDLE_DIR}/VERSIONS"
+		return 0
+	fi
+	return 1
+}
+
 bundle_has_content() {
 	d="$1"
 	[ -d "${d}" ] || return 1
-	for f in "${d}"/*.deb "${d}/MANIFEST" "${d}/SHA256SUMS"; do
+	for f in "${d}"/*.deb "${d}/MANIFEST" "${d}/VERSIONS" "${d}/SHA256SUMS"; do
 		if [ -f "${f}" ]; then
 			return 0
 		fi
@@ -209,95 +233,330 @@ if ACTIVE_MANIFEST="$(resolve_manifest)"; then
 	fi
 fi
 
+ACTIVE_VERSIONS=""
+if [ -z "${ACTIVE_MANIFEST}" ]; then
+	if ACTIVE_VERSIONS="$(resolve_versions)"; then
+		if [ ! -f "${ACTIVE_VERSIONS}" ]; then
+			err_msg "ERROR: ${NAME}: version record not found (${ACTIVE_VERSIONS})"
+			exit 2
+		fi
+	elif [ "${REQUIRE_VERSIONS}" -eq 1 ]; then
+		err_msg "ERROR: ${NAME}: missing bundle version record (${BUNDLE_DIR}/VERSIONS)"
+		exit 2
+	fi
+fi
+
 MANIFEST_ENTRIES_NL=""
 DEB_FILES_NL=""
+BUNDLE_DEPS_NL=""
+
+parse_check_spec() {
+	spec="$1"
+	case "${spec}" in
+		file:*)
+			CHK_TYPE="file"
+			CHK_PKG="${spec#file:}"
+			CHK_OP=""
+			CHK_VER=""
+			[ -n "${CHK_PKG}" ] || return 1
+			;;
+		*\>=*)
+			CHK_TYPE="pkg"
+			CHK_PKG="${spec%%>=*}"
+			CHK_OP="ge"
+			CHK_VER="${spec#*>=}"
+			[ -n "${CHK_PKG}" ] && [ -n "${CHK_VER}" ] || return 1
+			;;
+		*=*)
+			CHK_TYPE="pkg"
+			CHK_PKG="${spec%%=*}"
+			CHK_OP="eq"
+			CHK_VER="${spec#*=}"
+			[ -n "${CHK_PKG}" ] && [ -n "${CHK_VER}" ] || return 1
+			;;
+		*)
+			CHK_TYPE="pkg"
+			CHK_PKG="${spec}"
+			CHK_OP=""
+			CHK_VER=""
+			[ -n "${CHK_PKG}" ] || return 1
+			;;
+	esac
+	return 0
+}
+
+verify_bundle_deps() {
+	[ -n "${BUNDLE_DEPS_NL}" ] || return 0
+	dep_checks="$(
+		awk -F'\t' -v entries="${MANIFEST_ENTRIES_NL}" '
+		BEGIN {
+			n_e = split(entries, elines, "\n")
+			for (i = 1; i <= n_e; i++) {
+				if (elines[i] == "") continue
+				split(elines[i], ep, "\t")
+				pkg_ver[ep[1]] = ep[2]
+			}
+		}
+		{
+			src_pkg = $1
+			deps = $2
+			if (deps == "") next
+			n_cl = split(deps, clauses, ",")
+			for (c = 1; c <= n_cl; c++) {
+				cl = clauses[c]
+				gsub(/^[ \t]+|[ \t]+$/, "", cl)
+				if (cl == "") continue
+				n_al = split(cl, alts, "|")
+				all_in = 1
+				has_unver = 0
+				out_n = 0
+				for (a = 1; a <= n_al; a++) {
+					al = alts[a]
+					gsub(/^[ \t]+|[ \t]+$/, "", al)
+					tok = al
+					sub(/[ \t(].*/, "", tok)
+					sub(/:.*/, "", tok)
+					if (!(tok in pkg_ver)) {
+						all_in = 0
+						break
+					}
+					lp = index(al, "(")
+					rp = index(al, ")")
+					if (lp == 0 || rp <= lp) {
+						has_unver = 1
+						break
+					}
+					cond = substr(al, lp + 1, rp - lp - 1)
+					gsub(/^[ \t]+|[ \t]+$/, "", cond)
+					split(cond, cp, /[ \t]+/)
+					op = cp[1]
+					rver = cp[2]
+					if (op == ">=") cmp = "ge"
+					else if (op == "<=") cmp = "le"
+					else if (op == "=") cmp = "eq"
+					else if (op == ">>" || op == ">") cmp = "gt"
+					else if (op == "<<" || op == "<") cmp = "lt"
+					else cmp = ""
+					if (cmp == "" || rver == "") {
+						has_unver = 1
+						break
+					}
+					out_n++
+					out_lines[out_n] = "ALT\t" tok "\t" pkg_ver[tok] "\t" cmp "\t" rver
+				}
+				if (all_in && !has_unver && out_n > 0) {
+					print "GROUP_START\t" src_pkg "\t" cl
+					for (k = 1; k <= out_n; k++) {
+						print out_lines[k]
+					}
+					print "GROUP_END"
+				}
+			}
+		}' <<EOF
+${BUNDLE_DEPS_NL}
+EOF
+	)"
+	[ -n "${dep_checks}" ] || return 0
+	grp_ok=0
+	grp_src=""
+	grp_clause=""
+	while IFS="$(printf '\t')" read -r tag f1 f2 f3 f4; do
+		case "${tag}" in
+			GROUP_START)
+				grp_ok=0
+				grp_src="${f1}"
+				grp_clause="${f2}"
+				;;
+			ALT)
+				if [ "${grp_ok}" -eq 0 ]; then
+					if dpkg --compare-versions "${f2}" "${f3}" "${f4}" 2>/dev/null; then
+						grp_ok=1
+					fi
+				fi
+				;;
+			GROUP_END)
+				if [ "${grp_ok}" -eq 0 ]; then
+					err_msg "ERROR: ${NAME}: dependency mismatch in ${grp_src}: requires '${grp_clause}'"
+					return 2
+				fi
+				;;
+		esac
+	done <<EOF
+${dep_checks}
+EOF
+	return 0
+}
+
+verify_record_entries() {
+	bdir="$1"
+	rec_file="$2"
+	rec_label="$3"
+	sums_files_nl="${4:-}"
+	entry_count=0
+	seen_pkgs_nl=""
+	while IFS="$(printf '\t')" read -r m_pkg m_ver m_arch m_sha m_file extra; do
+		case "${m_pkg}" in
+			""|\#*) continue ;;
+		esac
+		if [ -z "${m_ver}" ] || [ -z "${m_arch}" ] || [ -z "${m_sha}" ] || [ -z "${m_file}" ] || [ -n "${extra:-}" ]; then
+			err_msg "ERROR: ${NAME}: malformed ${rec_label} line in ${rec_file}: ${m_pkg}"
+			return 2
+		fi
+		case "${m_file}" in
+			*/*|.|..)
+				err_msg "ERROR: ${NAME}: invalid filename in ${rec_file}: ${m_file}"
+				return 2
+				;;
+		esac
+		if printf '%s' "${seen_pkgs_nl}" | grep -Fxq "${m_pkg}"; then
+			err_msg "ERROR: ${NAME}: duplicate package '${m_pkg}' in ${rec_file}"
+			return 2
+		fi
+		seen_pkgs_nl="${seen_pkgs_nl}${m_pkg}
+"
+		entry_count=$((entry_count + 1))
+		deb_path="${bdir}/${m_file}"
+		if [ ! -f "${deb_path}" ]; then
+			err_msg "ERROR: ${NAME}: partial bundle: missing ${m_file} (expected ${m_pkg} ${m_ver})"
+			return 2
+		fi
+		if [ -n "${sums_files_nl}" ] && ! printf '%s' "${sums_files_nl}" | grep -Fxq "${m_file}"; then
+			err_msg "ERROR: ${NAME}: ${m_file} missing from SHA256SUMS in ${bdir}"
+			return 2
+		fi
+		actual_sha="$(sha256sum "${deb_path}" | awk '{print $1}')"
+		if [ "${actual_sha}" != "${m_sha}" ]; then
+			err_msg "ERROR: ${NAME}: sha256 mismatch for ${m_file}: got ${actual_sha}, expected ${m_sha}"
+			return 2
+		fi
+		deb_meta="$(dpkg-deb -W --showformat='${Package}\t${Version}\t${Architecture}\t${Pre-Depends}, ${Depends}\n' "${deb_path}" 2>/dev/null || true)"
+		deb_pkg="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $1}')"
+		deb_ver="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $2}')"
+		deb_arch="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $3}')"
+		deb_deps="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $4}')"
+		if [ "${deb_pkg}" != "${m_pkg}" ] || [ "${deb_ver}" != "${m_ver}" ] || [ "${deb_arch}" != "${m_arch}" ]; then
+			err_msg "ERROR: ${NAME}: metadata mismatch for ${m_file}: got '${deb_pkg} ${deb_ver} ${deb_arch}', expected '${m_pkg} ${m_ver} ${m_arch}'"
+			return 2
+		fi
+		MANIFEST_ENTRIES_NL="${MANIFEST_ENTRIES_NL}${m_pkg}	${m_ver}
+"
+		DEB_FILES_NL="${DEB_FILES_NL}${m_file}
+"
+		BUNDLE_DEPS_NL="${BUNDLE_DEPS_NL}${m_pkg}	${deb_deps}
+"
+	done < "${rec_file}"
+	if [ "${entry_count}" -eq 0 ]; then
+		err_msg "ERROR: ${NAME}: empty ${rec_label} (${rec_file})"
+		return 2
+	fi
+	return 0
+}
 
 verify_bundle_dir() {
 	bdir="$1"
 	if [ -n "${ACTIVE_MANIFEST}" ]; then
-		entry_count=0
-		while IFS="$(printf '\t')" read -r m_pkg m_ver m_arch m_sha m_file extra; do
-			case "${m_pkg}" in
-				""|\#*) continue ;;
-			esac
-			if [ -z "${m_ver}" ] || [ -z "${m_arch}" ] || [ -z "${m_sha}" ] || [ -z "${m_file}" ] || [ -n "${extra:-}" ]; then
-				err_msg "ERROR: ${NAME}: malformed manifest line in ${ACTIVE_MANIFEST}: ${m_pkg}"
+		verify_record_entries "${bdir}" "${ACTIVE_MANIFEST}" "manifest" "" || return $?
+	else
+		sums_files_nl=""
+		if [ -f "${bdir}/SHA256SUMS" ]; then
+			sums_files_nl="$(awk 'length($1)==64 && $1 ~ /^[0-9a-fA-F]+$/ && substr($0,65,1)==" " && (substr($0,66,1)==" " || substr($0,66,1)=="*") { f=substr($0,67); if (substr(f,1,2)=="./") f=substr(f,3); print f }' "${bdir}/SHA256SUMS")"
+			if [ -z "${sums_files_nl}" ]; then
+				err_msg "ERROR: ${NAME}: empty or malformed SHA256SUMS in ${bdir}"
 				return 2
 			fi
-			entry_count=$((entry_count + 1))
-			deb_path="${bdir}/${m_file}"
-			if [ ! -f "${deb_path}" ]; then
-				err_msg "ERROR: ${NAME}: partial bundle: missing ${m_file} (expected ${m_pkg} ${m_ver})"
+			if ! (cd "${bdir}" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+				err_msg "ERROR: ${NAME}: SHA256SUMS check failed in ${bdir}"
 				return 2
 			fi
-			actual_sha="$(sha256sum "${deb_path}" | awk '{print $1}')"
-			if [ "${actual_sha}" != "${m_sha}" ]; then
-				err_msg "ERROR: ${NAME}: sha256 mismatch for ${m_file}: got ${actual_sha}, expected ${m_sha}"
-				return 2
-			fi
-			deb_meta="$(dpkg-deb -W --showformat='${Package}\t${Version}\t${Architecture}\n' "${deb_path}" 2>/dev/null || true)"
-			deb_pkg="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $1}')"
-			deb_ver="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $2}')"
-			deb_arch="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $3}')"
-			if [ "${deb_pkg}" != "${m_pkg}" ] || [ "${deb_ver}" != "${m_ver}" ] || [ "${deb_arch}" != "${m_arch}" ]; then
-				err_msg "ERROR: ${NAME}: metadata mismatch for ${m_file}: got '${deb_pkg} ${deb_ver} ${deb_arch}', expected '${m_pkg} ${m_ver} ${m_arch}'"
-				return 2
-			fi
-			MANIFEST_ENTRIES_NL="${MANIFEST_ENTRIES_NL}${m_pkg}	${m_ver}
+			sums_files_nl="${sums_files_nl}
 "
-			DEB_FILES_NL="${DEB_FILES_NL}${m_file}
-"
-		done < "${ACTIVE_MANIFEST}"
-		if [ "${entry_count}" -eq 0 ]; then
-			err_msg "ERROR: ${NAME}: empty manifest (${ACTIVE_MANIFEST})"
+		elif [ "${REQUIRE_VERSIONS}" -eq 1 ]; then
+			err_msg "ERROR: ${NAME}: missing SHA256SUMS in ${bdir}"
 			return 2
 		fi
-		return 0
-	fi
 
-	# Unmanifested bundle: verify SHA256SUMS if present, validate every .deb,
-	# and verify every requested package check has a backing .deb.
-	if [ -f "${bdir}/SHA256SUMS" ]; then
-		if ! (cd "${bdir}" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-			err_msg "ERROR: ${NAME}: SHA256SUMS check failed in ${bdir}"
-			return 2
-		fi
-	fi
-
-	present_pkgs_nl=""
-	deb_count=0
-	for deb_path in "${bdir}"/*.deb; do
-		[ -f "${deb_path}" ] || continue
-		deb_pkg="$(dpkg-deb -W --showformat='${Package}\n' "${deb_path}" 2>/dev/null || true)"
-		if [ -z "${deb_pkg}" ]; then
-			err_msg "ERROR: ${NAME}: corrupt deb archive $(basename "${deb_path}")"
-			return 2
-		fi
-		deb_count=$((deb_count + 1))
-		present_pkgs_nl="${present_pkgs_nl}${deb_pkg}
+		if [ -n "${ACTIVE_VERSIONS}" ]; then
+			if [ -n "${sums_files_nl}" ] && [ -z "${VERSIONS_FILE}" ]; then
+				v_bname="$(basename "${ACTIVE_VERSIONS}")"
+				if ! printf '%s' "${sums_files_nl}" | grep -Fxq "${v_bname}"; then
+					err_msg "ERROR: ${NAME}: ${v_bname} missing from SHA256SUMS in ${bdir}"
+					return 2
+				fi
+			fi
+			verify_record_entries "${bdir}" "${ACTIVE_VERSIONS}" "version record" "${sums_files_nl}" || return $?
+			for deb_path in "${bdir}"/*.deb; do
+				[ -f "${deb_path}" ] || continue
+				deb_name="$(basename "${deb_path}")"
+				if ! printf '%s' "${DEB_FILES_NL}" | grep -Fxq "${deb_name}"; then
+					err_msg "ERROR: ${NAME}: untracked .deb in ${bdir} (not in $(basename "${ACTIVE_VERSIONS}")): ${deb_name}"
+					return 2
+				fi
+			done
+		else
+			present_pkgs_nl=""
+			deb_count=0
+			for deb_path in "${bdir}"/*.deb; do
+				[ -f "${deb_path}" ] || continue
+				deb_meta="$(dpkg-deb -W --showformat='${Package}\t${Version}\t${Architecture}\t${Pre-Depends}, ${Depends}\n' "${deb_path}" 2>/dev/null || true)"
+				deb_pkg="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $1}')"
+				deb_ver="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $2}')"
+				deb_arch="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $3}')"
+				deb_deps="$(printf '%s' "${deb_meta}" | awk -F'\t' '{print $4}')"
+				if [ -z "${deb_pkg}" ] || [ -z "${deb_ver}" ] || [ -z "${deb_arch}" ]; then
+					err_msg "ERROR: ${NAME}: corrupt deb archive $(basename "${deb_path}")"
+					return 2
+				fi
+				if printf '%s' "${present_pkgs_nl}" | grep -Fxq "${deb_pkg}"; then
+					err_msg "ERROR: ${NAME}: duplicate package '${deb_pkg}' in ${bdir}"
+					return 2
+				fi
+				deb_name="$(basename "${deb_path}")"
+				if [ -n "${sums_files_nl}" ] && ! printf '%s' "${sums_files_nl}" | grep -Fxq "${deb_name}"; then
+					err_msg "ERROR: ${NAME}: ${deb_name} missing from SHA256SUMS in ${bdir}"
+					return 2
+				fi
+				deb_count=$((deb_count + 1))
+				present_pkgs_nl="${present_pkgs_nl}${deb_pkg}
 "
-		DEB_FILES_NL="${DEB_FILES_NL}$(basename "${deb_path}")
+				MANIFEST_ENTRIES_NL="${MANIFEST_ENTRIES_NL}${deb_pkg}	${deb_ver}
 "
-	done
-	if [ "${deb_count}" -eq 0 ]; then
-		err_msg "ERROR: ${NAME}: partial bundle: no .deb packages in ${bdir}"
-		return 2
+				DEB_FILES_NL="${DEB_FILES_NL}${deb_name}
+"
+				BUNDLE_DEPS_NL="${BUNDLE_DEPS_NL}${deb_pkg}	${deb_deps}
+"
+			done
+			if [ "${deb_count}" -eq 0 ]; then
+				err_msg "ERROR: ${NAME}: partial bundle: no .deb packages in ${bdir}"
+				return 2
+			fi
+		fi
 	fi
 
 	if [ -n "${CHECKS_NL}" ]; then
 		while IFS= read -r chk; do
 			[ -n "${chk}" ] || continue
-			case "${chk}" in
-				file:*) continue ;;
-			esac
-			if ! printf '%s' "${present_pkgs_nl}" | grep -Fxq "${chk}"; then
-				err_msg "ERROR: ${NAME}: partial bundle: missing .deb for required package '${chk}' in ${bdir}"
+			if ! parse_check_spec "${chk}"; then
+				err_msg "ERROR: ${NAME}: malformed --check spec '${chk}'"
 				return 2
+			fi
+			[ "${CHK_TYPE}" = "pkg" ] || continue
+			bundle_ver="$(printf '%s' "${MANIFEST_ENTRIES_NL}" | awk -F'\t' -v p="${CHK_PKG}" '$1==p{print $2; exit}')"
+			if [ -z "${bundle_ver}" ]; then
+				err_msg "ERROR: ${NAME}: partial bundle: missing .deb for required package '${CHK_PKG}' in ${bdir}"
+				return 2
+			fi
+			if [ -n "${CHK_OP}" ]; then
+				if ! dpkg --compare-versions "${bundle_ver}" "${CHK_OP}" "${CHK_VER}" 2>/dev/null; then
+					err_msg "ERROR: ${NAME}: bundle package '${CHK_PKG}' (${bundle_ver}) does not satisfy '${chk}'"
+					return 2
+				fi
 			fi
 		done <<EOF
 ${CHECKS_NL}
 EOF
 	fi
+
+	verify_bundle_deps || return $?
 	return 0
 }
 
@@ -314,8 +573,8 @@ if [ "${CMD}" = "stage" ] && [ "${BUNDLE_DIR}" != "${DST_DIR}" ]; then
 		log_msg "DRY-RUN: ${NAME}: verified source ${BUNDLE_DIR} for staging into ${DST_DIR}"
 	else
 		run_priv install -d -m 0755 "${ROOT}/opt" "${DST_DIR}"
-		# Clear stale deb/manifest files so partial leftovers cannot persist.
-		for old_f in "${DST_DIR}"/*.deb "${DST_DIR}/MANIFEST" "${DST_DIR}/SHA256SUMS"; do
+		# Clear stale deb/manifest/versions files so partial leftovers cannot persist.
+		for old_f in "${DST_DIR}"/*.deb "${DST_DIR}/MANIFEST" "${DST_DIR}/VERSIONS" "${DST_DIR}/SHA256SUMS"; do
 			if [ -e "${old_f}" ]; then
 				run_priv rm -f "${old_f}"
 			fi
@@ -328,6 +587,9 @@ ${DEB_FILES_NL}
 EOF
 		if [ -n "${ACTIVE_MANIFEST}" ]; then
 			run_priv install -m 0644 "${ACTIVE_MANIFEST}" "${DST_DIR}/MANIFEST"
+		fi
+		if [ -n "${ACTIVE_VERSIONS}" ]; then
+			run_priv install -m 0644 "${ACTIVE_VERSIONS}" "${DST_DIR}/VERSIONS"
 		fi
 		if [ -f "${BUNDLE_DIR}/SHA256SUMS" ]; then
 			run_priv install -m 0644 "${BUNDLE_DIR}/SHA256SUMS" "${DST_DIR}/SHA256SUMS"
@@ -355,13 +617,14 @@ query_pkg_info() {
 
 is_pkg_satisfied() {
 	pkg="$1"
-	min_ver="${2:-}"
+	req_ver="${2:-}"
+	cmp_op="${3:-ge}"
 	info="$(query_pkg_info "${pkg}")"
 	st="$(printf '%s' "${info}" | awk -F'\t' '{print $1}')"
 	ver="$(printf '%s' "${info}" | awk -F'\t' '{print $2}')"
 	[ "${st}" = "install ok installed" ] || return 1
-	if [ -n "${min_ver}" ]; then
-		dpkg --compare-versions "${ver}" ge "${min_ver}" || return 1
+	if [ -n "${req_ver}" ]; then
+		dpkg --compare-versions "${ver}" "${cmp_op}" "${req_ver}" || return 1
 	fi
 	return 0
 }
@@ -370,17 +633,26 @@ collect_unsatisfied_checks() {
 	missing=""
 	while IFS= read -r spec; do
 		[ -n "${spec}" ] || continue
-		case "${spec}" in
-			file:*)
-				rel="${spec#file:}"
-				if [ ! -f "${ROOT}${rel}" ]; then
+		if ! parse_check_spec "${spec}"; then
+			missing="${missing} ${spec}(malformed)"
+			continue
+		fi
+		case "${CHK_TYPE}" in
+			file)
+				if [ ! -f "${ROOT}${CHK_PKG}" ]; then
 					missing="${missing} ${spec}"
 				fi
 				;;
-			*)
-				if ! is_pkg_satisfied "${spec}"; then
-					st="$(query_pkg_info "${spec}" | awk -F'\t' '{print $1}')"
-					missing="${missing} ${spec}(${st:-missing})"
+			pkg)
+				if ! is_pkg_satisfied "${CHK_PKG}" "${CHK_VER}" "${CHK_OP:-ge}"; then
+					info="$(query_pkg_info "${CHK_PKG}")"
+					st="$(printf '%s' "${info}" | awk -F'\t' '{print $1}')"
+					ver="$(printf '%s' "${info}" | awk -F'\t' '{print $2}')"
+					if [ -n "${CHK_VER}" ]; then
+						missing="${missing} ${CHK_PKG}(${st:-missing}:${ver:-none}!${CHK_OP}:${CHK_VER})"
+					else
+						missing="${missing} ${CHK_PKG}(${st:-missing})"
+					fi
 				fi
 				;;
 		esac
@@ -389,7 +661,7 @@ ${CHECKS_NL}
 EOF
 	while IFS="$(printf '\t')" read -r m_pkg m_ver; do
 		[ -n "${m_pkg}" ] || continue
-		if ! is_pkg_satisfied "${m_pkg}" "${m_ver}"; then
+		if ! is_pkg_satisfied "${m_pkg}" "${m_ver}" "ge"; then
 			info="$(query_pkg_info "${m_pkg}")"
 			st="$(printf '%s' "${info}" | awk -F'\t' '{print $1}')"
 			ver="$(printf '%s' "${info}" | awk -F'\t' '{print $2}')"
@@ -399,6 +671,35 @@ EOF
 ${MANIFEST_ENTRIES_NL}
 EOF
 	printf '%s' "${missing}"
+}
+
+audit_bundle_pkgs() {
+	set --
+	while IFS="$(printf '\t')" read -r m_pkg m_ver; do
+		[ -n "${m_pkg}" ] || continue
+		set -- "$@" "${m_pkg}"
+	done <<EOF
+${MANIFEST_ENTRIES_NL}
+EOF
+	[ "$#" -gt 0 ] || return 0
+	audit_out=""
+	audit_rc=0
+	case "${EFF_MODE}" in
+		direct)
+			audit_out="$(dpkg --audit "$@" 2>&1)" || audit_rc=$?
+			;;
+		chroot)
+			audit_out="$(run_priv chroot "${ROOT}" dpkg --audit "$@" 2>&1)" || audit_rc=$?
+			;;
+		root)
+			audit_out="$(dpkg --admindir="${ROOT}/var/lib/dpkg" --audit "$@" 2>&1)" || audit_rc=$?
+			;;
+	esac
+	if [ "${audit_rc}" -ne 0 ] || [ -n "${audit_out}" ]; then
+		err_msg "ERROR: ${NAME}: post-install dpkg --audit failed: ${audit_out}"
+		return 1
+	fi
+	return 0
 }
 
 all_checks_satisfied() {
@@ -460,13 +761,13 @@ trap 'rm -f "${tmp_dpkg_log}"' EXIT
 dpkg_rc=0
 case "${EFF_MODE}" in
 	direct)
-		DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
+		DEBIAN_FRONTEND=noninteractive dpkg -i -G --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
 		;;
 	chroot)
-		run_priv chroot "${ROOT}" env TMPDIR=/tmp PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
+		run_priv chroot "${ROOT}" env TMPDIR=/tmp PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive dpkg -i -G --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
 		;;
 	root)
-		DEBIAN_FRONTEND=noninteractive dpkg --root="${ROOT}" --admindir="${ROOT}/var/lib/dpkg" -i --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
+		DEBIAN_FRONTEND=noninteractive dpkg --root="${ROOT}" --admindir="${ROOT}/var/lib/dpkg" -i -G --force-confold "$@" >"${tmp_dpkg_log}" 2>&1 || dpkg_rc=$?
 		;;
 esac
 
@@ -480,14 +781,17 @@ if [ "${dpkg_rc}" -ne 0 ]; then
 	exit 1
 fi
 
-# Post-install verification: every check spec and every manifest package must
-# be 'install ok installed' at >= manifest version (or present for file: checks).
+# Post-install verification: every check spec and every bundle package must
+# be 'install ok installed' at >= required version (or present for file: checks)
+# and pass dpkg --audit.
 failed_checks="$(collect_unsatisfied_checks)"
 
 if [ -n "${failed_checks}" ]; then
 	err_msg "ERROR: ${NAME}: post-install verification failed:${failed_checks}"
 	exit 1
 fi
+
+audit_bundle_pkgs || exit 1
 
 log_msg "OK: ${NAME}: installed and verified ($# debs)"
 exit 0

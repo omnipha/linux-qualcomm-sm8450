@@ -10,6 +10,7 @@ live / completely untouched.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -101,6 +102,24 @@ def build_synth_deb(
     return deb_path
 
 
+def write_sha256sums(bdir: Path, files: list[Path]) -> Path:
+    lines = [f"{sha256_file(p)}  {p.name}" for p in sorted(files, key=lambda x: x.name)]
+    sums = bdir / "SHA256SUMS"
+    sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return sums
+
+
+def write_unmanifested_versions(
+    bdir: Path, debs: list[tuple[str, str, str, Path]], with_sums: bool = True
+) -> tuple[Path, Path | None]:
+    vers = bdir / "VERSIONS"
+    write_manifest(vers, debs)
+    sums = None
+    if with_sums:
+        sums = write_sha256sums(bdir, [vers, *[d for _p, _v, _a, d in debs]])
+    return vers, sums
+
+
 def write_manifest(path: Path, debs: list[tuple[str, str, str, Path]]) -> None:
     lines = ["# Synthetic test manifest"]
     for pkg, ver, arch, deb_path in debs:
@@ -128,6 +147,15 @@ def init_synth_dpkg_root(root: Path, status_text: str = "") -> None:
         d.mkdir(parents=True, exist_ok=True)
         chmod_tree_0755(d, root)
     (root / "var/lib/dpkg/status").write_text(status_text, encoding="utf-8")
+
+
+def seed_dpkg_install(root: Path, *debs: Path) -> None:
+    env = os.environ.copy()
+    env["PATH"] = f"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{env.get('PATH', '')}"
+    subprocess.run(
+        ["unshare", "-Ur", "dpkg", f"--root={root}", f"--admindir={root / 'var/lib/dpkg'}", "-i", *(str(d) for d in debs)],
+        check=True, capture_output=True, text=True, env=env,
+    )
 
 
 def unshare_available() -> bool:
@@ -394,7 +422,261 @@ class DebBundleUnitTests(unittest.TestCase):
         early_text = (sync_root / "usr/local/sbin/gt2pro-early-setup").read_text(encoding="utf-8")
         self.assertIn("run_early_bundle modem-debs --check rmtfs --check libqmi-utils", early_text)
         self.assertIn("run_early_bundle gps-debs --check gpsd --check gpsd-tools", early_text)
+        self.assertIn(
+            "run_early_bundle camera-debs --require-versions --check megapixels --check imagemagick --check libimage-exiftool-perl",
+            early_text,
+        )
         self.assertIn("gnome-console --check gnome-system-monitor", early_text)
+        self.assertFalse((BUNDLES_DIR / "camera-debs.manifest").exists())
+        self.assertFalse((sync_root / "usr/local/share/gt2pro/bundles/camera-debs.manifest").exists())
+
+    def test_unmanifested_version_aware_stock_missing_patched_newer_and_no_downgrade(self) -> None:
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        # Build stock debs and patched bundle debs
+        stock_src = self.tmp / "stock-src"
+        stock_src.mkdir()
+        s_lib_stock = build_synth_deb(stock_src, "synth-camlib", "0.2.2-1", self.arch, files={"/usr/share/synth-camlib/v": "stock\n"})
+        s_app_stock = build_synth_deb(stock_src, "synth-camapp", "2.1.0-1", self.arch, depends="synth-camlib (>= 0.2.2-1)", files={"/usr/share/synth-camapp/v": "stock\n"})
+        s_extra_stock = build_synth_deb(stock_src, "synth-camextra", "3.0-1", self.arch, files={"/usr/share/synth-camextra/v": "stock\n"})
+
+        bundle_src = self.tmp / "cam-bundle"
+        bundle_src.mkdir()
+        b_lib = build_synth_deb(bundle_src, "synth-camlib", "0.2.2-1+sm8450.2", self.arch, files={"/usr/share/synth-camlib/v": "patched\n"})
+        b_app = build_synth_deb(bundle_src, "synth-camapp", "2.1.0-1+sm8450.3", self.arch, depends="synth-camlib (>= 0.2.2-1+sm8450.2)", files={"/usr/share/synth-camapp/v": "patched\n"})
+        b_extra = build_synth_deb(bundle_src, "synth-camextra", "3.0-1", self.arch, files={"/usr/share/synth-camextra/v": "stock\n"})
+        write_unmanifested_versions(
+            bundle_src,
+            [
+                ("synth-camlib", "0.2.2-1+sm8450.2", self.arch, b_lib),
+                ("synth-camapp", "2.1.0-1+sm8450.3", self.arch, b_app),
+                ("synth-camextra", "3.0-1", self.arch, b_extra),
+            ],
+        )
+
+        # Case 1: Stock-installed versions must trigger install required -> upgrade -> idempotent skip
+        root_stock = self.tmp / "root-stock"
+        init_synth_dpkg_root(root_stock)
+        seed_dpkg_install(root_stock, s_lib_stock, s_app_stock, s_extra_stock)
+        dry1 = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_stock), "--mode", "root", "--dry-run", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+        )
+        self.assertEqual(dry1.returncode, 0, dry1.stderr)
+        self.assertIn("DRY-RUN: camera-debs: install required", dry1.stdout)
+        self.assertNotIn("SKIP:", dry1.stdout)
+
+        st1 = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_stock), "--mode", "root", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+            userns=True,
+        )
+        self.assertEqual(st1.returncode, 0, st1.stderr + st1.stdout)
+        self.assertIn("OK: camera-debs: installed and verified (3 debs)", st1.stdout)
+        self.assertTrue((root_stock / "opt/camera-debs/VERSIONS").is_file())
+        self.assertTrue((root_stock / "opt/camera-debs/SHA256SUMS").is_file())
+        q1 = subprocess.check_output(
+            ["dpkg-query", f"--admindir={root_stock / 'var/lib/dpkg'}", "-W", "-f=${Package}\t${Version}\n", "synth-camlib", "synth-camapp"],
+            text=True,
+        )
+        self.assertIn("synth-camlib\t0.2.2-1+sm8450.2", q1)
+        self.assertIn("synth-camapp\t2.1.0-1+sm8450.3", q1)
+
+        # Both stage and first-boot install now skip idempotently
+        st2 = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_stock), "--mode", "root", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+            userns=True,
+        )
+        self.assertEqual(st2.returncode, 0, st2.stderr)
+        self.assertIn("SKIP: camera-debs: already installed (idempotent)", st2.stdout)
+        inst2 = self.run_helper(
+            "install", "--name", "camera-debs",
+            "--root", str(root_stock), "--mode", "root", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+            userns=True,
+        )
+        self.assertEqual(inst2.returncode, 0, inst2.stderr)
+        self.assertIn("SKIP: camera-debs: already installed (idempotent)", inst2.stdout)
+
+        # Case 2: Missing package (synth-camlib patched present, synth-camapp absent) -> install required -> install
+        root_missing = self.tmp / "root-missing"
+        init_synth_dpkg_root(root_missing)
+        seed_dpkg_install(root_missing, b_lib, b_extra)
+        dry_miss = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_missing), "--mode", "root", "--dry-run", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+        )
+        self.assertEqual(dry_miss.returncode, 0, dry_miss.stderr)
+        self.assertIn("DRY-RUN: camera-debs: install required", dry_miss.stdout)
+        st_miss = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_missing), "--mode", "root", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+            userns=True,
+        )
+        self.assertEqual(st_miss.returncode, 0, st_miss.stderr + st_miss.stdout)
+        self.assertIn("OK: camera-debs: installed and verified (3 debs)", st_miss.stdout)
+
+        # Case 3: Newer versions installed (must not downgrade and must skip or upgrade only older)
+        newer_src = self.tmp / "newer-src"
+        newer_src.mkdir()
+        n_lib = build_synth_deb(newer_src, "synth-camlib", "0.2.2-1+sm8450.5", self.arch, files={"/usr/share/synth-camlib/v": "newer\n"})
+        n_app = build_synth_deb(newer_src, "synth-camapp", "2.1.0-1+sm8450.9", self.arch, depends="synth-camlib (>= 0.2.2-1+sm8450.2)", files={"/usr/share/synth-camapp/v": "newer\n"})
+        n_extra = build_synth_deb(newer_src, "synth-camextra", "3.1-1", self.arch, files={"/usr/share/synth-camextra/v": "newer\n"})
+
+        # All newer -> skip idempotently
+        root_newer = self.tmp / "root-newer"
+        init_synth_dpkg_root(root_newer)
+        seed_dpkg_install(root_newer, n_lib, n_app, n_extra)
+        skip_newer = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_newer), "--mode", "root", "--require-versions",
+            "--check", "synth-camapp>=2.1.0-1+sm8450.3", "--check", "synth-camextra",
+            userns=True,
+        )
+        self.assertEqual(skip_newer.returncode, 0, skip_newer.stderr)
+        self.assertIn("SKIP: camera-debs: already installed (idempotent)", skip_newer.stdout)
+
+        # Mixed: synth-camlib and synth-camextra newer, synth-camapp stock -> upgrades app ONLY, keeps newer lib & extra!
+        root_mixed = self.tmp / "root-mixed"
+        init_synth_dpkg_root(root_mixed)
+        seed_dpkg_install(root_mixed, n_lib, s_app_stock, n_extra)
+        st_mixed = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_mixed), "--mode", "root", "--require-versions",
+            "--check", "synth-camapp", "--check", "synth-camextra",
+            userns=True,
+        )
+        self.assertEqual(st_mixed.returncode, 0, st_mixed.stderr + st_mixed.stdout)
+        q_mixed = subprocess.check_output(
+            ["dpkg-query", f"--admindir={root_mixed / 'var/lib/dpkg'}", "-W", "-f=${Package}\t${Version}\n",
+             "synth-camlib", "synth-camapp", "synth-camextra"],
+            text=True,
+        )
+        self.assertIn("synth-camlib\t0.2.2-1+sm8450.5", q_mixed)
+        self.assertIn("synth-camapp\t2.1.0-1+sm8450.3", q_mixed)
+        self.assertIn("synth-camextra\t3.1-1", q_mixed)
+
+        # Case 4: Unmanifested bundle WITHOUT VERSIONS (e.g. ssc-debs/audio-debs) still checks .deb versions
+        unman_novers = self.tmp / "unman-novers"
+        unman_novers.mkdir()
+        build_synth_deb(unman_novers, "synth-camlib", "0.2.2-1+sm8450.2", self.arch)
+        root_stock_lib = self.tmp / "root-stock-lib"
+        init_synth_dpkg_root(root_stock_lib)
+        seed_dpkg_install(root_stock_lib, s_lib_stock)
+        dry_novers = self.run_helper(
+            "stage", "--name", "ssc-debs", "--src", str(unman_novers),
+            "--root", str(root_stock_lib), "--mode", "root", "--dry-run", "--check", "synth-camlib",
+        )
+        self.assertEqual(dry_novers.returncode, 0, dry_novers.stderr)
+        self.assertIn("DRY-RUN: ssc-debs: install required", dry_novers.stdout)
+
+        # Case 5: Explicit --check pkg=ver fails when installed version is newer
+        exact_fail = self.run_helper(
+            "stage", "--name", "camera-debs", "--src", str(bundle_src),
+            "--root", str(root_newer), "--mode", "root", "--dry-run", "--require-versions",
+            "--check", "synth-camapp=2.1.0-1+sm8450.3", "--check", "synth-camextra",
+        )
+        self.assertEqual(exact_fail.returncode, 0, exact_fail.stderr)
+        self.assertIn("DRY-RUN: camera-debs: install required", exact_fail.stdout)
+
+    def test_corrupted_missing_version_data_and_bypass_rejected(self) -> None:
+        src = self.tmp / "ver-err-src"
+        src.mkdir()
+        b_lib = build_synth_deb(src, "synth-vlib", "1.0-1+sm8450.1", self.arch)
+        b_app = build_synth_deb(src, "synth-vapp", "2.0-1+sm8450.1", self.arch, depends="synth-vlib (>= 1.0-1+sm8450.1)")
+        vers, sums = write_unmanifested_versions(
+            src,
+            [("synth-vlib", "1.0-1+sm8450.1", self.arch, b_lib), ("synth-vapp", "2.0-1+sm8450.1", self.arch, b_app)],
+        )
+        assert sums is not None
+
+        # Baseline valid verify passes
+        ok = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--require-versions", "--check", "synth-vapp")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # 1. Corrupted VERSIONS content fails SHA256SUMS
+        orig_vers = vers.read_text(encoding="utf-8")
+        vers.write_text("# corrupted\n", encoding="utf-8")
+        bad1 = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--require-versions", "--check", "synth-vapp")
+        self.assertNotEqual(bad1.returncode, 0)
+        self.assertIn("SHA256SUMS check failed", bad1.stderr)
+        vers.write_text(orig_vers, encoding="utf-8")
+
+        # 2. VERSIONS deleted while SHA256SUMS expects it -> fails SHA256SUMS even without --require-versions
+        vers.unlink()
+        bad2 = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--check", "synth-vapp")
+        self.assertNotEqual(bad2.returncode, 0)
+        self.assertIn("SHA256SUMS check failed", bad2.stderr)
+
+        # 3. Both VERSIONS and SHA256SUMS deleted -> --require-versions rejects missing version record
+        sums.unlink()
+        bad3 = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--require-versions", "--check", "synth-vapp")
+        self.assertNotEqual(bad3.returncode, 0)
+        self.assertIn("missing bundle version record", bad3.stderr)
+
+        # 4. Empty SHA256SUMS rejected
+        vers.write_text(orig_vers, encoding="utf-8")
+        sums.write_text("", encoding="utf-8")
+        bad4 = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--require-versions")
+        self.assertNotEqual(bad4.returncode, 0)
+        self.assertIn("empty or malformed SHA256SUMS", bad4.stderr)
+
+        # 5. SHA256SUMS omits VERSIONS -> rejected
+        write_sha256sums(src, [b_lib, b_app])
+        bad5 = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--require-versions")
+        self.assertNotEqual(bad5.returncode, 0)
+        self.assertIn("VERSIONS missing from SHA256SUMS", bad5.stderr)
+
+        # 6. Extra untracked .deb alongside VERSIONS (version bypass) -> rejected
+        extra_deb = build_synth_deb(src, "synth-extra", "1.0-1", self.arch)
+        write_sha256sums(src, [vers, b_lib, b_app, extra_deb])
+        bad6 = self.run_helper("verify", "--name", "camera-debs", "--src", str(src), "--require-versions")
+        self.assertNotEqual(bad6.returncode, 0)
+        self.assertIn("untracked .deb", bad6.stderr)
+        extra_deb.unlink()
+        write_sha256sums(src, [vers, b_lib, b_app])
+
+        # 7. Duplicate package .deb in unmanifested bundle without VERSIONS -> rejected
+        dup_dir = self.tmp / "dup-dir"
+        dup_dir.mkdir()
+        build_synth_deb(dup_dir, "synth-dup", "1.0-1", self.arch)
+        build_synth_deb(dup_dir, "synth-dup", "2.0-1", self.arch)
+        bad_dup = self.run_helper("verify", "--name", "dup-debs", "--src", str(dup_dir))
+        self.assertNotEqual(bad_dup.returncode, 0)
+        self.assertIn("duplicate package 'synth-dup'", bad_dup.stderr)
+
+        # 8. Intra-bundle dependency mismatch (older lib deb than app Depends) -> rejected
+        dep_bad = self.tmp / "dep-bad"
+        dep_bad.mkdir()
+        old_lib = build_synth_deb(dep_bad, "synth-vlib", "1.0-1", self.arch)
+        new_app = build_synth_deb(dep_bad, "synth-vapp", "2.0-1+sm8450.1", self.arch, depends="synth-vlib (>= 1.0-1+sm8450.1)")
+        write_unmanifested_versions(
+            dep_bad,
+            [("synth-vlib", "1.0-1", self.arch, old_lib), ("synth-vapp", "2.0-1+sm8450.1", self.arch, new_app)],
+        )
+        bad7 = self.run_helper("verify", "--name", "camera-debs", "--src", str(dep_bad), "--require-versions")
+        self.assertNotEqual(bad7.returncode, 0)
+        self.assertIn("dependency mismatch", bad7.stderr)
+
+        # 9. --check pkg>=ver rejects older bundle
+        bad8 = self.run_helper(
+            "verify", "--name", "camera-debs", "--src", str(src),
+            "--versions", str(vers), "--check", "synth-vapp>=9.9-1",
+        )
+        self.assertNotEqual(bad8.returncode, 0)
+        self.assertIn("does not satisfy", bad8.stderr)
+
+        # 10. Verify build-gt2pro-set.sh stage_deb_bundle enforces --require-versions for camera-debs
+        build_set_text = (REPO_ROOT / "scripts/build-gt2pro-set.sh").read_text(encoding="utf-8")
+        self.assertIn('--require-versions', build_set_text)
+        self.assertIn('stage_deb_bundle "${mnt}" "camera-debs" megapixels imagemagick libimage-exiftool-perl', build_set_text)
 
 
 def copy_into_chroot(src_path: Path, root: Path, copied_libs: set[str]) -> None:
@@ -459,18 +741,11 @@ def copy_tree_writable(src: Path, dst: Path) -> None:
 
 
 class RealBundleIsolatedChrootTests(unittest.TestCase):
-    """End-to-end isolated chroot test against populated out/{ui,modem,gps}-debs."""
+    """End-to-end isolated chroot tests against populated out/*-debs."""
 
-    def test_real_bundles_in_unshare_chroot(self) -> None:
-        for bname in ("ui-debs", "modem-debs", "gps-debs"):
-            bdir = REPO_ROOT / "out" / bname
-            if not bdir.is_dir() or not list(bdir.glob("*.deb")):
-                self.skipTest(f"{bdir} not populated")
-        if not unshare_available():
-            self.skipTest("unshare -Ur unavailable")
-
-        # Reconstruct pre-2026-12-10 base package stanzas from /var/lib/dpkg/status
-        # (only metadata, zero secrets/configs/user data).
+    def _collect_reconstructed_base_stanzas(
+        self, include_live_pkgs: tuple[str, ...] = ()
+    ) -> list[str]:
         dpkg_log = Path("/var/log/dpkg.log")
         status_path = Path("/var/lib/dpkg/status")
         if not dpkg_log.is_file() or not status_path.is_file():
@@ -482,6 +757,7 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
             if len(parts) >= 4 and parts[2] == "install":
                 post_base.add(parts[3].split(":")[0])
 
+        want_live = set(include_live_pkgs)
         base_stanzas = []
         for stanza in status_path.read_text(encoding="utf-8", errors="ignore").strip().split("\n\n"):
             pkg = st = None
@@ -490,109 +766,123 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
                     pkg = l.split(": ", 1)[1].strip()
                 elif l.startswith("Status: "):
                     st = l.split(": ", 1)[1].strip()
-            if pkg and st == "install ok installed" and pkg not in post_base:
+            if pkg and st == "install ok installed" and (pkg not in post_base or pkg in want_live):
                 base_stanzas.append(stanza)
+        return base_stanzas
+
+    def _prepare_chroot_skeleton(self, td_path: Path, base_stanzas: list[str]) -> Path:
+        root = td_path / "root"
+        for sub in (
+            "usr/bin",
+            "usr/sbin",
+            "usr/lib",
+            "usr/local/bin",
+            "usr/local/sbin",
+            "usr/local/lib",
+            "usr/local/share",
+            "etc/default",
+            "etc/alternatives",
+            "etc/systemd/system/multi-user.target.wants",
+            "etc/systemd/system/sockets.target.wants",
+            "etc/udev/rules.d",
+            "etc/ssh/sshd_config.d",
+            "var/lib/dpkg/info",
+            "var/lib/dpkg/updates",
+            "var/lib/dpkg/triggers",
+            "var/lib/dpkg/alternatives",
+            "var/lib/systemd/deb-systemd-helper-enabled",
+            "var/log",
+            "run",
+            "tmp",
+            "dev",
+            "opt",
+            "root",
+            "home/user",
+        ):
+            d = root / sub
+            d.mkdir(parents=True, exist_ok=True)
+            chmod_tree_0755(d, td_path)
+
+        copied_libs: set[str] = set()
+        runtime_bins = [
+            "/bin/sh", "/bin/dash", "/bin/bash",
+            "/usr/bin/env", "/usr/bin/dpkg", "/usr/bin/dpkg-deb",
+            "/usr/bin/dpkg-query", "/usr/bin/dpkg-divert", "/usr/bin/dpkg-split",
+            "/usr/bin/dpkg-statoverride", "/usr/bin/dpkg-realpath",
+            "/usr/bin/dpkg-maintscript-helper", "/usr/bin/update-alternatives",
+            "/usr/bin/deb-systemd-helper", "/usr/bin/deb-systemd-invoke",
+            "/usr/bin/perl", "/usr/bin/awk", "/usr/bin/mawk",
+            "/usr/bin/sed", "/usr/bin/grep", "/usr/bin/install",
+            "/usr/bin/mkdir", "/usr/bin/rm", "/usr/bin/mv", "/usr/bin/cp",
+            "/usr/bin/ln", "/usr/bin/chmod", "/usr/bin/chown",
+            "/usr/bin/cat", "/usr/bin/printf", "/usr/bin/tar",
+            "/usr/bin/gzip", "/usr/bin/xz", "/usr/bin/zstd",
+            "/usr/bin/sha256sum", "/usr/bin/mktemp", "/usr/bin/find",
+            "/usr/bin/basename", "/usr/bin/dirname", "/usr/bin/realpath",
+            "/usr/bin/tr", "/usr/bin/sort", "/usr/bin/touch",
+            "/usr/bin/sleep", "/usr/bin/getent", "/usr/bin/id",
+            "/usr/bin/stat", "/usr/bin/readlink", "/usr/bin/true",
+            "/usr/bin/false", "/usr/bin/cut", "/usr/bin/head",
+            "/usr/bin/tail", "/usr/bin/wc", "/usr/bin/test",
+            "/usr/bin/diff", "/usr/bin/cmp", "/usr/bin/xargs",
+            "/usr/bin/expr", "/usr/bin/uname", "/usr/bin/which",
+            "/usr/bin/dpkg-trigger", "/usr/bin/run-parts",
+            "/usr/sbin/ldconfig", "/usr/sbin/start-stop-daemon",
+            "/usr/sbin/useradd", "/usr/sbin/groupadd", "/usr/sbin/usermod",
+            "/usr/sbin/update-rc.d", "/usr/sbin/aa-enabled",
+        ]
+        for bp in runtime_bins:
+            copy_into_chroot(Path(bp), root, copied_libs)
+
+        for tree in (
+            "/usr/lib/aarch64-linux-gnu/perl-base",
+            "/usr/share/perl5",
+            "/usr/share/dpkg",
+            "/usr/share/adduser",
+        ):
+            p = Path(tree)
+            copy_tree_writable(p, root / p.relative_to("/"))
+
+        (root / "etc/passwd").write_text(
+            "root:x:0:0:root:/root:/bin/sh\n"
+            "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
+            "gpsd:*:100:20:GPSD system user:/run/gpsd:/bin/false\n"
+            "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+            encoding="utf-8",
+        )
+        (root / "etc/shadow").write_text(
+            "root:*:19000:0:99999:7:::\n"
+            "daemon:*:19000:0:99999:7:::\n"
+            "gpsd:!:19000::::::\n"
+            "nobody:*:19000:0:99999:7:::\n",
+            encoding="utf-8",
+        )
+        (root / "etc/group").write_text(
+            "root:x:0:\n"
+            "daemon:x:1:\n"
+            "dialout:x:20:\n"
+            "nogroup:x:65534:\n",
+            encoding="utf-8",
+        )
+        (root / "var/lib/dpkg/status").write_text(
+            "\n\n".join(base_stanzas) + "\n", encoding="utf-8"
+        )
+        return root
+
+    def test_real_bundles_in_unshare_chroot(self) -> None:
+        for bname in ("ui-debs", "modem-debs", "gps-debs"):
+            bdir = REPO_ROOT / "out" / bname
+            if not bdir.is_dir() or not list(bdir.glob("*.deb")):
+                self.skipTest(f"{bdir} not populated")
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        base_stanzas = self._collect_reconstructed_base_stanzas()
 
         with tempfile.TemporaryDirectory(prefix="gt2pro-chroot-", dir="/tmp") as td:
             td_path = Path(td)
             td_path.chmod(0o755)
-            root = td_path / "root"
-            for sub in (
-                "usr/bin",
-                "usr/sbin",
-                "usr/lib",
-                "usr/local/bin",
-                "usr/local/sbin",
-                "usr/local/lib",
-                "usr/local/share",
-                "etc/default",
-                "etc/alternatives",
-                "etc/systemd/system/multi-user.target.wants",
-                "etc/systemd/system/sockets.target.wants",
-                "etc/udev/rules.d",
-                "etc/ssh/sshd_config.d",
-                "var/lib/dpkg/info",
-                "var/lib/dpkg/updates",
-                "var/lib/dpkg/triggers",
-                "var/lib/dpkg/alternatives",
-                "var/lib/systemd/deb-systemd-helper-enabled",
-                "var/log",
-                "run",
-                "tmp",
-                "dev",
-                "opt",
-                "root",
-                "home/user",
-            ):
-                d = root / sub
-                d.mkdir(parents=True, exist_ok=True)
-                chmod_tree_0755(d, td_path)
-
-            copied_libs: set[str] = set()
-            runtime_bins = [
-                "/bin/sh", "/bin/dash", "/bin/bash",
-                "/usr/bin/env", "/usr/bin/dpkg", "/usr/bin/dpkg-deb",
-                "/usr/bin/dpkg-query", "/usr/bin/dpkg-divert", "/usr/bin/dpkg-split",
-                "/usr/bin/dpkg-statoverride", "/usr/bin/dpkg-realpath",
-                "/usr/bin/dpkg-maintscript-helper", "/usr/bin/update-alternatives",
-                "/usr/bin/deb-systemd-helper", "/usr/bin/deb-systemd-invoke",
-                "/usr/bin/perl", "/usr/bin/awk", "/usr/bin/mawk",
-                "/usr/bin/sed", "/usr/bin/grep", "/usr/bin/install",
-                "/usr/bin/mkdir", "/usr/bin/rm", "/usr/bin/mv", "/usr/bin/cp",
-                "/usr/bin/ln", "/usr/bin/chmod", "/usr/bin/chown",
-                "/usr/bin/cat", "/usr/bin/printf", "/usr/bin/tar",
-                "/usr/bin/gzip", "/usr/bin/xz", "/usr/bin/zstd",
-                "/usr/bin/sha256sum", "/usr/bin/mktemp", "/usr/bin/find",
-                "/usr/bin/basename", "/usr/bin/dirname", "/usr/bin/realpath",
-                "/usr/bin/tr", "/usr/bin/sort", "/usr/bin/touch",
-                "/usr/bin/sleep", "/usr/bin/getent", "/usr/bin/id",
-                "/usr/bin/stat", "/usr/bin/readlink", "/usr/bin/true",
-                "/usr/bin/false", "/usr/bin/cut", "/usr/bin/head",
-                "/usr/bin/tail", "/usr/bin/wc", "/usr/bin/test",
-                "/usr/bin/diff", "/usr/bin/cmp", "/usr/bin/xargs",
-                "/usr/bin/expr", "/usr/bin/uname", "/usr/bin/which",
-                "/usr/bin/dpkg-trigger", "/usr/bin/run-parts",
-                "/usr/sbin/ldconfig", "/usr/sbin/start-stop-daemon",
-                "/usr/sbin/useradd", "/usr/sbin/groupadd", "/usr/sbin/usermod",
-                "/usr/sbin/update-rc.d", "/usr/sbin/aa-enabled",
-            ]
-            for bp in runtime_bins:
-                copy_into_chroot(Path(bp), root, copied_libs)
-
-            # Copy minimal perl/dpkg/adduser runtime data needed by Debian maintainer scripts.
-            for tree in (
-                "/usr/lib/aarch64-linux-gnu/perl-base",
-                "/usr/share/perl5",
-                "/usr/share/dpkg",
-                "/usr/share/adduser",
-            ):
-                p = Path(tree)
-                copy_tree_writable(p, root / p.relative_to("/"))
-
-            (root / "etc/passwd").write_text(
-                "root:x:0:0:root:/root:/bin/sh\n"
-                "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
-                "gpsd:*:100:20:GPSD system user:/run/gpsd:/bin/false\n"
-                "nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
-                encoding="utf-8",
-            )
-            (root / "etc/shadow").write_text(
-                "root:*:19000:0:99999:7:::\n"
-                "daemon:*:19000:0:99999:7:::\n"
-                "gpsd:!:19000::::::\n"
-                "nobody:*:19000:0:99999:7:::\n",
-                encoding="utf-8",
-            )
-            (root / "etc/group").write_text(
-                "root:x:0:\n"
-                "daemon:x:1:\n"
-                "dialout:x:20:\n"
-                "nogroup:x:65534:\n",
-                encoding="utf-8",
-            )
-            (root / "var/lib/dpkg/status").write_text(
-                "\n\n".join(base_stanzas) + "\n", encoding="utf-8"
-            )
+            root = self._prepare_chroot_skeleton(td_path, base_stanzas)
             # Custom synthetic /etc/default/gpsd must be preserved by --force-confold
             (root / "etc/default/gpsd").write_text(
                 '# Synthetic custom gpsd config\nDEVICES="/dev/pts/42"\nGPSD_OPTIONS=""\nUSBAUTO="false"\n',
@@ -661,6 +951,81 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
                 self.assertIn(f"{pkg}\t", res.stdout)
                 self.assertIn("install ok installed", res.stdout)
             self.assertIn("SKIP: modem-debs: already installed (idempotent)", res.stdout)
+
+    def test_camera_debs_stock_installed_in_unshare_chroot(self) -> None:
+        cam_dir = REPO_ROOT / "out/camera-debs"
+        if not cam_dir.is_dir() or not list(cam_dir.glob("*.deb")) or not (cam_dir / "VERSIONS").is_file():
+            self.skipTest(f"{cam_dir} or VERSIONS not populated")
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        stock_cam_pkgs = (
+            "megapixels", "libdng1", "libmegapixels1", "imagemagick", "libimage-exiftool-perl"
+        )
+        base_stanzas = self._collect_reconstructed_base_stanzas(include_live_pkgs=stock_cam_pkgs)
+
+        with tempfile.TemporaryDirectory(prefix="gt2pro-cam-chroot-", dir="/tmp") as td:
+            td_path = Path(td)
+            td_path.chmod(0o755)
+            root = self._prepare_chroot_skeleton(td_path, base_stanzas)
+
+            inner = textwrap.dedent(f"""\
+                set -eu
+                export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
+                TD="{td_path}"
+                ln -s usr/bin "$TD/root/bin"
+                ln -s usr/sbin "$TD/root/sbin"
+                ln -s usr/lib "$TD/root/lib"
+                touch "$TD/root/dev/null" "$TD/root/dev/urandom"
+                mount --bind /dev/null "$TD/root/dev/null"
+                mount --bind /dev/urandom "$TD/root/dev/urandom"
+                cleanup() {{
+                    umount "$TD/root/dev/null" 2>/dev/null || true
+                    umount "$TD/root/dev/urandom" 2>/dev/null || true
+                }}
+                trap cleanup EXIT
+                chroot "$TD/root" /sbin/ldconfig
+
+                "{ROOTFS_SYNC}" --root "$TD/root" --src "{REPO_ROOT / 'Documentation/realme-gt2pro'}"
+
+                # Pre-install check against stock-installed camera stanzas must require install (stage + early-setup)
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name camera-debs \
+                    --src "{cam_dir}" --dry-run --require-versions \
+                    --check megapixels --check imagemagick --check libimage-exiftool-perl
+
+                # Stage and install in isolated chroot
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name camera-debs \
+                    --src "{cam_dir}" --require-versions \
+                    --check megapixels --check imagemagick --check libimage-exiftool-perl \
+                    --log "$TD/camera.log"
+
+                [ -f "$TD/root/opt/camera-debs/VERSIONS" ]
+                [ -f "$TD/root/opt/camera-debs/SHA256SUMS" ]
+
+                # Verify exact patched versions and clean dpkg -V
+                chroot "$TD/root" dpkg -V megapixels libdng1 libmegapixels1 imagemagick libimage-exiftool-perl
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Status}}\\n' \
+                    libdng1 libmegapixels1 megapixels imagemagick libimage-exiftool-perl
+
+                # Only AFTER install do stage and first-boot gt2pro-early-setup skip idempotently
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name camera-debs \
+                    --src "{cam_dir}" --require-versions \
+                    --check megapixels --check imagemagick --check libimage-exiftool-perl
+                chroot "$TD/root" env TMPDIR=/tmp /usr/local/sbin/gt2pro-early-setup
+                grep -Fq 'SKIP: camera-debs: already installed (idempotent)' "$TD/root/run/camera-debs-dpkg.log"
+            """)
+
+            res = subprocess.run(
+                ["unshare", "-Ur", "-m", "sh", "-c", inner],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("DRY-RUN: camera-debs: install required", res.stdout)
+            self.assertIn("OK: camera-debs: installed and verified (31 debs)", res.stdout)
+            self.assertIn("libdng1\t0.2.2-1+sm8450.2\tinstall ok installed", res.stdout)
+            self.assertIn("libmegapixels1\t0.2.3-1+sm8450.1\tinstall ok installed", res.stdout)
+            self.assertIn("megapixels\t2.1.0-1+sm8450.3\tinstall ok installed", res.stdout)
+            self.assertIn("SKIP: camera-debs: already installed (idempotent)", res.stdout)
 
 
 if __name__ == "__main__":
