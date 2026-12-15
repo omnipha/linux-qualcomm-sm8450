@@ -1,0 +1,1019 @@
+From a2a4ac3b3c033141e81c3cccae141fe2988c8631 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 15:28:44 +0000
+Subject: [PATCH] hexagonrpcd: add scoped frename/fremove and service
+ ReadWritePaths draft
+
+Implement scoped SLPI registry frename ([33]) and fremove ([24]) confined to <fw_dir>/sensors/registry/ with O_NOFOLLOW/AT_SYMLINK_NOFOLLOW, traversal and symlink refusal, extended (>30) method ID dispatch with non-fatal AEE_EUNSUPPORTED/AEE_EBADPARM handling in listener.c, and a ReadWritePaths=-/var/lib/droid-juicer/sensors/sensors/registry hardening draft in debian/hexagonrpcd.service (not installed live).
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ debian/hexagonrpcd.service          |   1 +
+ hexagonrpcd/apps_std.c              |  78 +++++-
+ hexagonrpcd/hexagonfs.c             | 162 ++++++++++-
+ hexagonrpcd/hexagonfs.h             |   7 +
+ hexagonrpcd/hexagonfs_mapped.c      |  46 +++
+ hexagonrpcd/hexagonfs_virt_dir.c    |  47 ++++
+ hexagonrpcd/interfaces/apps_std.def |   2 +
+ hexagonrpcd/listener.c              |  18 ++
+ tests/test_apps_std.c               | 416 +++++++++++++++++++++++++++-
+ 9 files changed, 765 insertions(+), 12 deletions(-)
+
+diff --git a/debian/hexagonrpcd.service b/debian/hexagonrpcd.service
+index 66ba8ff..24af7d1 100644
+--- a/debian/hexagonrpcd.service
++++ b/debian/hexagonrpcd.service
+@@ -18,6 +18,7 @@ DeviceAllow=/dev/fastrpc-adsp-secure
+ DeviceAllow=/dev/fastrpc-sdsp-secure
+ DeviceAllow=/dev/fastrpc-cdsp-secure
+ ProtectSystem=strict
++ReadWritePaths=-/var/lib/droid-juicer/sensors/sensors/registry
+ ProtectHome=read-only
+ ProtectControlGroups=yes
+ ProtectKernelModules=yes
+diff --git a/hexagonrpcd/apps_std.c b/hexagonrpcd/apps_std.c
+index 2a5c1e3..b7cd208 100644
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -446,6 +446,72 @@ static uint32_t apps_std_mkdir(void *data,
+ 	return 0;
+ }
+ 
++static uint32_t apps_std_fremove(void *data,
++				 const struct fastrpc_io_buffer *inbufs,
++				 struct fastrpc_io_buffer *outbufs)
++{
++	struct apps_std_ctx *ctx = data;
++	const char *name = inbufs[1].p;
++	int ret;
++
++	(void) outbufs;
++
++	if (!is_cstr_buf(&inbufs[1]))
++		return AEE_EBADPARM;
++
++	ret = hexagonfs_unlinkat(ctx->fds, ctx->rootfd, ctx->adsp_library_dirfd, name);
++	if (ret < 0) {
++		if (ret == -EROFS) {
++			fprintf(stderr, "Tried to remove %s on read-only path\n",
++					name);
++			return AEE_EUNSUPPORTED;
++		}
++		fprintf(stderr, "Could not remove %s: %s\n",
++				name, strerror(-ret));
++		return AEE_EFAILED;
++	}
++
++#ifdef HEXAGONRPC_VERBOSE
++	printf("fremove(%s)\n", name);
++#endif
++
++	return 0;
++}
++
++static uint32_t apps_std_frename(void *data,
++				 const struct fastrpc_io_buffer *inbufs,
++				 struct fastrpc_io_buffer *outbufs)
++{
++	struct apps_std_ctx *ctx = data;
++	const char *oldname = inbufs[1].p;
++	const char *newname = inbufs[2].p;
++	int ret;
++
++	(void) outbufs;
++
++	if (!is_cstr_buf(&inbufs[1]) || !is_cstr_buf(&inbufs[2]))
++		return AEE_EBADPARM;
++
++	ret = hexagonfs_renameat(ctx->fds, ctx->rootfd, ctx->adsp_library_dirfd,
++				 oldname, newname);
++	if (ret < 0) {
++		if (ret == -EROFS) {
++			fprintf(stderr, "Tried to rename %s -> %s on read-only path\n",
++					oldname, newname);
++			return AEE_EUNSUPPORTED;
++		}
++		fprintf(stderr, "Could not rename %s -> %s: %s\n",
++				oldname, newname, strerror(-ret));
++		return AEE_EFAILED;
++	}
++
++#ifdef HEXAGONRPC_VERBOSE
++	printf("frename(%s, %s)\n", oldname, newname);
++#endif
++
++	return 0;
++}
++
+ static uint32_t apps_std_stat(void *data,
+ 			      const struct fastrpc_io_buffer *inbufs,
+ 			      struct fastrpc_io_buffer *outbufs)
+@@ -636,7 +702,10 @@ static const struct fastrpc_function_impl apps_std_procs[] = {
+ 	{ .def = NULL, .impl = NULL, },
+ 	{ .def = NULL, .impl = NULL, },
+ 	{ .def = NULL, .impl = NULL, },
+-	{ .def = NULL, .impl = NULL, },
++	{
++		.def = &apps_std_fremove_def,
++		.impl = apps_std_fremove,
++	},
+ 	{ .def = NULL, .impl = NULL, },
+ 	{
+ 		.def = &apps_std_opendir_def,
+@@ -659,10 +728,15 @@ static const struct fastrpc_function_impl apps_std_procs[] = {
+ 		.def = &apps_std_stat_def,
+ 		.impl = apps_std_stat,
+ 	},
++	{ .def = NULL, .impl = NULL, },
++	{
++		.def = &apps_std_frename_def,
++		.impl = apps_std_frename,
++	},
+ };
+ 
+ const struct fastrpc_interface apps_std_interface = {
+ 	.name = "apps_std",
+-	.n_procs = 32,
++	.n_procs = sizeof(apps_std_procs) / sizeof(apps_std_procs[0]),
+ 	.procs = apps_std_procs,
+ };
+diff --git a/hexagonrpcd/hexagonfs.c b/hexagonrpcd/hexagonfs.c
+index 2eb6956..f282da6 100644
+--- a/hexagonrpcd/hexagonfs.c
++++ b/hexagonrpcd/hexagonfs.c
+@@ -26,7 +26,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/stat.h>
+ #include <sys/types.h>
++#include <unistd.h>
+ 
+ #include "hexagonfs.h"
+ 
+@@ -262,28 +264,38 @@ int hexagonfs_openat(struct hexagonfs_fd **fds, int rootfd, int dirfd, const cha
+ 					 O_RDONLY, 0, false, false);
+ }
+ 
+-int hexagonfs_mkdirat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+-		      const char *name, mode_t mode)
++static int split_parent_and_leaf(const char *name,
++				 bool allow_trailing_slash,
++				 char **copy_out,
++				 const char **parent_out,
++				 const char **leaf_out)
+ {
+ 	char *copy, *slash;
+ 	const char *parent_path, *leaf;
+ 	size_t len;
+-	int parent_fd, ret;
+ 
+ 	if (name == NULL)
+ 		return -EINVAL;
+ 
++	len = strlen(name);
++	if (len == 0)
++		return allow_trailing_slash ? -EEXIST : -ENOENT;
++
++	if (!allow_trailing_slash && name[len - 1] == '/')
++		return -EISDIR;
++
+ 	copy = strdup(name);
+ 	if (copy == NULL)
+ 		return -ENOMEM;
+ 
+-	len = strlen(copy);
+-	while (len > 1 && copy[len - 1] == '/')
+-		copy[--len] = '\0';
++	if (allow_trailing_slash) {
++		while (len > 1 && copy[len - 1] == '/')
++			copy[--len] = '\0';
+ 
+-	if (len == 0 || !strcmp(copy, "/")) {
+-		free(copy);
+-		return -EEXIST;
++		if (len == 0 || !strcmp(copy, "/")) {
++			free(copy);
++			return -EEXIST;
++		}
+ 	}
+ 
+ 	slash = strrchr(copy, '/');
+@@ -304,6 +316,23 @@ int hexagonfs_mkdirat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ 		return -EINVAL;
+ 	}
+ 
++	*copy_out = copy;
++	*parent_out = parent_path;
++	*leaf_out = leaf;
++	return 0;
++}
++
++int hexagonfs_mkdirat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
++		      const char *name, mode_t mode)
++{
++	char *copy = NULL;
++	const char *parent_path, *leaf;
++	int parent_fd, ret;
++
++	ret = split_parent_and_leaf(name, true, &copy, &parent_path, &leaf);
++	if (ret < 0)
++		return ret;
++
+ 	parent_fd = hexagonfs_openat_internal(fds, rootfd, dirfd, parent_path,
+ 					      O_RDONLY, 0, true, true);
+ 	if (parent_fd < 0) {
+@@ -322,6 +351,121 @@ int hexagonfs_mkdirat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ 	return ret;
+ }
+ 
++int hexagonfs_unlinkat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
++		       const char *name)
++{
++	char *copy = NULL;
++	const char *parent_path, *leaf;
++	int parent_fd, ret;
++
++	ret = split_parent_and_leaf(name, false, &copy, &parent_path, &leaf);
++	if (ret < 0)
++		return ret;
++
++	parent_fd = hexagonfs_openat_internal(fds, rootfd, dirfd, parent_path,
++					      O_RDONLY, 0, true, true);
++	if (parent_fd < 0) {
++		free(copy);
++		return parent_fd;
++	}
++
++	if (fds[parent_fd]->ops->unlinkat == NULL)
++		ret = -EROFS;
++	else
++		ret = fds[parent_fd]->ops->unlinkat(fds[parent_fd], leaf);
++
++	hexagonfs_close(fds, parent_fd);
++	free(copy);
++
++	return ret;
++}
++
++int hexagonfs_renameat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
++		       const char *oldname, const char *newname)
++{
++	char *old_copy = NULL, *new_copy = NULL;
++	const char *old_parent_path, *old_leaf;
++	const char *new_parent_path, *new_leaf;
++	int old_parent_fd = -1, new_parent_fd = -1;
++	int old_phys, new_phys, ret;
++	struct stat old_st, new_st;
++
++	ret = split_parent_and_leaf(oldname, false, &old_copy, &old_parent_path, &old_leaf);
++	if (ret < 0)
++		return ret;
++
++	ret = split_parent_and_leaf(newname, false, &new_copy, &new_parent_path, &new_leaf);
++	if (ret < 0) {
++		free(old_copy);
++		return ret;
++	}
++
++	old_parent_fd = hexagonfs_openat_internal(fds, rootfd, dirfd, old_parent_path,
++						  O_RDONLY, 0, true, true);
++	if (old_parent_fd < 0) {
++		ret = old_parent_fd;
++		goto out;
++	}
++
++	new_parent_fd = hexagonfs_openat_internal(fds, rootfd, dirfd, new_parent_path,
++						  O_RDONLY, 0, true, true);
++	if (new_parent_fd < 0) {
++		ret = new_parent_fd;
++		goto out;
++	}
++
++	if (fds[old_parent_fd]->ops->get_rw_dirfd == NULL
++	 || fds[new_parent_fd]->ops->get_rw_dirfd == NULL) {
++		ret = -EROFS;
++		goto out;
++	}
++
++	old_phys = fds[old_parent_fd]->ops->get_rw_dirfd(fds[old_parent_fd], old_leaf);
++	if (old_phys < 0) {
++		ret = old_phys;
++		goto out;
++	}
++
++	new_phys = fds[new_parent_fd]->ops->get_rw_dirfd(fds[new_parent_fd], new_leaf);
++	if (new_phys < 0) {
++		ret = new_phys;
++		goto out;
++	}
++
++	if (fstatat(old_phys, old_leaf, &old_st, AT_SYMLINK_NOFOLLOW) == -1) {
++		ret = -errno;
++		goto out;
++	}
++	if (S_ISLNK(old_st.st_mode)) {
++		ret = -ELOOP;
++		goto out;
++	}
++
++	if (fstatat(new_phys, new_leaf, &new_st, AT_SYMLINK_NOFOLLOW) == 0) {
++		if (S_ISLNK(new_st.st_mode)) {
++			ret = -ELOOP;
++			goto out;
++		}
++	} else if (errno != ENOENT) {
++		ret = -errno;
++		goto out;
++	}
++
++	if (renameat(old_phys, old_leaf, new_phys, new_leaf) == -1)
++		ret = -errno;
++	else
++		ret = 0;
++
++out:
++	if (new_parent_fd >= 0)
++		hexagonfs_close(fds, new_parent_fd);
++	if (old_parent_fd >= 0)
++		hexagonfs_close(fds, old_parent_fd);
++	free(new_copy);
++	free(old_copy);
++	return ret;
++}
++
+ int hexagonfs_close(struct hexagonfs_fd **fds, int fileno)
+ {
+ 	struct hexagonfs_fd *fd;
+diff --git a/hexagonrpcd/hexagonfs.h b/hexagonrpcd/hexagonfs.h
+index 639a5ea..b0b3308 100644
+--- a/hexagonrpcd/hexagonfs.h
++++ b/hexagonrpcd/hexagonfs.h
+@@ -49,6 +49,8 @@ struct hexagonfs_file_ops {
+ 	ssize_t (*read)(struct hexagonfs_fd *fd, size_t size, void *ptr);
+ 	ssize_t (*write)(struct hexagonfs_fd *fd, size_t size, const void *ptr);
+ 	int (*mkdirat)(struct hexagonfs_fd *dir, const char *segment, mode_t mode);
++	int (*unlinkat)(struct hexagonfs_fd *dir, const char *segment);
++	int (*get_rw_dirfd)(struct hexagonfs_fd *dir, const char *segment);
+ 	int (*flush)(struct hexagonfs_fd *fd);
+ 	int (*stat)(struct hexagonfs_fd *fd, struct stat *stats);
+ 	int (*seek)(struct hexagonfs_fd *fd, off_t off, int whence);
+@@ -96,6 +98,7 @@ int hexagonfs_mapped_rw_openat_fd(int dir_fd,
+ 				  bool nofollow,
+ 				  struct hexagonfs_fd *up,
+ 				  struct hexagonfs_fd **out);
++int hexagonfs_mapped_rw_unlinkat_fd(int dir_fd, const char *segment);
+ 
+ int hexagonfs_open_root(struct hexagonfs_fd **fds, struct hexagonfs_dirent *root);
+ int hexagonfs_openat(struct hexagonfs_fd **fds, int rootfd, int dirfd, const char *name);
+@@ -103,6 +106,10 @@ int hexagonfs_openat_flags(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ 			   const char *name, int flags, mode_t mode);
+ int hexagonfs_mkdirat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
+ 		      const char *name, mode_t mode);
++int hexagonfs_unlinkat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
++		       const char *name);
++int hexagonfs_renameat(struct hexagonfs_fd **fds, int rootfd, int dirfd,
++		       const char *oldname, const char *newname);
+ int hexagonfs_close(struct hexagonfs_fd **fds, int fileno);
+ 
+ int hexagonfs_fstat(struct hexagonfs_fd **fds, int fileno, struct stat *stats);
+diff --git a/hexagonrpcd/hexagonfs_mapped.c b/hexagonrpcd/hexagonfs_mapped.c
+index b2c18e1..92a2637 100644
+--- a/hexagonrpcd/hexagonfs_mapped.c
++++ b/hexagonrpcd/hexagonfs_mapped.c
+@@ -501,6 +501,50 @@ static int mapped_rw_mkdirat(struct hexagonfs_fd *dir, const char *segment, mode
+ 	return 0;
+ }
+ 
++int hexagonfs_mapped_rw_unlinkat_fd(int dir_fd, const char *segment)
++{
++	struct stat st;
++
++	if (fstatat(dir_fd, segment, &st, AT_SYMLINK_NOFOLLOW) == -1)
++		return -errno;
++
++	if (S_ISLNK(st.st_mode))
++		return -ELOOP;
++	if (S_ISDIR(st.st_mode))
++		return -EISDIR;
++
++	if (unlinkat(dir_fd, segment, 0) == -1)
++		return -errno;
++
++	return 0;
++}
++
++static int mapped_rw_unlinkat(struct hexagonfs_fd *dir, const char *segment)
++{
++	struct mapped_ctx *dir_ctx = dir->data;
++
++	if (dir_ctx->dir != NULL)
++		return -ENOTDIR;
++	if (dir_ctx->fd < 0)
++		return -EBADF;
++
++	return hexagonfs_mapped_rw_unlinkat_fd(dir_ctx->fd, segment);
++}
++
++static int mapped_rw_get_rw_dirfd(struct hexagonfs_fd *dir, const char *segment)
++{
++	struct mapped_ctx *dir_ctx = dir->data;
++
++	(void) segment;
++
++	if (dir_ctx->dir != NULL)
++		return -ENOTDIR;
++	if (dir_ctx->fd < 0)
++		return -EBADF;
++
++	return dir_ctx->fd;
++}
++
+ static int mapped_rw_flush(struct hexagonfs_fd *fd)
+ {
+ 	struct mapped_ctx *ctx = fd->data;
+@@ -536,6 +580,8 @@ struct hexagonfs_file_ops hexagonfs_mapped_rw_ops = {
+ 	.read = mapped_rw_read,
+ 	.write = mapped_rw_write,
+ 	.mkdirat = mapped_rw_mkdirat,
++	.unlinkat = mapped_rw_unlinkat,
++	.get_rw_dirfd = mapped_rw_get_rw_dirfd,
+ 	.flush = mapped_rw_flush,
+ 	.readdir = mapped_readdir,
+ 	.seek = mapped_seek,
+diff --git a/hexagonrpcd/hexagonfs_virt_dir.c b/hexagonrpcd/hexagonfs_virt_dir.c
+index 6d6906a..edd5fe1 100644
+--- a/hexagonrpcd/hexagonfs_virt_dir.c
++++ b/hexagonrpcd/hexagonfs_virt_dir.c
+@@ -262,6 +262,51 @@ static int virt_rw_dir_mkdirat(struct hexagonfs_fd *dir,
+ 	return 0;
+ }
+ 
++static int virt_rw_dir_check_writable_leaf(struct virt_rw_dir_ctx *ctx,
++					   const char *segment)
++{
++	const struct hexagonfs_dirent *ent;
++
++	ent = walk_dir((const struct hexagonfs_dirent *const *) ctx->dir->entries,
++		       segment);
++	if (ent != NULL) {
++		if (ent->ops == &hexagonfs_virt_dir_ops
++		 || ent->ops == &hexagonfs_virt_rw_dir_ops
++		 || ent->ops == &hexagonfs_mapped_rw_ops)
++			return -EISDIR;
++		return -EROFS;
++	}
++
++	if (ctx->phys_fd < 0)
++		return ctx->phys_err ? ctx->phys_err : -ENOENT;
++
++	return 0;
++}
++
++static int virt_rw_dir_unlinkat(struct hexagonfs_fd *dir, const char *segment)
++{
++	struct virt_rw_dir_ctx *ctx = dir->data;
++	int ret;
++
++	ret = virt_rw_dir_check_writable_leaf(ctx, segment);
++	if (ret < 0)
++		return ret;
++
++	return hexagonfs_mapped_rw_unlinkat_fd(ctx->phys_fd, segment);
++}
++
++static int virt_rw_dir_get_rw_dirfd(struct hexagonfs_fd *dir, const char *segment)
++{
++	struct virt_rw_dir_ctx *ctx = dir->data;
++	int ret;
++
++	ret = virt_rw_dir_check_writable_leaf(ctx, segment);
++	if (ret < 0)
++		return ret;
++
++	return ctx->phys_fd;
++}
++
+ static int virt_rw_dir_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ {
+ 	int ret = virt_dir_stat(fd, stats);
+@@ -277,5 +322,7 @@ struct hexagonfs_file_ops hexagonfs_virt_rw_dir_ops = {
+ 	.openat = virt_rw_dir_openat,
+ 	.openat_flags = virt_rw_dir_openat_flags,
+ 	.mkdirat = virt_rw_dir_mkdirat,
++	.unlinkat = virt_rw_dir_unlinkat,
++	.get_rw_dirfd = virt_rw_dir_get_rw_dirfd,
+ 	.stat = virt_rw_dir_stat,
+ };
+diff --git a/hexagonrpcd/interfaces/apps_std.def b/hexagonrpcd/interfaces/apps_std.def
+index 402044b..f7d8ea4 100644
+--- a/hexagonrpcd/interfaces/apps_std.def
++++ b/hexagonrpcd/interfaces/apps_std.def
+@@ -31,10 +31,12 @@ HEXAGONRPC_DEFINE_REMOTE_METHOD(4, apps_std_fread, 1, 0, 2, 1)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(5, apps_std_fwrite, 1, 1, 2, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(9, apps_std_fseek, 3, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(19, apps_std_fopen_with_env, 0, 4, 1, 0)
++HEXAGONRPC_DEFINE_REMOTE_METHOD(24, apps_std_fremove, 0, 1, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(26, apps_std_opendir, 0, 1, 2, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(27, apps_std_closedir, 2, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(28, apps_std_readdir, 2, 0, 66, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(29, apps_std_mkdir, 1, 1, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(31, apps_std_stat, 1, 1, 24, 0)
++HEXAGONRPC_DEFINE_REMOTE_METHOD(33, apps_std_frename, 1, 2, 0, 0)
+ 
+ #endif /* INTERFACE_APPS_STD_DEF */
+diff --git a/hexagonrpcd/listener.c b/hexagonrpcd/listener.c
+index 2903f3d..0099175 100644
+--- a/hexagonrpcd/listener.c
++++ b/hexagonrpcd/listener.c
+@@ -295,6 +295,24 @@ int listener_invoke_procedure(size_t n_ifaces,
+ 		return 0;
+ 	}
+ 
++	if (method == 31) {
++		if (REMOTE_SCALARS_INBUFS(sc) == 0
++		 || decoded == NULL
++		 || decoded[0].p == NULL
++		 || decoded[0].s < sizeof(uint32_t)) {
++			fprintf(stderr, "Expected extended method ID, but got none\n");
++			*result = AEE_EBADPARM;
++			return 0;
++		}
++		method = *(const uint32_t *) decoded[0].p;
++		if (method < 31) {
++			fprintf(stderr, "Invalid extended method ID: %u (%08x)\n",
++					method, sc);
++			*result = AEE_EBADPARM;
++			return 0;
++		}
++	}
++
+ 	if (method >= ifaces[handle]->n_procs) {
+ 		fprintf(stderr, "Unsupported method: %u (%08x)\n", method, sc);
+ 		*result = AEE_EUNSUPPORTED;
+diff --git a/tests/test_apps_std.c b/tests/test_apps_std.c
+index 0d6bf36..d68fd87 100644
+--- a/tests/test_apps_std.c
++++ b/tests/test_apps_std.c
+@@ -385,6 +385,88 @@ static uint32_t rpc_mkdir(struct fastrpc_interface *iface,
+ 	return rc;
+ }
+ 
++static uint32_t rpc_fremove(struct fastrpc_interface *iface, const char *path)
++{
++	struct fastrpc_io_buffer inbufs[2];
++	uint32_t nums[1] = { (uint32_t) (strlen(path) + 1) };
++	struct fastrpc_io_buffer *ret_bufs = NULL;
++	uint32_t n_out = 0;
++	uint32_t rc = 0;
++	struct fastrpc_interface *ifaces[3] = { NULL, iface, NULL };
++	uint32_t sc = REMOTE_SCALARS_MAKE(24, 2, 0);
++
++	inbufs[0].p = nums;
++	inbufs[0].s = sizeof(nums);
++	inbufs[1].p = (void *) path;
++	inbufs[1].s = nums[0];
++
++	listener_invoke_procedure(3, ifaces, 1, sc, &rc, inbufs, &ret_bufs, &n_out);
++	if (ret_bufs != NULL)
++		iobuf_free(n_out, ret_bufs);
++	return rc;
++}
++
++static uint32_t rpc_frename(struct fastrpc_interface *iface,
++			    const char *oldpath,
++			    const char *newpath)
++{
++	struct fastrpc_io_buffer inbufs[3];
++	uint32_t nums[3] = {
++		33,
++		(uint32_t) (strlen(oldpath) + 1),
++		(uint32_t) (strlen(newpath) + 1),
++	};
++	struct fastrpc_io_buffer *ret_bufs = NULL;
++	uint32_t n_out = 0;
++	uint32_t rc = 0;
++	struct fastrpc_interface *ifaces[3] = { NULL, iface, NULL };
++	uint32_t sc = REMOTE_SCALARS_MAKE(31, 3, 0);
++
++	inbufs[0].p = nums;
++	inbufs[0].s = sizeof(nums);
++	inbufs[1].p = (void *) oldpath;
++	inbufs[1].s = nums[1];
++	inbufs[2].p = (void *) newpath;
++	inbufs[2].s = nums[2];
++
++	listener_invoke_procedure(3, ifaces, 1, sc, &rc, inbufs, &ret_bufs, &n_out);
++	if (ret_bufs != NULL)
++		iobuf_free(n_out, ret_bufs);
++	return rc;
++}
++
++static uint32_t rpc_stat_ext(struct fastrpc_interface *iface,
++			     const char *path,
++			     uint64_t *size_out)
++{
++	struct fastrpc_io_buffer inbufs[2];
++	uint32_t nums[2] = { 31, (uint32_t) (strlen(path) + 1) };
++	struct fastrpc_io_buffer *ret_bufs = NULL;
++	uint32_t n_out = 0;
++	uint32_t rc = 0;
++	struct fastrpc_interface *ifaces[3] = { NULL, iface, NULL };
++	uint32_t sc = REMOTE_SCALARS_MAKE(31, 2, 1);
++
++	inbufs[0].p = nums;
++	inbufs[0].s = sizeof(nums);
++	inbufs[1].p = (void *) path;
++	inbufs[1].s = nums[1];
++
++	if (size_out)
++		*size_out = 0;
++
++	listener_invoke_procedure(3, ifaces, 1, sc, &rc, inbufs, &ret_bufs, &n_out);
++	if (ret_bufs != NULL) {
++		if (rc == 0 && n_out >= 1 && ret_bufs[0].s >= 48 && size_out) {
++			const uint64_t *fields = ret_bufs[0].p;
++			/* tsz(0), dev(1), ino(2), mode+nlink(3), rdev(4), size(5) */
++			*size_out = fields[5];
++		}
++		iobuf_free(n_out, ret_bufs);
++	}
++	return rc;
++}
++
+ static int test_temp_json_roundtrip_and_modes(const struct test_fixture *fx)
+ {
+ 	struct hexagonfs_dirent *root;
+@@ -537,7 +619,7 @@ static int test_protocol_errors_and_wire_codec(const struct test_fixture *fx)
+ 					      &rc, NULL, &returned, &n_out) == 0);
+ 	ASSERT_EQ_U32(rc, AEE_EUNSUPPORTED);
+ 
+-	/* Unsupported NULL slots (fopen[0], freopen[1], rmdir[30], beyond n_procs) */
++	/* Unsupported NULL slots (fopen[0], freopen[1], rmdir[30], extended >31) */
+ 	ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
+ 					      REMOTE_SCALARS_MAKE(0, 3, 1),
+ 					      &rc, NULL, &returned, &n_out) == 0);
+@@ -550,6 +632,51 @@ static int test_protocol_errors_and_wire_codec(const struct test_fixture *fx)
+ 					      REMOTE_SCALARS_MAKE(30, 1, 0),
+ 					      &rc, NULL, &returned, &n_out) == 0);
+ 	ASSERT_EQ_U32(rc, AEE_EUNSUPPORTED);
++	/* Extended (>30) dispatch: missing/short/invalid ext method -> AEE_EBADPARM; NULL/oob -> AEE_EUNSUPPORTED */
++	ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++					      REMOTE_SCALARS_MAKE(31, 0, 0),
++					      &rc, NULL, &returned, &n_out) == 0);
++	ASSERT_EQ_U32(rc, AEE_EBADPARM);
++	{
++		uint8_t short_buf[2] = { 33, 0 };
++		uint32_t low_ext = 24;
++		uint32_t ftrunc_ext[2] = { 32, 0 };
++		uint32_t oob_ext[2] = { 34, 0 };
++		uint32_t high_ext[2] = { 99, 0 };
++		struct fastrpc_io_buffer short_in[1] = { { .s = 2, .p = short_buf } };
++		struct fastrpc_io_buffer low_in[1] = { { .s = 4, .p = &low_ext } };
++		struct fastrpc_io_buffer ftrunc_in[1] = { { .s = 8, .p = ftrunc_ext } };
++		struct fastrpc_io_buffer oob_in[1] = { { .s = 8, .p = oob_ext } };
++		struct fastrpc_io_buffer high_in[1] = { { .s = 8, .p = high_ext } };
++
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 1, 0),
++						      &rc, short_in, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EBADPARM);
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 1, 0),
++						      &rc, low_in, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EBADPARM);
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 1, 0),
++						      &rc, ftrunc_in, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EUNSUPPORTED);
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 1, 0),
++						      &rc, oob_in, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EUNSUPPORTED);
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 1, 0),
++						      &rc, high_in, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EUNSUPPORTED);
++	}
++	{
++		uint64_t st_size = 0;
++		ASSERT_EQ_U32(rpc_stat_ext(iface,
++					   "/mnt/vendor/persist/sensors/registry/registry/../sns_reg_version",
++					   &st_size), AEE_SUCCESS);
++		ASSERT_EQ_U32((uint32_t) st_size, 10);
++	}
+ 
+ 	/* Buffer count mismatch */
+ 	ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
+@@ -620,6 +747,27 @@ static int test_protocol_errors_and_wire_codec(const struct test_fixture *fx)
+ 	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
+ 
+ 	/* Invalid C strings (empty, non-NUL, embedded NUL), unknown env, invalid modes, bad fseek */
++	{
++		uint32_t rem_num[1] = { 4 };
++		uint32_t ren_nums[3] = { 33, 4, 4 };
++		struct fastrpc_io_buffer bad_rem[2] = {
++			{ .s = sizeof(rem_num), .p = rem_num },
++			{ .s = 4, .p = "abcd" },
++		};
++		struct fastrpc_io_buffer bad_ren[3] = {
++			{ .s = sizeof(ren_nums), .p = ren_nums },
++			{ .s = 4, .p = "a\0bc" },
++			{ .s = 4, .p = "def" },
++		};
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(24, 2, 0),
++						      &rc, bad_rem, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EBADPARM);
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 3, 0),
++						      &rc, bad_ren, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_EBADPARM);
++	}
+ 	{
+ 		uint32_t nums[4] = { 18, 1, 5, 2 };
+ 		struct fastrpc_io_buffer bad_s0[5] = {
+@@ -862,6 +1010,270 @@ static int test_confinement_traversal_symlinks_mkdir(const struct test_fixture *
+ 	return 0;
+ }
+ 
++static int test_frename_fremove_and_confinement(const struct test_fixture *fx)
++{
++	struct hexagonfs_dirent *root;
++	struct fastrpc_interface *iface;
++	struct fastrpc_interface *ifaces[3];
++	uint32_t fd = 0, n = 0, eof = 0, rc = 0, n_out = 0;
++	uint32_t open_fds[HEXAGONFS_MAX_FD];
++	int open_count = 0, i;
++	char buf[128], p[512];
++	size_t len = 0;
++	const char *p_temp = "/mnt/vendor/persist/sensors/registry/registry/../temp.json";
++	const char *p_ren1 = "/mnt/vendor/persist/sensors/registry/registry/../temp.renamed.json";
++	const char *p_ren2 = "/mnt/vendor/persist/sensors/registry/registry/temp.sub.json";
++	const char *p_ren3 = "/persist/sensors/registry/temp.final.json";
++	const char *ro_targets[] = {
++		"/vendor/etc/sensors/config/ro.json",
++		"/vendor/etc/sensors/config/new.json",
++		"/vendor/etc/sensors/sns_reg_config",
++		"/vendor/etc/acdbdata/evil.acdb",
++		"/system/vendor/etc/sensors/config/ro.json",
++		"/usr/lib/qcom/adsp/evil.so",
++		"/sys/devices/soc0/soc_id",
++		"/mnt/vendor/persist/sensors/sns_reg.conf",
++		"/mnt/vendor/persist/evil.txt",
++		"/persist/evil.txt",
++		"/evil.txt",
++		"relative_evil.txt",
++		"/mnt/vendor/persist/sensors/registry/registry/../../sns_reg.conf",
++		"/mnt/vendor/persist/sensors/registry/registry/../../../../../../vendor/etc/sensors/config/ro.json",
++		"../../../../mnt/vendor/persist/sensors/sns_reg.conf",
++	};
++	const char *dir_or_bad_targets[] = {
++		"",
++		"/",
++		"/mnt/vendor/persist/sensors/registry/",
++		"/mnt/vendor/persist/sensors/registry/registry",
++		"/mnt/vendor/persist/sensors/registry/registry/",
++		"/mnt/vendor/persist/sensors/registry/.",
++		"/mnt/vendor/persist/sensors/registry/..",
++		"/mnt/vendor/persist/sensors/registry/temp.json/",
++	};
++
++	root = construct_root_dir(fx->fw_a, "sdsp");
++	ASSERT_TRUE(root != NULL);
++	iface = fastrpc_apps_std_init(root);
++	ASSERT_TRUE(iface != NULL);
++	ifaces[0] = NULL;
++	ifaces[1] = iface;
++	ifaces[2] = NULL;
++
++	/* Write temp.json, rename inside registry, across subdir and /persist alias, overwrite & remove */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "w", &fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "{\"ren\":1}\n", 10, &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fflush(iface, fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	/* Wire codec roundtrip for extended frename (slot 33) and fremove (slot 24) */
++	{
++		uint32_t hdr[3] = {
++			33,
++			(uint32_t) (strlen(p_temp) + 1),
++			(uint32_t) (strlen(p_ren1) + 1),
++		};
++		struct fastrpc_io_buffer raw_in[3] = {
++			{ .s = sizeof(hdr), .p = hdr },
++			{ .s = hdr[1], .p = (void *) p_temp },
++			{ .s = hdr[2], .p = (void *) p_ren1 },
++		};
++		size_t wire_len = outbufs_calculate_size(3, raw_in);
++		void *wire_buf = malloc(wire_len);
++		struct fastrpc_decoder_context *dec;
++		struct fastrpc_io_buffer *decoded = NULL, *returned = NULL;
++
++		ASSERT_TRUE(wire_buf != NULL);
++		outbufs_encode(3, raw_in, wire_buf);
++		dec = inbuf_decode_start(REMOTE_SCALARS_MAKE(31, 3, 0));
++		ASSERT_TRUE(dec != NULL);
++		ASSERT_TRUE(inbuf_decode(dec, wire_len, wire_buf) == 0);
++		ASSERT_TRUE(inbuf_decode_is_complete(dec));
++		decoded = inbuf_decode_finish(dec);
++
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(31, 3, 0),
++						      &rc, decoded, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_SUCCESS);
++		ASSERT_TRUE(returned == NULL && n_out == 0);
++		iobuf_free(3, decoded);
++		free(wire_buf);
++	}
++
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "r", &fd), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_ren1, p_ren2), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_frename(iface, p_ren2, p_ren3), AEE_SUCCESS);
++
++	/* Readback after renames */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_ren3, "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(n, 10);
++	ASSERT_TRUE(memcmp(buf, "{\"ren\":1}\n", 10) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	/* Atomic overwrite of existing destination inside registry */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "w", &fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "{\"ren\":2}\n", 10, &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, p_ren3), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_ren3, "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(n, 10);
++	ASSERT_TRUE(memcmp(buf, "{\"ren\":2}\n", 10) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	/* Remove inside registry via wire codec + verify gone */
++	{
++		uint32_t hdr[1] = { (uint32_t) (strlen(p_ren3) + 1) };
++		struct fastrpc_io_buffer raw_in[2] = {
++			{ .s = sizeof(hdr), .p = hdr },
++			{ .s = hdr[0], .p = (void *) p_ren3 },
++		};
++		size_t wire_len = outbufs_calculate_size(2, raw_in);
++		void *wire_buf = malloc(wire_len);
++		struct fastrpc_decoder_context *dec;
++		struct fastrpc_io_buffer *decoded = NULL, *returned = NULL;
++
++		ASSERT_TRUE(wire_buf != NULL);
++		outbufs_encode(2, raw_in, wire_buf);
++		dec = inbuf_decode_start(REMOTE_SCALARS_MAKE(24, 2, 0));
++		ASSERT_TRUE(dec != NULL);
++		ASSERT_TRUE(inbuf_decode(dec, wire_len, wire_buf) == 0);
++		ASSERT_TRUE(inbuf_decode_is_complete(dec));
++		decoded = inbuf_decode_finish(dec);
++
++		ASSERT_TRUE(listener_invoke_procedure(3, ifaces, 1,
++						      REMOTE_SCALARS_MAKE(24, 2, 0),
++						      &rc, decoded, &returned, &n_out) == 0);
++		ASSERT_EQ_U32(rc, AEE_SUCCESS);
++		ASSERT_TRUE(returned == NULL && n_out == 0);
++		iobuf_free(2, decoded);
++		free(wire_buf);
++	}
++	ASSERT_EQ_U32(rpc_fremove(iface, p_ren3), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_ren3, p_temp), AEE_EFAILED);
++
++	/* Re-create temp.json for negative rename/remove escape tests */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "w", &fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "{\"keep\":1}\n", 11, &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	/* Outside-root & traversal refusals */
++	for (size_t k = 0; k < sizeof(ro_targets) / sizeof(ro_targets[0]); k++) {
++		ASSERT_EQ_U32(rpc_fremove(iface, ro_targets[k]), AEE_EUNSUPPORTED);
++		ASSERT_EQ_U32(rpc_frename(iface, p_temp, ro_targets[k]), AEE_EUNSUPPORTED);
++		ASSERT_EQ_U32(rpc_frename(iface, ro_targets[k], p_ren1), AEE_EUNSUPPORTED);
++	}
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/../../../../etc/passwd"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/../../../../etc/passwd"),
++		      AEE_EFAILED);
++
++	/* Mountpoint itself is inside read-only parent -> AEE_EUNSUPPORTED */
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry"), AEE_EUNSUPPORTED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry"), AEE_EUNSUPPORTED);
++	ASSERT_EQ_U32(rpc_frename(iface, "/mnt/vendor/persist/sensors/registry", p_ren1), AEE_EUNSUPPORTED);
++
++	/* Directories, trailing slashes, and virtual registry subdir refused */
++	for (size_t k = 0; k < sizeof(dir_or_bad_targets) / sizeof(dir_or_bad_targets[0]); k++) {
++		ASSERT_EQ_U32(rpc_fremove(iface, dir_or_bad_targets[k]), AEE_EFAILED);
++		ASSERT_EQ_U32(rpc_frename(iface, p_temp, dir_or_bad_targets[k]), AEE_EFAILED);
++		ASSERT_EQ_U32(rpc_frename(iface, dir_or_bad_targets[k], p_ren1), AEE_EFAILED);
++	}
++
++	/* Symlink escapes refused for both remove and rename (old & new) */
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/../escape_file"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_dir/pwn.txt"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/escape_conf"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_file"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_dir/pwn.txt"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/registry/registry/sns_reg_version"),
++		      AEE_EFAILED);
++
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/escape_file"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, "/mnt/vendor/persist/sensors/registry/escape_file", p_ren1),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/escape_dir/pwn.txt"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, "/mnt/vendor/persist/sensors/registry/escape_dir", p_ren1),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_file"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/registry/escape_sub_dir/pwn.txt"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/registry/registry/sns_reg_version"),
++		      AEE_EFAILED);
++
++	/* Missing intermediate .. refused */
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/no_such/../temp.json"),
++		      AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/no_such/../temp2.json"),
++		      AEE_EFAILED);
++
++	/* Verify temp.json, symlinks, outside victim, and read-only files remain untouched */
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "r", &fd), AEE_SUCCESS);
++	memset(buf, 0, sizeof(buf));
++	ASSERT_EQ_U32(rpc_fread(iface, fd, buf, sizeof(buf), &n, &eof), AEE_SUCCESS);
++	ASSERT_TRUE(n == 11 && memcmp(buf, "{\"keep\":1}\n", 11) == 0);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++
++	snprintf(p, sizeof(p), "%s/victim.txt", fx->outside);
++	ASSERT_TRUE(read_host_file(p, buf, sizeof(buf), &len) == 0 && strcmp(buf, "SACRED_OUTSIDE\n") == 0);
++	snprintf(p, sizeof(p), "%s/pwn.txt", fx->outside);
++	ASSERT_TRUE(!file_exists(p));
++	snprintf(p, sizeof(p), "%s/sensors/registry/escape_file", fx->fw_a);
++	ASSERT_TRUE(file_exists(p));
++	snprintf(p, sizeof(p), "%s/sensors/sns_reg.conf", fx->fw_a);
++	ASSERT_TRUE(read_host_file(p, buf, sizeof(buf), &len) == 0 && strcmp(buf, "version=1\n") == 0);
++	snprintf(p, sizeof(p), "%s/sensors/config/ro.json", fx->fw_a);
++	ASSERT_TRUE(read_host_file(p, buf, sizeof(buf), &len) == 0 && strcmp(buf, "{\"ro\":1}\n") == 0);
++
++	/* FD exhaustion recovery for frename (needs 2 temporary fds) and fremove (1 fd) */
++	while (open_count < HEXAGONFS_MAX_FD) {
++		if (rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "r", &open_fds[open_count]) != AEE_SUCCESS)
++			break;
++		open_count++;
++	}
++	ASSERT_TRUE(open_count > 1 && open_count < HEXAGONFS_MAX_FD);
++	ASSERT_EQ_U32(rpc_fremove(iface, p_temp), AEE_EFAILED);
++	ASSERT_EQ_U32(rpc_fclose(iface, open_fds[--open_count]), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, p_ren1), AEE_EFAILED);
++	for (i = 0; i < open_count; i++)
++		ASSERT_EQ_U32(rpc_fclose(iface, open_fds[i]), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, p_ren1), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fremove(iface, p_ren1), AEE_SUCCESS);
++
++	fastrpc_apps_std_deinit(iface);
++
++	/* Layout B flat sns_reg_version cannot be removed or overwritten via frename */
++	root = construct_root_dir(fx->fw_b, "sdsp");
++	ASSERT_TRUE(root != NULL);
++	iface = fastrpc_apps_std_init(root);
++	ASSERT_TRUE(iface != NULL);
++
++	ASSERT_EQ_U32(rpc_fremove(iface, "/mnt/vendor/persist/sensors/registry/sns_reg_version"),
++		      AEE_EUNSUPPORTED);
++	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH", p_temp, "w", &fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "{\"flat\":2}\n", 11, &n, &eof), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
++	ASSERT_EQ_U32(rpc_frename(iface, p_temp, "/mnt/vendor/persist/sensors/registry/sns_reg_version"),
++		      AEE_EUNSUPPORTED);
++	ASSERT_EQ_U32(rpc_frename(iface, "/mnt/vendor/persist/sensors/registry/sns_reg_version", p_ren1),
++		      AEE_EUNSUPPORTED);
++	ASSERT_EQ_U32(rpc_fremove(iface, p_temp), AEE_SUCCESS);
++
++	fastrpc_apps_std_deinit(iface);
++	return 0;
++}
++
+ struct thread_arg {
+ 	const char *fw_dir;
+ 	int tid;
+@@ -1027,6 +1439,8 @@ int main(void)
+ 		goto out;
+ 	if (test_confinement_traversal_symlinks_mkdir(&fx) != 0)
+ 		goto out;
++	if (test_frename_fremove_and_confinement(&fx) != 0)
++		goto out;
+ 	if (test_repeated_interleaved_and_concurrent(&fx) != 0)
+ 		goto out;
+ 
+-- 
+2.53.0
+
