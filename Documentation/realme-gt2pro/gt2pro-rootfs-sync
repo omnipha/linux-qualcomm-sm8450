@@ -38,6 +38,177 @@ done
 ROOT="${ROOT%/}"
 [ -n "${ROOT}" ] || ROOT=""
 
+SENSOR_HEX_REQ="0.4.0-2+sm8450.6"
+SENSOR_IIO_REQ="3.9-1+sm8450.2"
+
+pkg_ver_ge() {
+	pkg="$1"
+	req_ver="$2"
+	command -v dpkg-query >/dev/null 2>&1 || return 1
+	command -v dpkg >/dev/null 2>&1 || return 1
+	if [ -z "${ROOT}" ]; then
+		info="$(dpkg-query -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true)"
+	else
+		[ -r "${ROOT}/var/lib/dpkg/status" ] || return 1
+		info="$(dpkg-query --admindir="${ROOT}/var/lib/dpkg" -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true)"
+	fi
+	st="$(printf '%s' "${info}" | awk -F'\t' 'NR==1{print $1}')"
+	ver="$(printf '%s' "${info}" | awk -F'\t' 'NR==1{print $2}')"
+	[ "${st}" = "install ok installed" ] || return 1
+	[ -n "${ver}" ] || return 1
+	dpkg --compare-versions "${ver}" ge "${req_ver}" 2>/dev/null || return 1
+	return 0
+}
+
+sensors_packages_patched() {
+	pkg_ver_ge "hexagonrpcd" "${SENSOR_HEX_REQ}" || return 1
+	pkg_ver_ge "libhexagonrpc0.4" "${SENSOR_HEX_REQ}" || return 1
+	pkg_ver_ge "iio-sensor-proxy" "${SENSOR_IIO_REQ}" || return 1
+	return 0
+}
+
+file_sha256() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+is_managed_sensor_file() {
+	kind="$1"
+	path="$2"
+	[ -f "${path}" ] && [ ! -L "${path}" ] || return 1
+	sha="$(file_sha256 "${path}")" || return 1
+	case "${kind}" in
+		hexagonrpcd_override)
+			case "${sha}" in
+				b58a6b65c4e0702d8eadd5cfcaa647a5762db78f5c50032e1aedc44be8b18de8) return 0 ;;
+			esac
+			;;
+		iio_ssc_dropin)
+			case "${sha}" in
+				96af0117dd3481c7e61200c61bca6a2061228edc685a28bffb5f43330ef0e5c1|\
+				9d1fb2e2fa0b7ef9719cc0eef0461b6b60f4be333365bd796a0bd2d56911a3cb) return 0 ;;
+			esac
+			;;
+		udev_sensor_rules)
+			case "${sha}" in
+				b85a9e58c82f5da0ac87e3d2de3bc7c1aab4251fb10f8596ad5f2e01d371b80b) return 0 ;;
+			esac
+			;;
+		sensor_preload_c)
+			case "${sha}" in
+				583180f55792f63388d33c1c76275d16dd613ef15c4896c55e935accf9fcb47c|\
+				9838e50f67dc84a643c3a6e919e5d9eeae8efe9a2abd8eba14d7a8acb01ece8f) return 0 ;;
+			esac
+			if [ -n "${SRC:-}" ] && [ -f "${SRC}/gt2pro-sensor-proxy-fix.c" ]; then
+				src_sha="$(file_sha256 "${SRC}/gt2pro-sensor-proxy-fix.c" || true)"
+				[ -n "${src_sha}" ] && [ "${sha}" = "${src_sha}" ] && return 0
+			fi
+			;;
+		sensor_preload_so)
+			case "${sha}" in
+				4d0b37b306ced118e055af6c1e1d999e13576afd4f94800f0f0e066600dc0687) return 0 ;;
+			esac
+			stamp_file="${ROOT}/usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+			if [ -f "${stamp_file}" ] && [ ! -L "${stamp_file}" ]; then
+				stamp_sha="$(awk 'NR==1{print $1; exit}' "${stamp_file}" 2>/dev/null || true)"
+				if [ -n "${stamp_sha}" ] && [ "${sha}" = "${stamp_sha}" ]; then
+					return 0
+				fi
+			fi
+			c_path="${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c"
+			if [ ! -e "${c_path}" ] || is_managed_sensor_file sensor_preload_c "${c_path}"; then
+				if printf '\177ELF' | cmp -s -n 4 - "${path}" 2>/dev/null && \
+				   LC_ALL=C grep -Fqa "wrapped_name_acquired" "${path}" && \
+				   LC_ALL=C grep -Fqa "/run/gt2pro-accel-sim" "${path}" && \
+				   LC_ALL=C grep -Fqa "net.hadess.SensorProxy" "${path}"; then
+					return 0
+				fi
+			fi
+			;;
+	esac
+	return 1
+}
+
+retire_managed_sensor_artifacts() {
+	backup_base="${ROOT}/var/backups/gt2pro-sensor-migration"
+	backup_dir=""
+	retired_systemd_or_udev=0
+
+	for entry in \
+		"sensor_preload_so:usr/local/lib/gt2pro-sensor-proxy-fix.so" \
+		"sensor_preload_c:usr/local/src/gt2pro-sensor-proxy-fix.c" \
+		"hexagonrpcd_override:etc/systemd/system/hexagonrpcd.service.d/override.conf" \
+		"iio_ssc_dropin:etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" \
+		"udev_sensor_rules:etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"; do
+		kind="${entry%%:*}"
+		rel_path="${entry#*:}"
+		full_path="${ROOT}/${rel_path}"
+		if [ ! -e "${full_path}" ] && [ ! -L "${full_path}" ]; then
+			continue
+		fi
+		if ! is_managed_sensor_file "${kind}" "${full_path}"; then
+			echo "INFO: gt2pro-sensor-migration: preserving non-managed ${rel_path}"
+			continue
+		fi
+		if [ -z "${backup_dir}" ]; then
+			stamp="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo snapshot)"
+			cand="${backup_base}/${stamp}-$$"
+			idx=0
+			while [ -e "${cand}" ]; do
+				idx=$((idx + 1))
+				cand="${backup_base}/${stamp}-$$-${idx}"
+			done
+			install -d -m 0700 "${backup_base}" "${cand}"
+			backup_dir="${cand}"
+		fi
+		bkp_file="${backup_dir}/${rel_path}"
+		install -d -m 0700 "$(dirname "${bkp_file}")"
+		cp -p "${full_path}" "${bkp_file}"
+		if ! cmp -s "${full_path}" "${bkp_file}"; then
+			echo "ERROR: gt2pro-sensor-migration: backup verification failed for ${rel_path}" >&2
+			return 1
+		fi
+		sha="$(file_sha256 "${bkp_file}")"
+		printf '%s  %s\n' "${sha}" "${rel_path}" >> "${backup_dir}/SHA256SUMS"
+		chmod 0600 "${backup_dir}/SHA256SUMS"
+		rm -f "${full_path}"
+		echo "INFO: gt2pro-sensor-migration: retired ${rel_path} (backup: ${bkp_file})"
+		case "${kind}" in
+			sensor_preload_so)
+				rm -f "${ROOT}/usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+				;;
+			hexagonrpcd_override|iio_ssc_dropin|udev_sensor_rules)
+				retired_systemd_or_udev=1
+				;;
+		esac
+	done
+
+	if [ ! -e "${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so" ] && \
+	   [ ! -L "${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so" ] && \
+	   [ -f "${ROOT}/usr/local/share/gt2pro/sensor-proxy-fix.so.sha256" ]; then
+		rm -f "${ROOT}/usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+	fi
+
+	if command -v rmdir >/dev/null 2>&1; then
+		rmdir "${ROOT}/etc/systemd/system/hexagonrpcd.service.d" 2>/dev/null || true
+		rmdir "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d" 2>/dev/null || true
+	fi
+
+	if [ "${retired_systemd_or_udev}" -eq 1 ] && [ -z "${ROOT}" ]; then
+		if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+			systemctl daemon-reload >/dev/null 2>&1 || true
+		fi
+		if [ -S /run/udev/control ] && command -v udevadm >/dev/null 2>&1; then
+			udevadm control --reload-rules >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
+SENSORS_PATCHED=0
+if sensors_packages_patched; then
+	SENSORS_PATCHED=1
+fi
+
 install_if_present() {
 	src_dir="$1"
 	name="$2"
@@ -92,9 +263,18 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	if [ -f "${SRC}/82-gt2pro-camera-flash.rules" ]; then
 		install_if_present "${SRC}" "82-gt2pro-camera-flash.rules" "${ROOT}/etc/udev/rules.d" 0644
 	fi
-	for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
+	for preload_name in gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 		install_if_present "${SRC}" "${preload_name}.c" "${ROOT}/usr/local/src" 0644
 	done
+	if [ "${SENSORS_PATCHED}" -eq 0 ] && [ -f "${SRC}/gt2pro-sensor-proxy-fix.c" ]; then
+		dst_sensor_c="${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c"
+		if { [ ! -e "${dst_sensor_c}" ] && [ ! -L "${dst_sensor_c}" ]; } || \
+		   is_managed_sensor_file sensor_preload_c "${dst_sensor_c}"; then
+			install_if_present "${SRC}" "gt2pro-sensor-proxy-fix.c" "${ROOT}/usr/local/src" 0644
+		else
+			echo "INFO: gt2pro-sensor-migration: preserving non-managed usr/local/src/gt2pro-sensor-proxy-fix.c"
+		fi
+	fi
 	cc_bin=""
 	if [ "$(uname -m)" = "aarch64" ]; then
 		if command -v gcc >/dev/null 2>&1; then
@@ -107,7 +287,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	fi
 	if [ -n "${cc_bin}" ]; then
 		install -d -m 0755 "${ROOT}/usr/local/lib"
-		for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
+		for preload_name in gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 			if [ -f "${ROOT}/usr/local/src/${preload_name}.c" ]; then
 				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
 					"${ROOT}/usr/local/src/${preload_name}.c" \
@@ -117,6 +297,24 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 					"${ROOT}/usr/local/lib/${preload_name}.so"
 			fi
 		done
+		if [ "${SENSORS_PATCHED}" -eq 0 ] && [ -f "${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c" ]; then
+			dst_sensor_so="${ROOT}/usr/local/lib/gt2pro-sensor-proxy-fix.so"
+			if { [ ! -e "${dst_sensor_so}" ] && [ ! -L "${dst_sensor_so}" ]; } || \
+			   is_managed_sensor_file sensor_preload_so "${dst_sensor_so}"; then
+				"${cc_bin}" -shared -fPIC -O2 -Wall -Wextra \
+					"${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c" \
+					-o "${dst_sensor_so}.tmp" -ldl -lpthread
+				chmod 0755 "${dst_sensor_so}.tmp"
+				mv -f "${dst_sensor_so}.tmp" "${dst_sensor_so}"
+				if is_managed_sensor_file sensor_preload_c "${ROOT}/usr/local/src/gt2pro-sensor-proxy-fix.c"; then
+					install -d -m 0755 "${ROOT}/usr/local/share/gt2pro"
+					file_sha256 "${dst_sensor_so}" > "${ROOT}/usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+					chmod 0644 "${ROOT}/usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+				fi
+			else
+				echo "INFO: gt2pro-sensor-migration: preserving non-managed usr/local/lib/gt2pro-sensor-proxy-fix.so"
+			fi
+		fi
 	fi
 fi
 
@@ -235,12 +433,173 @@ run_early_bundle() {
 }
 
 run_early_bundle wifi-debs --check iw --check rfkill
-run_early_bundle ssc-debs --check hexagonrpcd
+run_early_bundle ssc-debs --require-versions --check hexagonrpcd --check libhexagonrpc0.4 --check iio-sensor-proxy
 run_early_bundle ui-debs --check upower --check file:/usr/share/backgrounds/gnome/blobs-d.svg --check gnome-console --check gnome-system-monitor
 run_early_bundle audio-debs --check alsa-ucm-conf
 run_early_bundle camera-debs --require-versions --check megapixels --check imagemagick --check libimage-exiftool-perl
 run_early_bundle modem-debs --check rmtfs --check libqmi-utils
 run_early_bundle gps-debs --check gpsd --check gpsd-tools
+
+early_pkg_ver_ge() {
+	pkg="$1"
+	req_ver="$2"
+	command -v dpkg-query >/dev/null 2>&1 || return 1
+	command -v dpkg >/dev/null 2>&1 || return 1
+	info="$(dpkg-query -W -f='${Status}\t${Version}\n' "${pkg}" 2>/dev/null || true)"
+	st="$(printf '%s' "${info}" | awk -F'\t' 'NR==1{print $1}')"
+	ver="$(printf '%s' "${info}" | awk -F'\t' 'NR==1{print $2}')"
+	[ "${st}" = "install ok installed" ] || return 1
+	[ -n "${ver}" ] || return 1
+	dpkg --compare-versions "${ver}" ge "${req_ver}" 2>/dev/null || return 1
+	return 0
+}
+
+early_sensors_patched() {
+	early_pkg_ver_ge "hexagonrpcd" "0.4.0-2+sm8450.6" || return 1
+	early_pkg_ver_ge "libhexagonrpc0.4" "0.4.0-2+sm8450.6" || return 1
+	early_pkg_ver_ge "iio-sensor-proxy" "3.9-1+sm8450.2" || return 1
+	return 0
+}
+
+early_file_sha256() {
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+early_is_managed_sensor_file() {
+	kind="$1"
+	path="$2"
+	[ -f "${path}" ] && [ ! -L "${path}" ] || return 1
+	sha="$(early_file_sha256 "${path}")" || return 1
+	case "${kind}" in
+		hexagonrpcd_override)
+			case "${sha}" in
+				b58a6b65c4e0702d8eadd5cfcaa647a5762db78f5c50032e1aedc44be8b18de8) return 0 ;;
+			esac
+			;;
+		iio_ssc_dropin)
+			case "${sha}" in
+				96af0117dd3481c7e61200c61bca6a2061228edc685a28bffb5f43330ef0e5c1|\
+				9d1fb2e2fa0b7ef9719cc0eef0461b6b60f4be333365bd796a0bd2d56911a3cb) return 0 ;;
+			esac
+			;;
+		udev_sensor_rules)
+			case "${sha}" in
+				b85a9e58c82f5da0ac87e3d2de3bc7c1aab4251fb10f8596ad5f2e01d371b80b) return 0 ;;
+			esac
+			;;
+		sensor_preload_c)
+			case "${sha}" in
+				583180f55792f63388d33c1c76275d16dd613ef15c4896c55e935accf9fcb47c|\
+				9838e50f67dc84a643c3a6e919e5d9eeae8efe9a2abd8eba14d7a8acb01ece8f) return 0 ;;
+			esac
+			;;
+		sensor_preload_so)
+			case "${sha}" in
+				4d0b37b306ced118e055af6c1e1d999e13576afd4f94800f0f0e066600dc0687) return 0 ;;
+			esac
+			if [ -f /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256 ] && [ ! -L /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256 ]; then
+				stamp_sha="$(awk 'NR==1{print $1; exit}' /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256 2>/dev/null || true)"
+				if [ -n "${stamp_sha}" ] && [ "${sha}" = "${stamp_sha}" ]; then
+					return 0
+				fi
+			fi
+			if [ ! -e /usr/local/src/gt2pro-sensor-proxy-fix.c ] || \
+			   early_is_managed_sensor_file sensor_preload_c /usr/local/src/gt2pro-sensor-proxy-fix.c; then
+				if printf '\177ELF' | cmp -s -n 4 - "${path}" 2>/dev/null && \
+				   LC_ALL=C grep -Fqa "wrapped_name_acquired" "${path}" && \
+				   LC_ALL=C grep -Fqa "/run/gt2pro-accel-sim" "${path}" && \
+				   LC_ALL=C grep -Fqa "net.hadess.SensorProxy" "${path}"; then
+					return 0
+				fi
+			fi
+			;;
+	esac
+	return 1
+}
+
+early_retire_managed_sensor_artifacts() {
+	backup_base="/var/backups/gt2pro-sensor-migration"
+	backup_dir=""
+	retired_systemd_or_udev=0
+
+	for entry in \
+		"sensor_preload_so:usr/local/lib/gt2pro-sensor-proxy-fix.so" \
+		"sensor_preload_c:usr/local/src/gt2pro-sensor-proxy-fix.c" \
+		"hexagonrpcd_override:etc/systemd/system/hexagonrpcd.service.d/override.conf" \
+		"iio_ssc_dropin:etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" \
+		"udev_sensor_rules:etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"; do
+		kind="${entry%%:*}"
+		rel_path="${entry#*:}"
+		full_path="/${rel_path}"
+		if [ ! -e "${full_path}" ] && [ ! -L "${full_path}" ]; then
+			continue
+		fi
+		if ! early_is_managed_sensor_file "${kind}" "${full_path}"; then
+			echo "INFO: gt2pro-early-setup: preserving non-managed ${full_path}"
+			continue
+		fi
+		if [ -z "${backup_dir}" ]; then
+			stamp="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo snapshot)"
+			cand="${backup_base}/${stamp}-$$"
+			idx=0
+			while [ -e "${cand}" ]; do
+				idx=$((idx + 1))
+				cand="${backup_base}/${stamp}-$$-${idx}"
+			done
+			install -d -m 0700 "${backup_base}" "${cand}"
+			backup_dir="${cand}"
+		fi
+		bkp_file="${backup_dir}/${rel_path}"
+		install -d -m 0700 "$(dirname "${bkp_file}")"
+		cp -p "${full_path}" "${bkp_file}"
+		if ! cmp -s "${full_path}" "${bkp_file}"; then
+			echo "ERROR: gt2pro-early-setup: backup verification failed for ${full_path}" >&2
+			return 1
+		fi
+		sha="$(early_file_sha256 "${bkp_file}")"
+		printf '%s  %s\n' "${sha}" "${rel_path}" >> "${backup_dir}/SHA256SUMS"
+		chmod 0600 "${backup_dir}/SHA256SUMS"
+		rm -f "${full_path}"
+		echo "INFO: gt2pro-early-setup: retired ${full_path} (backup: ${bkp_file})"
+		case "${kind}" in
+			sensor_preload_so)
+				rm -f /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256
+				;;
+			hexagonrpcd_override|iio_ssc_dropin|udev_sensor_rules)
+				retired_systemd_or_udev=1
+				;;
+		esac
+	done
+
+	if [ ! -e /usr/local/lib/gt2pro-sensor-proxy-fix.so ] && \
+	   [ ! -L /usr/local/lib/gt2pro-sensor-proxy-fix.so ] && \
+	   [ -f /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256 ]; then
+		rm -f /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256
+	fi
+
+	if command -v rmdir >/dev/null 2>&1; then
+		rmdir /etc/systemd/system/hexagonrpcd.service.d 2>/dev/null || true
+		rmdir /etc/systemd/system/iio-sensor-proxy.service.d 2>/dev/null || true
+	fi
+
+	if [ "${retired_systemd_or_udev}" -eq 1 ]; then
+		if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+			systemctl daemon-reload >/dev/null 2>&1 || true
+		fi
+		if [ -S /run/udev/control ] && command -v udevadm >/dev/null 2>&1; then
+			udevadm control --reload-rules >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
+early_sensors_ok=0
+if early_sensors_patched; then
+	early_sensors_ok=1
+	if ! early_retire_managed_sensor_artifacts; then
+		early_bundle_rc=1
+	fi
+fi
 if [ -f /usr/share/glib-2.0/schemas/me.gapixels.Megapixels.gschema.xml ] && \
 	[ -x /usr/share/megapixels/postprocess.sh ] && \
 	[ ! -f /usr/share/glib-2.0/schemas/99_gt2pro_megapixels.gschema.override ]; then
@@ -257,16 +616,35 @@ if command -v depmod >/dev/null 2>&1 && [ -d "/lib/modules/$(uname -r)" ] && [ !
 	(umask 022 && depmod -a) >/run/depmod.log 2>&1 || true
 	chmod -R a+rX "/lib/modules/$(uname -r)" >/dev/null 2>&1 || true
 fi
-for preload_name in gt2pro-sensor-proxy-fix gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
+for preload_name in gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 	if [ -f "/usr/local/src/${preload_name}.c" ] && [ ! -f "/usr/local/lib/${preload_name}.so" ]; then
 		mkdir -p /usr/local/lib
 		for cc_bin in gcc clang; do
 			if command -v "${cc_bin}" >/dev/null 2>&1; then
-				"${cc_bin}" -shared -fPIC -O2 "/usr/local/src/${preload_name}.c" -o "/usr/local/lib/${preload_name}.so" -ldl -lpthread && chmod 0755 "/usr/local/lib/${preload_name}.so" && break
+				"${cc_bin}" -shared -fPIC -O2 "/usr/local/src/${preload_name}.c" -o "/usr/local/lib/${preload_name}.so.tmp" -ldl -lpthread && chmod 0755 "/usr/local/lib/${preload_name}.so.tmp" && mv -f "/usr/local/lib/${preload_name}.so.tmp" "/usr/local/lib/${preload_name}.so" && break
 			fi
 		done
 	fi
 done
+if [ "${early_sensors_ok}" -eq 0 ] && [ -f /usr/local/src/gt2pro-sensor-proxy-fix.c ] && \
+   [ ! -e /usr/local/lib/gt2pro-sensor-proxy-fix.so ] && [ ! -L /usr/local/lib/gt2pro-sensor-proxy-fix.so ]; then
+	mkdir -p /usr/local/lib
+	for cc_bin in gcc clang; do
+		if command -v "${cc_bin}" >/dev/null 2>&1; then
+			if "${cc_bin}" -shared -fPIC -O2 /usr/local/src/gt2pro-sensor-proxy-fix.c -o /usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp -ldl -lpthread; then
+				chmod 0755 /usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp
+				mv -f /usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp /usr/local/lib/gt2pro-sensor-proxy-fix.so
+				if early_is_managed_sensor_file sensor_preload_c /usr/local/src/gt2pro-sensor-proxy-fix.c; then
+					install -d -m 0755 /usr/local/share/gt2pro
+					early_file_sha256 /usr/local/lib/gt2pro-sensor-proxy-fix.so > /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256
+					chmod 0644 /usr/local/share/gt2pro/sensor-proxy-fix.so.sha256
+				fi
+				break
+			fi
+			rm -f /usr/local/lib/gt2pro-sensor-proxy-fix.so.tmp
+		fi
+	done
+fi
 if [ -d /sys/class/net/usb0 ]; then
 	ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
 	ip link set usb0 up 2>/dev/null || true
@@ -512,8 +890,12 @@ EOF
 	ln -sf ../gt2pro-sensors-init.service \
 		"${ROOT}/etc/systemd/system/multi-user.target.wants/gt2pro-sensors-init.service"
 
-	install -d -m 0755 "${ROOT}/etc/systemd/system/hexagonrpcd.service.d"
-	cat > "${ROOT}/etc/systemd/system/hexagonrpcd.service.d/override.conf" <<'EOF'
+	if [ "${SENSORS_PATCHED}" -eq 0 ]; then
+		dst_hex_ovr="${ROOT}/etc/systemd/system/hexagonrpcd.service.d/override.conf"
+		if { [ ! -e "${dst_hex_ovr}" ] && [ ! -L "${dst_hex_ovr}" ]; } || \
+		   is_managed_sensor_file hexagonrpcd_override "${dst_hex_ovr}"; then
+			install -d -m 0755 "${ROOT}/etc/systemd/system/hexagonrpcd.service.d"
+			cat > "${dst_hex_ovr}" <<'EOF'
 [Unit]
 After=systemd-modules-load.service systemd-udev-trigger.service gt2pro-early-setup.service gt2pro-sensors-init.service
 
@@ -526,10 +908,16 @@ ExecStartPost=/bin/sleep 2
 Restart=on-failure
 RestartSec=2
 EOF
-	chmod 0644 "${ROOT}/etc/systemd/system/hexagonrpcd.service.d/override.conf"
+			chmod 0644 "${dst_hex_ovr}"
+		else
+			echo "INFO: gt2pro-sensor-migration: preserving non-managed etc/systemd/system/hexagonrpcd.service.d/override.conf"
+		fi
 
-	install -d -m 0755 "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d"
-	cat > "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" <<'EOF'
+		dst_iio_ovr="${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf"
+		if { [ ! -e "${dst_iio_ovr}" ] && [ ! -L "${dst_iio_ovr}" ]; } || \
+		   is_managed_sensor_file iio_ssc_dropin "${dst_iio_ovr}"; then
+			install -d -m 0755 "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d"
+			cat > "${dst_iio_ovr}" <<'EOF'
 [Unit]
 After=hexagonrpcd.service
 
@@ -539,14 +927,28 @@ ExecStartPre=/bin/sh -c 'for i in 1 2; do ssccli --sensor compass --timeout 1 >/
 Restart=on-failure
 RestartSec=3
 EOF
-	chmod 0644 "${ROOT}/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf"
+			chmod 0644 "${dst_iio_ovr}"
+		else
+			echo "INFO: gt2pro-sensor-migration: preserving non-managed etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf"
+		fi
+	fi
 fi
 
-if [ -d "${ROOT}/etc/udev/rules.d" ]; then
-	cat > "${ROOT}/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules" <<'EOF'
+if [ "${SENSORS_PATCHED}" -eq 0 ] && [ -d "${ROOT}/etc/udev/rules.d" ]; then
+	dst_udev_sensor="${ROOT}/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
+	if { [ ! -e "${dst_udev_sensor}" ] && [ ! -L "${dst_udev_sensor}" ]; } || \
+	   is_managed_sensor_file udev_sensor_rules "${dst_udev_sensor}"; then
+		cat > "${dst_udev_sensor}" <<'EOF'
 SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}="ssc-accel ssc-light ssc-proximity ssc-compass"
 EOF
-	chmod 0644 "${ROOT}/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
+		chmod 0644 "${dst_udev_sensor}"
+	else
+		echo "INFO: gt2pro-sensor-migration: preserving non-managed etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
+	fi
+fi
+
+if [ "${SENSORS_PATCHED}" -eq 1 ]; then
+	retire_managed_sensor_artifacts
 fi
 
 if [ -d "${ROOT}/usr/share/alsa/ucm2" ]; then

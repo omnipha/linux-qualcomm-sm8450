@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""Reproducible hash-verified offline ssc-debs bundle stager (#73).
+
+Verifies the pinned patched hexagonrpc (0.4.0-2+sm8450.6) and iio-sensor-proxy
+(3.9-1+sm8450.2) .dsc/.debian.tar.xz/.deb artifacts, cross-checks the tracked
+patch series under Documentation/realme-gt2pro/patches/{hexagonrpc,iio-sensor-proxy},
+verifies zero RPATH/RUNPATH, verifies the 12 pinned Debian forky/main runtime
+dependency .debs from local cache dirs, writes out/ssc-debs/{VERSIONS,SHA256SUMS},
+and updates out/dist/SHA256SUMS without touching live /.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PATCHES_ROOT = REPO_ROOT / "Documentation/realme-gt2pro/patches"
+
+PATCHED_SOURCES = {
+    "hexagonrpc": {
+        "target_version": "0.4.0-2+sm8450.6",
+        "files": {
+            "hexagonrpc_0.4.0-2+sm8450.6.dsc": "9b9c10bda8ad0c9799c1eb1099c88d42e74fb41ced7492b20f52b56f11a62536",
+            "hexagonrpc_0.4.0-2+sm8450.6.debian.tar.xz": "4bc4cd1a53c8148a41fd296a523d663f92aa0c13ea4d846992417d3e48f7d4c6",
+            "hexagonrpcd_0.4.0-2+sm8450.6_arm64.deb": "63f116023b8dc6ce222a2eb9349ab308c4b7701e87ad58c9d2fd200647aaba23",
+            "libhexagonrpc0.4_0.4.0-2+sm8450.6_arm64.deb": "b424491163070e1f3740b6f1534467f9d5e9c95245e69bb1dfaf6f6dc8cd32c5",
+        },
+        "debs": {
+            "hexagonrpcd": "hexagonrpcd_0.4.0-2+sm8450.6_arm64.deb",
+            "libhexagonrpc0.4": "libhexagonrpc0.4_0.4.0-2+sm8450.6_arm64.deb",
+        },
+        "debian_tar": "hexagonrpc_0.4.0-2+sm8450.6.debian.tar.xz",
+        "tracked_patches": {
+            "0001-debian-bin-hexagonrpcd-select-sdsp-for-qcom-sm8450.patch": "81003486092086c1129702988cfcb864ef4c065a89f14afe7b180158ed0ed89d",
+            "0002-hexagonrpcd-resolve-sns_reg_version-parent-and-log-o.patch": "d749de78b65a1368e4d9c286100b698f9038d668f55209371056fcc9b5e23227",
+            "0003-hexagonrpcd-add-scoped-writable-SLPI-registry-suppor.patch": "08c5ae0037a048dc9bd0bbdf5eff963c180dc60b7a4524dc7454fb71d97c5932",
+            "0004-hexagonrpcd-add-scoped-frename-fremove-and-service-R.patch": "23beb2673b3a8683c71f7b44251ae6e2235c287c85b25795a67cbe69c985ab01",
+            "0005-hexagonrpcd-align-nested-SLPI-registry-directory-dep.patch": "f0aac88c7355f15144d405b0c27b7a143f55def44f30dc14b11e838e22a9f37c",
+            "0006-debian-bin-hexagonrpcd-select-sdsp-for-qcom-waipio.patch": "431311a2104a9462018b7694740e58b7a5bce3e5853ef045096a8ecb4e68104a",
+            "0007-hexagonfs-reserve-stdio-fd-numbers-0-2.patch": "a52f642ce7f956c72c6ad9d42432ef992c7105efbfe6fc5b136fbda0c8558eb3",
+        },
+        "embedded_patch_matches": [
+            "0002-hexagonrpcd-resolve-sns_reg_version-parent-and-log-o.patch",
+            "0003-hexagonrpcd-add-scoped-writable-SLPI-registry-suppor.patch",
+            "0005-hexagonrpcd-align-nested-SLPI-registry-directory-dep.patch",
+            "0007-hexagonfs-reserve-stdio-fd-numbers-0-2.patch",
+        ],
+    },
+    "iio-sensor-proxy": {
+        "target_version": "3.9-1+sm8450.2",
+        "files": {
+            "iio-sensor-proxy_3.9-1+sm8450.2.dsc": "153ed4ca49e53e210a47d46aaf321ee28526bacbf210f0623adaa05786fa8f4c",
+            "iio-sensor-proxy_3.9-1+sm8450.2.debian.tar.xz": "fcb7c0138fb56764a127022caf2a8aafde941a74c1813cbeac82c7890abe247a",
+            "iio-sensor-proxy_3.9-1+sm8450.2_arm64.deb": "9f32a318bbecb35dd8ddbbc95c56219970b29287ac69b153fbb5f1c47530c9a9",
+        },
+        "debs": {
+            "iio-sensor-proxy": "iio-sensor-proxy_3.9-1+sm8450.2_arm64.deb",
+        },
+        "debian_tar": "iio-sensor-proxy_3.9-1+sm8450.2.debian.tar.xz",
+        "tracked_patches": {
+            "0001-udev-enable-ssc-accel-ssc-proximity-and-match-exact-.patch": "ca2b088ffb91fec7642bfe452c179fa99434ba18c9cc485730a40c7962339826",
+            "0002-dbus-discover-sensors-before-owning-name-and-broadca.patch": "58bb823aed60e42dee4da73730787102a369c42ea78d4b3be54314946374b81c",
+            "0003-udev-set-sm8450-accel-mount-matrix-and-order-after-h.patch": "6d7dcfaabf3c110ae40ed74a7563540dbfcca21dcac687afee9ae37deed92b92",
+        },
+        "embedded_patch_matches": [
+            "0001-udev-enable-ssc-accel-ssc-proximity-and-match-exact-.patch",
+            "0002-dbus-discover-sensors-before-owning-name-and-broadca.patch",
+            "0003-udev-set-sm8450-accel-mount-matrix-and-order-after-h.patch",
+        ],
+    },
+}
+
+RUNTIME_DEP_DEBS = {
+    "libssc2_0.4.4-2.1_arm64.deb": ("libssc2", "0.4.4-2.1", "arm64", "a05d3fb33323183b847e9264f57485b278fbc42f9854119edfdcd20db1b589d0"),
+    "libssc-bin_0.4.4-2.1_arm64.deb": ("libssc-bin", "0.4.4-2.1", "arm64", "b1c2b9c0a3232f2b79b0fb7fbf517283c5c36d5662bb95974752ea4b82f592a8"),
+    "qrtr-tools_1.2-1_arm64.deb": ("qrtr-tools", "1.2-1", "arm64", "516d40ed4bdc2cc92c68c9bbfc7ed27778494a42e0df1d6575b21c4098defb86"),
+    "libqrtr1_1.2-1_arm64.deb": ("libqrtr1", "1.2-1", "arm64", "094ff5a68425c486109ca9c5908ae478bd4f590affdcb1e93e8032bcc67adfe7"),
+    "libqrtr-glib0_1.4.0-1+b1_arm64.deb": ("libqrtr-glib0", "1.4.0-1+b1", "arm64", "b994d3d4d02eb8243afc37db7a2e2c8e62664356c52444d1a1a543921c51673a"),
+    "protection-domain-mapper_1.1-1_arm64.deb": ("protection-domain-mapper", "1.1-1", "arm64", "40387c04e2c8a0bf374f8aacf2fccca1ade6ab19e41e653b7864fbbde38deb71"),
+    "tqftpserv_1.3-1_arm64.deb": ("tqftpserv", "1.3-1", "arm64", "bfadcc4656a986c53df4e8b8e7ef60566380453e7a5c3a500e257c55a21a7f70"),
+    "libprotobuf-c1_1.5.1-1+b2_arm64.deb": ("libprotobuf-c1", "1.5.1-1+b2", "arm64", "a69faf245ee0b470d2d8d9dfbf5175456aecfcb14ee63585929533b4920a27b7"),
+    "libqmi-glib5_1.38.0-1+b1_arm64.deb": ("libqmi-glib5", "1.38.0-1+b1", "arm64", "435a53f48c1f33410868f8bdb8d811f902e25f3fb9087e021cfe69b5d2c5881c"),
+    "libqmi-proxy_1.38.0-1+b1_arm64.deb": ("libqmi-proxy", "1.38.0-1+b1", "arm64", "d55e59e475cda9ea1641f763bc70fd8b900bb02fe89faf112820f4c0cf511a14"),
+    "libmbim-glib4_1.34.0-1+b1_arm64.deb": ("libmbim-glib4", "1.34.0-1+b1", "arm64", "a84671184915d94e1a2a5a52950e3879c568fd38264c66a703fb895dc609c8b9"),
+    "libmbim-proxy_1.34.0-1+b1_arm64.deb": ("libmbim-proxy", "1.34.0-1+b1", "arm64", "e39efb20454e5db25d2612d157b4e2710b990356a143ad01eb67e1982b12816f"),
+}
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_verified_file(fname: str, expected_sha: str, search_dirs: list[Path]) -> Path:
+    for sdir in search_dirs:
+        if not sdir.is_dir():
+            continue
+        cand = sdir / fname
+        if cand.is_file() and sha256_file(cand) == expected_sha:
+            return cand
+    raise RuntimeError(f"verified file not found for {fname} (expected sha256 {expected_sha})")
+
+
+def verify_tracked_patches(src_pkg: str, meta: dict, deb_tar_path: Path) -> None:
+    patch_dir = PATCHES_ROOT / src_pkg
+    for pname, expected_sha in meta["tracked_patches"].items():
+        ppath = patch_dir / pname
+        if not ppath.is_file():
+            raise RuntimeError(f"missing tracked patch: {ppath}")
+        actual = sha256_file(ppath)
+        if actual != expected_sha:
+            raise RuntimeError(f"tracked patch sha256 mismatch for {ppath}: {actual} != {expected_sha}")
+
+    with tarfile.open(deb_tar_path, "r:xz") as tf:
+        for pname in meta["embedded_patch_matches"]:
+            member = tf.getmember(f"debian/patches/{pname}")
+            embedded_sha = sha256_bytes(tf.extractfile(member).read())
+            repo_sha = sha256_file(patch_dir / pname)
+            if embedded_sha != repo_sha:
+                raise RuntimeError(
+                    f"patch mismatch in {deb_tar_path.name} for {pname}: {embedded_sha} != {repo_sha}"
+                )
+
+
+def verify_deb_no_rpath(deb_path: Path) -> None:
+    contents = subprocess.check_output(["dpkg-deb", "-c", str(deb_path)], text=True)
+    elf_rels = []
+    for line in contents.splitlines():
+        parts = line.split()
+        if not parts or not line.startswith("-"):
+            continue
+        path_tok = parts[-1].lstrip("./")
+        if (
+            re.match(r"^usr/lib/aarch64-linux-gnu/.*\.so(\.|$)", path_tok)
+            or path_tok.startswith("usr/libexec/")
+            or path_tok in ("usr/bin/monitor-sensor",)
+        ):
+            elf_rels.append(path_tok)
+
+    if elf_rels:
+        with tempfile.TemporaryDirectory(prefix="gt2pro-ssc-rpath.") as td:
+            subprocess.run(["dpkg-deb", "-x", str(deb_path), td], check=True)
+            for rel in elf_rels:
+                elf = Path(td) / rel
+                rd = subprocess.check_output(["readelf", "-d", str(elf)], text=True)
+                if "RPATH" in rd or "RUNPATH" in rd:
+                    raise RuntimeError(f"forbidden RPATH/RUNPATH in {deb_path.name}:{rel}")
+
+
+def write_bundle_metadata(bundle_dir: Path) -> Path:
+    rows: list[tuple[str, str, str, str, str]] = []
+    seen_pkgs: dict[str, str] = {}
+    for deb in sorted(bundle_dir.glob("*.deb")):
+        info = subprocess.check_output(
+            ["dpkg-deb", "-W", "--showformat=${Package}\t${Version}\t${Architecture}\n", str(deb)],
+            text=True,
+        ).strip()
+        parts = info.split("\t")
+        if len(parts) != 3 or not all(parts):
+            raise RuntimeError(f"corrupt deb metadata in {deb}")
+        pkg, ver, arch = parts
+        if pkg in seen_pkgs:
+            raise RuntimeError(f"duplicate package {pkg} in {bundle_dir}: {seen_pkgs[pkg]} and {deb.name}")
+        seen_pkgs[pkg] = deb.name
+        rows.append((pkg, ver, arch, sha256_file(deb), deb.name))
+
+    if not rows:
+        raise RuntimeError(f"no .deb packages found in {bundle_dir}")
+
+    pkg_map = {pkg: (ver, arch, sha, fname) for pkg, ver, arch, sha, fname in rows}
+
+    for src_pkg, meta in PATCHED_SOURCES.items():
+        expected_ver = meta["target_version"]
+        for pkg_name, expected_deb in meta["debs"].items():
+            if pkg_name not in pkg_map:
+                raise RuntimeError(f"missing patched package {pkg_name} in {bundle_dir}")
+            actual_ver, _arch, actual_sha, actual_fname = pkg_map[pkg_name]
+            expected_sha = meta["files"][expected_deb]
+            if actual_ver != expected_ver or actual_fname != expected_deb or actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"unexpected {pkg_name} in {bundle_dir}: {actual_fname} ({actual_ver}, {actual_sha}) != {expected_deb}"
+                )
+        dsc_path = bundle_dir / f"{src_pkg}_{expected_ver}.dsc"
+        if not dsc_path.is_file() or sha256_file(dsc_path) != meta["files"][dsc_path.name]:
+            raise RuntimeError(f"missing or unverified source identity {dsc_path.name} in {bundle_dir}")
+
+    for fname, (pkg, ver, arch, expected_sha) in RUNTIME_DEP_DEBS.items():
+        if pkg not in pkg_map:
+            raise RuntimeError(f"missing runtime dependency {pkg} in {bundle_dir}")
+        actual_ver, actual_arch, actual_sha, actual_fname = pkg_map[pkg]
+        if (actual_ver, actual_arch, actual_sha, actual_fname) != (ver, arch, expected_sha, fname):
+            raise RuntimeError(f"runtime dependency mismatch for {pkg} in {bundle_dir}")
+
+    versions_lines = [
+        "# SPDX-License-Identifier: BSD-3-Clause",
+        "# Bundle-local package version and SHA-256 record for unmanifested ssc-debs.",
+        "# Format: <package> <version> <arch> <sha256> <filename>",
+    ]
+    for pkg, ver, arch, sha, fname in rows:
+        versions_lines.append(f"{pkg}\t{ver}\t{arch}\t{sha}\t{fname}")
+    versions_file = bundle_dir / "VERSIONS"
+    versions_file.write_text("\n".join(versions_lines) + "\n", encoding="utf-8")
+    versions_file.chmod(0o644)
+
+    sum_entries = [f"{sha256_file(versions_file)}  {versions_file.name}"]
+    sum_entries.extend(f"{sha}  {fname}" for _pkg, _ver, _arch, sha, fname in rows)
+    bundle_sums = bundle_dir / "SHA256SUMS"
+    bundle_sums.write_text("\n".join(sum_entries) + "\n", encoding="utf-8")
+    bundle_sums.chmod(0o644)
+    return versions_file
+
+
+def update_dist_sha256(bundle_dir: Path, dist_dir: Path) -> None:
+    set_script = REPO_ROOT / "scripts/build-gt2pro-set.sh"
+    env = os.environ.copy()
+    env["SSC_DEBS_DIR"] = str(bundle_dir)
+    subprocess.run(
+        [str(set_script), "--dist-dir", str(dist_dir), "--update-ssc-sha256"],
+        env=env,
+        check=True,
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--bundle-dir",
+        type=Path,
+        default=REPO_ROOT / "out/ssc-debs",
+        help="Target ssc-debs bundle directory (default: out/ssc-debs)",
+    )
+    parser.add_argument(
+        "--dist-dir",
+        type=Path,
+        default=REPO_ROOT / "out/dist",
+        help="Target dist directory for out/dist/SHA256SUMS update (default: out/dist)",
+    )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional directory to search for verified .dsc/.debian.tar.xz/.deb artifacts",
+    )
+    parser.add_argument(
+        "--refresh-versions",
+        action="store_true",
+        help="Regenerate VERSIONS and SHA256SUMS in --bundle-dir from existing verified files and update out/dist/SHA256SUMS",
+    )
+    parser.add_argument(
+        "--no-dist-sha256",
+        action="store_true",
+        help="Skip updating --dist-dir/SHA256SUMS",
+    )
+    args = parser.parse_args()
+
+    bundle_dir = args.bundle_dir.resolve()
+    if args.refresh_versions:
+        write_bundle_metadata(bundle_dir)
+        if not args.no_dist_sha256:
+            update_dist_sha256(bundle_dir, args.dist_dir.resolve())
+        print((bundle_dir / "SHA256SUMS").read_text(encoding="utf-8"), end="")
+        return 0
+
+    search_dirs = list(args.cache_dir)
+    for default_dir in (
+        Path("/home/user/sm8450-73-hex/live-work/debbuild"),
+        Path("/home/user/sm8450-73-env/live-work/debbuild"),
+        Path("/var/cache/apt/archives"),
+        REPO_ROOT / "out/modem-debs",
+        bundle_dir,
+    ):
+        if default_dir.is_dir() and default_dir not in search_dirs:
+            search_dirs.append(default_dir)
+
+    staged_files: list[Path] = []
+    for src_pkg, meta in PATCHED_SOURCES.items():
+        found_map: dict[str, Path] = {}
+        for fname, expected_sha in meta["files"].items():
+            found_map[fname] = find_verified_file(fname, expected_sha, search_dirs)
+        verify_tracked_patches(src_pkg, meta, found_map[meta["debian_tar"]])
+        for deb_fname in meta["debs"].values():
+            verify_deb_no_rpath(found_map[deb_fname])
+        staged_files.extend(found_map.values())
+
+    for fname, (_pkg, _ver, _arch, expected_sha) in RUNTIME_DEP_DEBS.items():
+        staged_files.append(find_verified_file(fname, expected_sha, search_dirs))
+
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    for old_f in list(bundle_dir.glob("*.deb")) + list(bundle_dir.glob("*.dsc")) + list(bundle_dir.glob("*.debian.tar.xz")):
+        old_f.unlink()
+
+    for src_f in staged_files:
+        dst_f = bundle_dir / src_f.name
+        shutil.copy2(src_f, dst_f)
+        dst_f.chmod(0o644)
+
+    write_bundle_metadata(bundle_dir)
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=bundle_dir, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [
+            str(REPO_ROOT / "Documentation/realme-gt2pro/gt2pro-deb-bundle"),
+            "verify",
+            "--name",
+            "ssc-debs",
+            "--src",
+            str(bundle_dir),
+            "--require-versions",
+            "--check",
+            "hexagonrpcd",
+            "--check",
+            "libhexagonrpc0.4",
+            "--check",
+            "iio-sensor-proxy",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+
+    if not args.no_dist_sha256:
+        update_dist_sha256(bundle_dir, args.dist_dir.resolve())
+
+    print((bundle_dir / "SHA256SUMS").read_text(encoding="utf-8"), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

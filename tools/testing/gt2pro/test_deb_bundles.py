@@ -423,6 +423,10 @@ class DebBundleUnitTests(unittest.TestCase):
         self.assertIn("run_early_bundle modem-debs --check rmtfs --check libqmi-utils", early_text)
         self.assertIn("run_early_bundle gps-debs --check gpsd --check gpsd-tools", early_text)
         self.assertIn(
+            "run_early_bundle ssc-debs --require-versions --check hexagonrpcd --check libhexagonrpc0.4 --check iio-sensor-proxy",
+            early_text,
+        )
+        self.assertIn(
             "run_early_bundle camera-debs --require-versions --check megapixels --check imagemagick --check libimage-exiftool-perl",
             early_text,
         )
@@ -813,9 +817,9 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
             "/usr/bin/deb-systemd-helper", "/usr/bin/deb-systemd-invoke",
             "/usr/bin/perl", "/usr/bin/awk", "/usr/bin/mawk",
             "/usr/bin/sed", "/usr/bin/grep", "/usr/bin/install",
-            "/usr/bin/mkdir", "/usr/bin/rm", "/usr/bin/mv", "/usr/bin/cp",
+            "/usr/bin/mkdir", "/usr/bin/rmdir", "/usr/bin/rm", "/usr/bin/mv", "/usr/bin/cp",
             "/usr/bin/ln", "/usr/bin/chmod", "/usr/bin/chown",
-            "/usr/bin/cat", "/usr/bin/printf", "/usr/bin/tar",
+            "/usr/bin/cat", "/usr/bin/printf", "/usr/bin/date", "/usr/bin/tar",
             "/usr/bin/gzip", "/usr/bin/xz", "/usr/bin/zstd",
             "/usr/bin/sha256sum", "/usr/bin/mktemp", "/usr/bin/find",
             "/usr/bin/basename", "/usr/bin/dirname", "/usr/bin/realpath",
@@ -1026,6 +1030,523 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
             self.assertIn("libmegapixels1\t0.2.3-1+sm8450.1\tinstall ok installed", res.stdout)
             self.assertIn("megapixels\t2.1.0-1+sm8450.3\tinstall ok installed", res.stdout)
             self.assertIn("SKIP: camera-debs: already installed (idempotent)", res.stdout)
+
+    def test_real_ssc_debs_stock_upgrade_and_migration_in_unshare_chroot(self) -> None:
+        ssc_dir = REPO_ROOT / "out/ssc-debs"
+        if not ssc_dir.is_dir() or not list(ssc_dir.glob("*.deb")) or not (ssc_dir / "VERSIONS").is_file():
+            self.skipTest(f"{ssc_dir} or VERSIONS not populated")
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        # Exclude live patched sensor packages from base stanzas and seed genuine stock 0.4.0-2 / 3.9-1 stanzas.
+        exclude_pkgs = {
+            "hexagonrpcd", "libhexagonrpc0.4", "iio-sensor-proxy",
+            "libssc2", "libssc-bin",
+        }
+        base_stanzas = [
+            s for s in self._collect_reconstructed_base_stanzas()
+            if not any(l == f"Package: {p}" for p in exclude_pkgs for l in s.splitlines())
+        ]
+        stock_status = "\n\n".join(base_stanzas) + "\n\n" + textwrap.dedent("""\
+            Package: libhexagonrpc0.4
+            Status: install ok installed
+            Priority: optional
+            Section: libs
+            Architecture: arm64
+            Source: hexagonrpc
+            Version: 0.4.0-2
+            Depends: libc6 (>= 2.38)
+
+            Package: hexagonrpcd
+            Status: install ok installed
+            Priority: optional
+            Section: otherosfs
+            Architecture: arm64
+            Source: hexagonrpc
+            Version: 0.4.0-2
+            Depends: udev, systemd | systemd-standalone-sysusers | systemd-sysusers, libc6 (>= 2.34), libhexagonrpc0.4 (>= 0.4.0)
+
+            Package: libssc2
+            Status: install ok installed
+            Priority: optional
+            Section: libs
+            Architecture: arm64
+            Source: libssc
+            Version: 0.4.4-2.1
+
+            Package: iio-sensor-proxy
+            Status: install ok installed
+            Priority: optional
+            Section: utils
+            Architecture: arm64
+            Version: 3.9-1
+            Depends: libc6 (>= 2.38), libglib2.0-0t64 (>= 2.76.0), libgudev-1.0-0 (>= 234), libpolkit-gobject-1-0 (>= 0.99), libssc2 (>= 0.4.2)
+        """)
+
+        with tempfile.TemporaryDirectory(prefix="gt2pro-ssc-chroot-", dir="/tmp") as td:
+            td_path = Path(td)
+            td_path.chmod(0o755)
+            root = self._prepare_chroot_skeleton(td_path, [])
+            (root / "var/lib/dpkg/status").write_text(stock_status, encoding="utf-8")
+            # Stub udevadm and systemd-sysusers inside isolated chroot so postinst runs cleanly without touching host udev.
+            for stub_name in ("udevadm", "systemd-sysusers"):
+                stub_p = root / "usr/bin" / stub_name
+                stub_p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub_p.chmod(0o755)
+
+            inner = textwrap.dedent(f"""\
+                set -eu
+                export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
+                TD="{td_path}"
+                ln -s usr/bin "$TD/root/bin"
+                ln -s usr/sbin "$TD/root/sbin"
+                ln -s usr/lib "$TD/root/lib"
+                touch "$TD/root/dev/null" "$TD/root/dev/urandom"
+                mount --bind /dev/null "$TD/root/dev/null"
+                mount --bind /dev/urandom "$TD/root/dev/urandom"
+                cleanup() {{
+                    umount "$TD/root/dev/null" 2>/dev/null || true
+                    umount "$TD/root/dev/urandom" 2>/dev/null || true
+                }}
+                trap cleanup EXIT
+                chroot "$TD/root" /sbin/ldconfig
+
+                # 1. Sync on stock rootfs -> fallback drop-ins and sensor preload MUST be staged
+                "{ROOTFS_SYNC}" --root "$TD/root" --src "{REPO_ROOT / 'Documentation/realme-gt2pro'}"
+                [ -f "$TD/root/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+                [ -f "$TD/root/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" ]
+                [ -f "$TD/root/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules" ]
+                [ -f "$TD/root/usr/local/src/gt2pro-sensor-proxy-fix.c" ]
+                [ -f "$TD/root/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+                [ -f "$TD/root/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
+
+                # Add unrelated custom drop-in that must survive migration
+                printf '[Service]\\nNice=-5\\n' > "$TD/root/etc/systemd/system/hexagonrpcd.service.d/99-custom.conf"
+
+                # 2. Stage ssc-debs without installing yet -> early-setup upgrades stock -> retires managed drop-ins with backup
+                "{HELPER}" stage --mode chroot --root "$TD/root" --name ssc-debs \
+                    --src "{ssc_dir}" --dry-run --require-versions \
+                    --check hexagonrpcd --check libhexagonrpc0.4 --check iio-sensor-proxy
+                mkdir -p "$TD/root/opt/ssc-debs"
+                cp -a "{ssc_dir}"/. "$TD/root/opt/ssc-debs/"
+
+                chroot "$TD/root" env TMPDIR=/tmp /usr/local/sbin/gt2pro-early-setup
+                grep -Fq 'OK: ssc-debs: installed and verified (15 debs)' "$TD/root/run/ssc-debs-dpkg.log"
+
+                chroot "$TD/root" dpkg -V hexagonrpcd libhexagonrpc0.4 iio-sensor-proxy libssc2 libssc-bin
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Status}}\\n' \
+                    hexagonrpcd libhexagonrpc0.4 iio-sensor-proxy
+
+                # Managed sensor drop-ins and preload retired; custom 99-custom.conf, sensors-init, and camera preloads preserved
+                [ ! -e "$TD/root/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+                [ ! -e "$TD/root/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" ]
+                [ ! -e "$TD/root/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules" ]
+                [ ! -e "$TD/root/usr/local/src/gt2pro-sensor-proxy-fix.c" ]
+                [ ! -e "$TD/root/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+                [ -f "$TD/root/etc/systemd/system/hexagonrpcd.service.d/99-custom.conf" ]
+                [ -f "$TD/root/etc/systemd/system/gt2pro-sensors-init.service" ]
+                [ -f "$TD/root/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
+                [ -x "$TD/root/usr/local/bin/megapixels" ]
+
+                bkp_count=$(find "$TD/root/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d | wc -l)
+                [ "$bkp_count" -eq 1 ]
+                bkp_dir=$(find "$TD/root/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d)
+                (cd "$bkp_dir" && sha256sum -c SHA256SUMS >/dev/null)
+
+                # 3. Repeated rootfs-sync + early-setup must be idempotent and not recreate drop-ins or new backups
+                "{ROOTFS_SYNC}" --root "$TD/root" --src "{REPO_ROOT / 'Documentation/realme-gt2pro'}"
+                chroot "$TD/root" env TMPDIR=/tmp /usr/local/sbin/gt2pro-early-setup
+                grep -Fq 'SKIP: ssc-debs: already installed (idempotent)' "$TD/root/run/ssc-debs-dpkg.log"
+                [ ! -e "$TD/root/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+                [ ! -e "$TD/root/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+                bkp_count2=$(find "$TD/root/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d | wc -l)
+                [ "$bkp_count2" -eq 1 ]
+            """)
+
+            res = subprocess.run(
+                ["unshare", "-Ur", "-m", "sh", "-c", inner],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("DRY-RUN: ssc-debs: install required", res.stdout)
+            self.assertIn("hexagonrpcd\t0.4.0-2+sm8450.6\tinstall ok installed", res.stdout)
+            self.assertIn("libhexagonrpc0.4\t0.4.0-2+sm8450.6\tinstall ok installed", res.stdout)
+            self.assertIn("iio-sensor-proxy\t3.9-1+sm8450.2\tinstall ok installed", res.stdout)
+
+
+class SensorMigrationTests(unittest.TestCase):
+    """Isolated temp-root and overlay-chroot tests for #73 sensor migration."""
+
+    CAMERA_PRELOADS = (
+        "gt2pro-megapixels-quit-fix",
+        "gt2pro-megapixels-stride-fix",
+        "gt2pro-megapixels-mono-fix",
+        "gt2pro-megapixels-flash-fix",
+        "gt2pro-megapixels-dcp-fix",
+    )
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gt2pro-sensor-mig-"))
+        self.tmp.chmod(0o755)
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.src = REPO_ROOT / "Documentation/realme-gt2pro"
+        self.arch = subprocess.check_output(
+            ["dpkg", "--print-architecture"], text=True
+        ).strip()
+
+    def _init_root(self, name: str, with_dpkg_status: bool = True) -> Path:
+        root = self.tmp / name
+        for sub in (
+            "dev",
+            "etc/systemd/system",
+            "etc/udev/rules.d",
+            "opt",
+            "run",
+            "tmp",
+            "usr/bin",
+            "usr/local/bin",
+            "usr/local/sbin",
+            "usr/local/src",
+            "usr/local/lib",
+            "usr/share/glib-2.0/schemas",
+        ):
+            d = root / sub
+            d.mkdir(parents=True, exist_ok=True)
+            chmod_tree_0755(d, root)
+        (root / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+        (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+        if with_dpkg_status:
+            init_synth_dpkg_root(root)
+        return root
+
+    def _write_dpkg_status(self, root: Path, pkgs: dict[str, str]) -> None:
+        stanzas = []
+        for pkg, ver in pkgs.items():
+            stanzas.append(
+                f"Package: {pkg}\n"
+                f"Status: install ok installed\n"
+                f"Priority: optional\n"
+                f"Section: misc\n"
+                f"Maintainer: Synthetic Test <test@example.invalid>\n"
+                f"Architecture: {self.arch}\n"
+                f"Version: {ver}\n"
+                f"Description: Synthetic test package\n"
+            )
+        (root / "var/lib/dpkg/status").write_text("\n".join(stanzas), encoding="utf-8")
+
+    def _run_sync(self, root: Path) -> subprocess.CompletedProcess[str]:
+        cmd = [str(ROOTFS_SYNC), "--root", str(root), "--src", str(self.src)]
+        if unshare_available():
+            cmd = ["unshare", "-Ur", *cmd]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    def _assert_camera_preloads_intact(self, root: Path) -> None:
+        for name in self.CAMERA_PRELOADS:
+            self.assertTrue((root / "usr/local/src" / f"{name}.c").is_file(), f"missing {name}.c")
+            if shutil.which("gcc") or shutil.which("clang") or shutil.which("aarch64-linux-gnu-gcc"):
+                self.assertTrue((root / "usr/local/lib" / f"{name}.so").is_file(), f"missing {name}.so")
+        self.assertTrue((root / "usr/local/bin/megapixels").is_file())
+        self.assertTrue((root / "etc/udev/rules.d/82-gt2pro-camera-flash.rules").is_file())
+
+    def test_missing_metadata_and_binary_existence_not_trusted(self) -> None:
+        root = self._init_root("no-dpkg", with_dpkg_status=False)
+        # Plant fake patched-looking binaries without any dpkg metadata: must NOT disable fallback.
+        for bin_rel in (
+            "usr/bin/hexagonrpcd",
+            "usr/libexec/hexagonrpc/hexagonrpcd",
+            "usr/libexec/iio-sensor-proxy",
+        ):
+            p = root / bin_rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        res = self._run_sync(root)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((root / "etc/systemd/system/hexagonrpcd.service.d/override.conf").is_file())
+        self.assertTrue((root / "etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf").is_file())
+        self.assertTrue((root / "etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules").is_file())
+        self.assertTrue((root / "usr/local/src/gt2pro-sensor-proxy-fix.c").is_file())
+        if shutil.which("gcc") or shutil.which("clang") or shutil.which("aarch64-linux-gnu-gcc"):
+            self.assertTrue((root / "usr/local/lib/gt2pro-sensor-proxy-fix.so").is_file())
+        self.assertFalse((root / "var/backups/gt2pro-sensor-migration").exists())
+        self._assert_camera_preloads_intact(root)
+
+    def test_stock_and_partial_mixed_versions_keep_fallback(self) -> None:
+        cases = {
+            "stock": {
+                "hexagonrpcd": "0.4.0-2",
+                "libhexagonrpc0.4": "0.4.0-2",
+                "iio-sensor-proxy": "3.9-1",
+            },
+            "mixed-old-lib": {
+                "hexagonrpcd": "0.4.0-2+sm8450.6",
+                "libhexagonrpc0.4": "0.4.0-2",
+                "iio-sensor-proxy": "3.9-1+sm8450.2",
+            },
+            "mixed-old-iio": {
+                "hexagonrpcd": "0.4.0-2+sm8450.6",
+                "libhexagonrpc0.4": "0.4.0-2+sm8450.6",
+                "iio-sensor-proxy": "3.9-1+sm8450.1",
+            },
+            "mixed-missing-iio": {
+                "hexagonrpcd": "0.4.0-2+sm8450.6",
+                "libhexagonrpc0.4": "0.4.0-2+sm8450.6",
+            },
+        }
+        for label, pkgs in cases.items():
+            with self.subTest(case=label):
+                root = self._init_root(f"case-{label}")
+                self._write_dpkg_status(root, pkgs)
+                res = self._run_sync(root)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue((root / "etc/systemd/system/hexagonrpcd.service.d/override.conf").is_file())
+                self.assertTrue((root / "etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf").is_file())
+                self.assertTrue((root / "etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules").is_file())
+                self.assertTrue((root / "usr/local/src/gt2pro-sensor-proxy-fix.c").is_file())
+                if shutil.which("gcc") or shutil.which("clang") or shutil.which("aarch64-linux-gnu-gcc"):
+                    self.assertTrue((root / "usr/local/lib/gt2pro-sensor-proxy-fix.so").is_file())
+                self.assertFalse((root / "var/backups/gt2pro-sensor-migration").exists())
+                self._assert_camera_preloads_intact(root)
+
+    def test_patched_retires_managed_with_backup_and_is_idempotent(self) -> None:
+        root = self._init_root("patched-managed")
+        # 1. Start on stock so gt2pro-rootfs-sync generates real managed files + compiled .so
+        self._write_dpkg_status(root, {
+            "hexagonrpcd": "0.4.0-2",
+            "libhexagonrpc0.4": "0.4.0-2",
+            "iio-sensor-proxy": "3.9-1",
+        })
+        res1 = self._run_sync(root)
+        self.assertEqual(res1.returncode, 0, res1.stderr)
+        # Remove stamp file to simulate legacy pre-migration compiled .so from older gt2pro-early-setup
+        stamp_file = root / "usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+        if stamp_file.exists():
+            stamp_file.unlink()
+        expected_hashes = {
+            "etc/systemd/system/hexagonrpcd.service.d/override.conf": sha256_file(
+                root / "etc/systemd/system/hexagonrpcd.service.d/override.conf"
+            ),
+            "etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf": sha256_file(
+                root / "etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf"
+            ),
+            "etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules": sha256_file(
+                root / "etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
+            ),
+            "usr/local/src/gt2pro-sensor-proxy-fix.c": sha256_file(
+                root / "usr/local/src/gt2pro-sensor-proxy-fix.c"
+            ),
+        }
+        so_path = root / "usr/local/lib/gt2pro-sensor-proxy-fix.so"
+        if so_path.is_file():
+            expected_hashes["usr/local/lib/gt2pro-sensor-proxy-fix.so"] = sha256_file(so_path)
+
+        # 2. Upgrade to patched versions and sync -> must back up and retire all managed artifacts
+        self._write_dpkg_status(root, {
+            "hexagonrpcd": "0.4.0-2+sm8450.6",
+            "libhexagonrpc0.4": "0.4.0-2+sm8450.6",
+            "iio-sensor-proxy": "3.9-1+sm8450.2",
+        })
+        res2 = self._run_sync(root)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+
+        for rel in expected_hashes:
+            self.assertFalse((root / rel).exists(), f"managed file still present: {rel}")
+        self.assertFalse((root / "etc/systemd/system/hexagonrpcd.service.d").exists())
+        self.assertFalse((root / "etc/systemd/system/iio-sensor-proxy.service.d").exists())
+        self.assertTrue((root / "etc/systemd/system/gt2pro-sensors-init.service").is_file())
+        self._assert_camera_preloads_intact(root)
+
+        bkp_base = root / "var/backups/gt2pro-sensor-migration"
+        snaps = [p for p in bkp_base.iterdir() if p.is_dir()]
+        self.assertEqual(len(snaps), 1)
+        snap = snaps[0]
+        for rel, exp_sha in expected_hashes.items():
+            bkp_f = snap / rel
+            self.assertTrue(bkp_f.is_file(), f"missing backup: {rel}")
+            self.assertEqual(sha256_file(bkp_f), exp_sha)
+        chk = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=snap, capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # 3. Repeated sync must be idempotent: nothing recreated, no extra backup snapshot
+        res3 = self._run_sync(root)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        for rel in expected_hashes:
+            self.assertFalse((root / rel).exists(), f"recreated on repeat sync: {rel}")
+        self.assertEqual([p for p in bkp_base.iterdir() if p.is_dir()], [snap])
+        self._assert_camera_preloads_intact(root)
+
+    def test_patched_preserves_unknown_custom_files(self) -> None:
+        root = self._init_root("patched-custom")
+        self._write_dpkg_status(root, {
+            "hexagonrpcd": "0.4.0-2+sm8450.6",
+            "libhexagonrpc0.4": "0.4.0-2+sm8450.6",
+            "iio-sensor-proxy": "3.9-1+sm8450.2",
+        })
+        (root / "etc/systemd/system/hexagonrpcd.service.d").mkdir(parents=True)
+        (root / "etc/systemd/system/iio-sensor-proxy.service.d").mkdir(parents=True)
+        custom_files = {
+            "etc/systemd/system/hexagonrpcd.service.d/override.conf": "[Service]\nNice=-1\n",
+            "etc/systemd/system/hexagonrpcd.service.d/99-custom.conf": "[Service]\nTimeoutStartSec=10\n",
+            "etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf": "[Service]\nEnvironment=CUSTOM=1\n",
+            "etc/systemd/system/iio-sensor-proxy.service.d/99-custom.conf": "[Unit]\nDescription=custom\n",
+            "etc/udev/rules.d/99-local.rules": "# local rule\n",
+            "usr/local/src/gt2pro-sensor-proxy-fix.c": "/* custom user preload */\nint custom_sym(void) { return 42; }\n",
+            "usr/local/lib/gt2pro-sensor-proxy-fix.so": "\x7fELF-custom-not-managed\n",
+        }
+        for rel, text in custom_files.items():
+            (root / rel).write_text(text, encoding="utf-8")
+        udev_link = root / "etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules"
+        udev_link.symlink_to("99-local.rules")
+
+        res = self._run_sync(root)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for rel, text in custom_files.items():
+            self.assertEqual((root / rel).read_text(encoding="utf-8"), text)
+        self.assertTrue(udev_link.is_symlink())
+        self.assertEqual(os.readlink(udev_link), "99-local.rules")
+        self.assertFalse((root / "var/backups/gt2pro-sensor-migration").exists())
+        self._assert_camera_preloads_intact(root)
+
+    def test_overlay_chroot_early_setup_absent_corrupt_and_upgrade_flows(self) -> None:
+        if not unshare_overlay_available():
+            self.skipTest("unshare overlayfs unavailable")
+
+        # 1. Absent bundle on stock root: early-setup skips cleanly, keeps fallback, and compiles missing .so
+        # 2. Corrupt bundle (missing VERSIONS / bad sha256): early-setup fails clearly and keeps fallback
+        # 3. Valid patched bundle: early-setup upgrades stock, retires managed artifacts with backup, skips repeat
+        work = self.tmp / "overlay-test"
+        work.mkdir()
+        bundle_src = self.tmp / "synth-ssc-bundle"
+        bundle_src.mkdir()
+        deb_lib = build_synth_deb(
+            bundle_src, "libhexagonrpc0.4", "0.4.0-2+sm8450.6", self.arch,
+            files={"/etc/gt2pro-synth-ssc/libhexagonrpc0.4": "patched\n"},
+        )
+        deb_hex = build_synth_deb(
+            bundle_src, "hexagonrpcd", "0.4.0-2+sm8450.6", self.arch,
+            depends="libhexagonrpc0.4 (>= 0.4.0)",
+            files={"/etc/gt2pro-synth-ssc/hexagonrpcd": "patched\n"},
+        )
+        deb_iio = build_synth_deb(
+            bundle_src, "iio-sensor-proxy", "3.9-1+sm8450.2", self.arch,
+            files={"/etc/gt2pro-synth-ssc/iio-sensor-proxy": "patched\n"},
+        )
+        write_unmanifested_versions(
+            bundle_src,
+            [
+                ("libhexagonrpc0.4", "0.4.0-2+sm8450.6", self.arch, deb_lib),
+                ("hexagonrpcd", "0.4.0-2+sm8450.6", self.arch, deb_hex),
+                ("iio-sensor-proxy", "3.9-1+sm8450.2", self.arch, deb_iio),
+            ],
+        )
+
+        root = self._init_root("ovl-root")
+        self._write_dpkg_status(root, {
+            "hexagonrpcd": "0.4.0-2",
+            "libhexagonrpc0.4": "0.4.0-2",
+            "iio-sensor-proxy": "3.9-1",
+        })
+        sync_res = self._run_sync(root)
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+
+        # Delete precompiled .so so early-setup must regenerate it when stock + absent bundle
+        so_path = root / "usr/local/lib/gt2pro-sensor-proxy-fix.so"
+        if so_path.exists():
+            so_path.unlink()
+        stamp_path = root / "usr/local/share/gt2pro/sensor-proxy-fix.so.sha256"
+        if stamp_path.exists():
+            stamp_path.unlink()
+
+        ovl_script = textwrap.dedent(f"""\
+            set -eu
+            export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
+            WORK="{work}"
+            ROOT="{root}"
+            mkdir -p "$WORK/usr-u" "$WORK/usr-w" "$WORK/mnt" "$WORK/mnt/opt" "$WORK/mnt/run" "$WORK/mnt/tmp" "$WORK/mnt/dev"
+            mkdir -p "$WORK/mnt/usr" "$WORK/mnt/etc" "$WORK/mnt/var" "$WORK/mnt/usr/local"
+            mount --bind "$ROOT" "$WORK/mnt"
+            ln -sfn usr/bin "$WORK/mnt/bin"
+            ln -sfn usr/sbin "$WORK/mnt/sbin"
+            ln -sfn usr/lib "$WORK/mnt/lib"
+            mount -t overlay overlay -o lowerdir=/usr,upperdir="$WORK/usr-u",workdir="$WORK/usr-w" "$WORK/mnt/usr"
+            mount --bind "$ROOT/usr/local" "$WORK/mnt/usr/local"
+            touch "$WORK/mnt/dev/null" "$WORK/mnt/dev/urandom"
+            mount --bind /dev/null "$WORK/mnt/dev/null"
+            mount --bind /dev/urandom "$WORK/mnt/dev/urandom"
+            mkdir -p "$WORK/mnt/etc/alternatives"
+            mount --bind /etc/alternatives "$WORK/mnt/etc/alternatives"
+            cleanup() {{
+                umount "$WORK/mnt/etc/alternatives" 2>/dev/null || true
+                umount "$WORK/mnt/dev/null" 2>/dev/null || true
+                umount "$WORK/mnt/dev/urandom" 2>/dev/null || true
+                umount "$WORK/mnt/usr/local" 2>/dev/null || true
+                umount "$WORK/mnt/usr" 2>/dev/null || true
+                umount "$WORK/mnt" 2>/dev/null || true
+            }}
+            trap cleanup EXIT
+            chroot "$WORK/mnt" /sbin/ldconfig
+
+            # Case 1: Absent /opt/ssc-debs on stock root -> exit 0, fallback intact, .so rebuilt
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup
+            grep -Fq 'SKIP: ssc-debs: bundle absent' "$ROOT/run/ssc-debs-dpkg.log"
+            [ -f "$ROOT/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+            [ -f "$ROOT/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" ]
+            [ -f "$ROOT/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules" ]
+            [ -f "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+            [ -f "$ROOT/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
+
+            # Case 2a: Corrupt /opt/ssc-debs (missing VERSIONS/SHA256SUMS) -> nonzero exit, fallback preserved
+            mkdir -p "$ROOT/opt/ssc-debs"
+            cp -a "{deb_hex}" "$ROOT/opt/ssc-debs/"
+            set +e
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup 2>"$WORK/corrupt.err"
+            rc_corrupt=$?
+            set -e
+            [ "$rc_corrupt" -ne 0 ]
+            grep -Fq 'missing bundle version record' "$WORK/corrupt.err"
+            [ -f "$ROOT/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+            [ -f "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+
+            # Case 2b: Corrupt /opt/ssc-debs (tampered .deb vs SHA256SUMS) -> nonzero exit, fallback preserved
+            rm -rf "$ROOT/opt/ssc-debs"
+            mkdir -p "$ROOT/opt/ssc-debs"
+            cp -a "{bundle_src}"/. "$ROOT/opt/ssc-debs/"
+            printf 'tampered' >> "$ROOT/opt/ssc-debs/{deb_iio.name}"
+            set +e
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup 2>"$WORK/corrupt2.err"
+            rc_corrupt2=$?
+            set -e
+            [ "$rc_corrupt2" -ne 0 ]
+            grep -Fq 'SHA256SUMS check failed' "$WORK/corrupt2.err"
+            [ -f "$ROOT/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+            [ -f "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+
+            # Case 3: Valid verified patched ssc-debs -> installs, retires managed fallback with backup
+            rm -rf "$ROOT/opt/ssc-debs"
+            mkdir -p "$ROOT/opt/ssc-debs"
+            cp -a "{bundle_src}"/. "$ROOT/opt/ssc-debs/"
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup
+            grep -Fq 'OK: ssc-debs: installed and verified (3 debs)' "$ROOT/run/ssc-debs-dpkg.log"
+            [ ! -e "$ROOT/etc/systemd/system/hexagonrpcd.service.d/override.conf" ]
+            [ ! -e "$ROOT/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf" ]
+            [ ! -e "$ROOT/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules" ]
+            [ ! -e "$ROOT/usr/local/src/gt2pro-sensor-proxy-fix.c" ]
+            [ ! -e "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+            [ -f "$ROOT/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
+
+            # Case 4: Repeated boot setup -> skips idempotently, does not recreate sensor preload or extra backups
+            chroot "$WORK/mnt" /usr/local/sbin/gt2pro-early-setup
+            grep -Fq 'SKIP: ssc-debs: already installed (idempotent)' "$ROOT/run/ssc-debs-dpkg.log"
+            [ ! -e "$ROOT/usr/local/lib/gt2pro-sensor-proxy-fix.so" ]
+            bkp_n=$(find "$ROOT/var/backups/gt2pro-sensor-migration" -mindepth 1 -maxdepth 1 -type d | wc -l)
+            [ "$bkp_n" -eq 1 ]
+        """)
+        ovl_res = subprocess.run(
+            ["unshare", "-Ur", "-m", "sh", "-c", ovl_script],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(ovl_res.returncode, 0, f"STDOUT:\n{ovl_res.stdout}\nSTDERR:\n{ovl_res.stderr}")
 
 
 if __name__ == "__main__":

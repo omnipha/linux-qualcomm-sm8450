@@ -12,6 +12,7 @@ ROOTFS_IMG_ENV="${ROOTFS_IMG:-}"
 PASSTHROUGH_ARGS=()
 SHOW_HELP=0
 UPDATE_CAMERA_SHA256=0
+UPDATE_SSC_SHA256=0
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--out-dir)
@@ -28,6 +29,10 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--update-camera-sha256)
 			UPDATE_CAMERA_SHA256=1
+			shift
+			;;
+		--update-ssc-sha256)
+			UPDATE_SSC_SHA256=1
 			shift
 			;;
 		-h|--help)
@@ -80,6 +85,29 @@ if [ "${UPDATE_CAMERA_SHA256}" -eq 1 ]; then
 	exit 0
 fi
 
+record_ssc_debs_sha256() {
+	local ssc_dir="${SSC_DEBS_DIR:-${OUT_DIR}/ssc-debs}"
+	[ -d "${ssc_dir}" ] || return 0
+	mkdir -p "${DIST_DIR}"
+	[ -f "${DIST_DIR}/SHA256SUMS" ] || : > "${DIST_DIR}/SHA256SUMS"
+	local f rel_f
+	shopt -s nullglob
+	for f in "${ssc_dir}"/*+sm8450.*.deb "${ssc_dir}"/*+sm8450.*.dsc "${ssc_dir}"/*+sm8450.*.debian.tar.xz "${ssc_dir}/VERSIONS" "${ssc_dir}/SHA256SUMS"; do
+		[ -f "${f}" ] || continue
+		rel_f="$(realpath --relative-to="${DIST_DIR}" "${f}")"
+		update_dist_sha256 "${rel_f}"
+	done
+	shopt -u nullglob
+}
+
+if [ "${UPDATE_SSC_SHA256}" -eq 1 ]; then
+	record_ssc_debs_sha256
+	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+		(cd "${DIST_DIR}" && sha256sum -c SHA256SUMS >/dev/null)
+	fi
+	exit 0
+fi
+
 stage_deb_bundle() {
 	local mnt="$1"
 	local name="$2"
@@ -96,7 +124,7 @@ stage_deb_bundle() {
 	)
 	if [ -f "${manifest}" ]; then
 		args+=(--manifest "${manifest}")
-	elif [ "${name}" = "camera-debs" ]; then
+	elif [ "${name}" = "camera-debs" ] || [ "${name}" = "ssc-debs" ]; then
 		args+=(--require-versions)
 	fi
 	local check
@@ -230,7 +258,7 @@ EOF
 		sudo chown -R root:root "${mnt}/lib/firmware/qcom"
 		sudo chmod -R a+rX "${mnt}/lib/firmware/qcom"
 	fi
-	stage_deb_bundle "${mnt}" "ssc-debs" hexagonrpcd
+	stage_deb_bundle "${mnt}" "ssc-debs" hexagonrpcd libhexagonrpc0.4 iio-sensor-proxy
 	stage_deb_bundle "${mnt}" "ui-debs" upower "file:/usr/share/backgrounds/gnome/blobs-d.svg" gnome-console gnome-system-monitor
 	stage_deb_bundle "${mnt}" "audio-debs" alsa-ucm-conf
 	stage_deb_bundle "${mnt}" "camera-debs" megapixels imagemagick libimage-exiftool-perl

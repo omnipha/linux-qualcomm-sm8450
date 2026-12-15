@@ -100,23 +100,16 @@ In addition to `boot.img` and `vendor_boot.img` (using the stock-`dtb0`-based hy
 When `ROOTFS_IMG` exists, `scripts/build-gt2pro-set.sh` looks for these optional non-git directories under `OUT_DIR` (default `out/`):
 
 - **`out/firmware/qcom/`**: copied to `/lib/firmware/qcom/` inside `ROOTFS_IMG` (Qualcomm DSP/GPU/WLAN/BT firmware blobs extracted from stock images or copied from `/lib/firmware/qcom/` on a provisioned unit).
-- **`out/ssc-debs/*.deb`**: copied to `/opt/ssc-debs/` inside `ROOTFS_IMG` and installed via `chroot dpkg -i --force-confold` if `hexagonrpcd` is not yet installed (with `gt2pro-early-setup` providing a first-boot fallback). On a Debian `forky` host (`arm64`, or with `dpkg --add-architecture arm64`), populate `out/ssc-debs/` with the SLPI/SSC stack and its direct runtime dependencies:
+- **`out/ssc-debs/*.deb`**: unmanifested bundle (no `bundles/*.manifest`) verified via bundle-local `VERSIONS` + `SHA256SUMS` (`--require-versions` in [`scripts/build-gt2pro-set.sh`](../../scripts/build-gt2pro-set.sh) and `gt2pro-early-setup`), copied to `/opt/ssc-debs/` inside `ROOTFS_IMG`, and installed via `chroot dpkg -i -G --force-confold` whenever any bundle package is missing or older than the bundle (with `gt2pro-early-setup` providing a verified first-boot fallback). Populate `out/ssc-debs/` reproducibly with the pinned patched `hexagonrpcd` (`0.4.0-2+sm8450.6`), `libhexagonrpc0.4` (`0.4.0-2+sm8450.6`), `iio-sensor-proxy` (`3.9-1+sm8450.2`), and their `12` verified `forky/main` runtime dependencies using [`gt2pro-ssc-debs-build`](gt2pro-ssc-debs-build) (which verifies all `.dsc`/`.debian.tar.xz`/`.deb` SHA-256 checksums, tracked patches under [`patches/`](patches/), and zero `RPATH`/`RUNPATH`, writes `VERSIONS` + `SHA256SUMS`, and updates `out/dist/SHA256SUMS` via `--update-ssc-sha256`):
 
   ```sh
-  mkdir -p out/ssc-debs
-  (
-    cd out/ssc-debs
-    apt-get download \
-      hexagonrpcd:arm64 libhexagonrpc0.4:arm64 \
-      libssc2:arm64 libssc-bin:arm64 \
-      iio-sensor-proxy:arm64 \
-      qrtr-tools:arm64 libqrtr1:arm64 libqrtr-glib0:arm64 \
-      protection-domain-mapper:arm64 tqftpserv:arm64 \
-      libprotobuf-c1:arm64 \
-      libqmi-glib5:arm64 libqmi-proxy:arm64 \
-      libmbim-glib4:arm64 libmbim-proxy:arm64
-  )
+  # Stage and verify the patched offline ssc-debs bundle (15 .debs + source identity):
+  ./Documentation/realme-gt2pro/gt2pro-ssc-debs-build
+  ./Documentation/realme-gt2pro/gt2pro-deb-bundle verify --name ssc-debs --src out/ssc-debs \
+    --require-versions --check hexagonrpcd --check libhexagonrpc0.4 --check iio-sensor-proxy
   ```
+
+  On stock/missing/partial sensor package installations (when `out/ssc-debs` is absent or unpatched), [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync) and `gt2pro-early-setup` retain the working local drop-in fallback (`hexagonrpcd.service.d/override.conf`, `iio-sensor-proxy.service.d/10-gt2pro-ssc.conf`, `81-gt2pro-iio-sensor-proxy.rules`, and `gt2pro-sensor-proxy-fix.so`); only when `dpkg-query` verifies `hexagonrpcd >= 0.4.0-2+sm8450.6`, `libhexagonrpc0.4 >= 0.4.0-2+sm8450.6`, and `iio-sensor-proxy >= 3.9-1+sm8450.2` are those managed sensor workarounds suppressed and safely backed up before retirement.
 
 - **`out/ui-debs/*.deb`**: verified against [`bundles/ui-debs.manifest`](bundles/ui-debs.manifest) (`22` `.deb`s, `42.52 MiB`), copied to `/opt/ui-debs/` inside `ROOTFS_IMG`, and installed via `chroot dpkg -i --force-confold` if `upower`, `gnome-backgrounds` (`blobs-d.svg`), `gnome-console`, or `gnome-system-monitor` is not yet installed (with `gt2pro-early-setup` providing a verified first-boot fallback alongside `/opt/wifi-debs/` for `iw` and `rfkill`). Populate `out/ui-debs/` from the pinned Debian `forky/main arm64` snapshot (`libupower-glib3`, `libgudev-1.0-0`, and `libpolkit-gobject-1-0` are already in the base `debian-rootfs-ui-arm64.img`, so only the `22` non-base packages are required; include those three too if starting from a slimmer base):
 
