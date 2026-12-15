@@ -181,6 +181,42 @@ Fetched the three unmodified Debian `forky/main` source packages into user-owned
      - `megapixels_2.1.0-1+sm8450.1.debian.tar.xz` (`16436` B): `1f565ba6edd484e74a0856b40dfd3ae66d2c8f431ae5628284a780bd5fb98304`
      - `megapixels_2.1.0.orig.tar.gz` (`1794289` B): `8f00d44f9e03fe108d29fcb60f67cfc8bb846994f96d3712116b6b3ad62535e3`
 
+## Isolated Debian Binary Package Rebuild & Comparison (`2026-12-15`)
+
+Rebuilt all three staged `.dsc` packages sequentially in dependency order (`libdng` -> `libmegapixels` -> `megapixels`) into local `.deb` artifacts strictly under `/home/user/sm8450-116-env/debbuild/` using `dpkg-buildpackage -us -uc -b -d` with unpacked `forky/main arm64` build tools (`debhelper 14.5`, `scdoc 1.11.5`, `dwz 0.17-1`, `meson 1.12.1`, `ninja 1.13.2`, `pkgconf 2.5.1`, `gcc 16.2.0`), isolated sysroot staging of newly built `-dev`/runtime packages, and `-S` `dpkg-shlibdeps` staging for `libdng1` and `libmegapixels1`. Installed system packages (`dpkg -V megapixels libmegapixels1 libdng1` clean), `/usr`, `/etc`, `/usr/local`, `/home/user/sm8450-116-env/prefix`, and `/home/user/sm8450-116-env/srcpkg/*.dsc` remain untouched.
+
+### Build Exit Codes & Output Artifacts
+
+1. **`libdng`** (`0.2.2-1+sm8450.1`, `dpkg-buildpackage` exit code `0`, `meson test` `4/4` passed):
+   - `libdng1_0.2.2-1+sm8450.1_arm64.deb` (`libdng1`, `0.2.2-1+sm8450.1`, `arm64`, `12472` B): `e5eb51afca4b3991af922f87d25dd2bff6736006f192a131f90401648a51b116`
+   - `libdng1-dbgsym_0.2.2-1+sm8450.1_arm64.deb` (`libdng1-dbgsym`, `0.2.2-1+sm8450.1`, `arm64`, `22860` B): `858bb38edb144c4e598059081916f16185fe891488197073b34ce75146bb605f`
+   - `libdng-dev_0.2.2-1+sm8450.1_arm64.deb` (`libdng-dev`, `0.2.2-1+sm8450.1`, `arm64`, `4516` B): `e66f49566d36dd11e79699c1c328aeceae968a708f420187e88d60c3db266aac`
+   - `libdng-utils_0.2.2-1+sm8450.1_arm64.deb` (`libdng-utils`, `0.2.2-1+sm8450.1`, `arm64`, `10420` B): `9ba9d85e94d2c672d1f36a22662fc67a8347aa5cee034d2472ba375519dc8248`
+   - `libdng-utils-dbgsym_0.2.2-1+sm8450.1_arm64.deb` (`libdng-utils-dbgsym`, `0.2.2-1+sm8450.1`, `arm64`, `15424` B): `67218986fa2e34bdc6b2661de8a909c947bb82289529842232d79c96abadb948`
+2. **`libmegapixels`** (`0.2.3-1+sm8450.1`, `dpkg-buildpackage` exit code `0`, `meson test` `1/1` passed, `DPKG_GENSYMBOLS_CHECK_LEVEL=4` clean):
+   - `libmegapixels1_0.2.3-1+sm8450.1_arm64.deb` (`libmegapixels1`, `0.2.3-1+sm8450.1`, `arm64`, `20840` B): `756f7abc02a5c9869b725ed253b7f6cbf098fd5f05886fea236378df3a135d06`
+   - `libmegapixels1-dbgsym_0.2.3-1+sm8450.1_arm64.deb` (`libmegapixels1-dbgsym`, `0.2.3-1+sm8450.1`, `arm64`, `39684` B): `894448b86e2aad21c51cc52c492a0bb8d5e7fc99031654580775c1eb9eea7888`
+   - `libmegapixels-dev_0.2.3-1+sm8450.1_arm64.deb` (`libmegapixels-dev`, `0.2.3-1+sm8450.1`, `arm64`, `4472` B): `539cc636685ee81dcf86e18b4ca32d39ffc44a4b43aad9def9aad82cc299ce0c`
+   - `libmegapixels-utils_0.2.3-1+sm8450.1_arm64.deb` (`libmegapixels-utils`, `0.2.3-1+sm8450.1`, `arm64`, `13284` B): `19dd2ddf1c1edc60dc9309ff1f33c2d52f56e6d275c8031f7b914cf6afa75921`
+   - `libmegapixels-utils-dbgsym_0.2.3-1+sm8450.1_arm64.deb` (`libmegapixels-utils-dbgsym`, `0.2.3-1+sm8450.1`, `arm64`, `41944` B): `5ddd246c08d05a47e00d54a07a353ed8e8703a1a4a322ab0852ed966ae10f526`
+3. **`megapixels`** (`2.1.0-1+sm8450.1`, `dpkg-buildpackage` exit code `0`, `meson test` `No tests defined.`):
+   - `megapixels_2.1.0-1+sm8450.1_arm64.deb` (`megapixels`, `2.1.0-1+sm8450.1`, `arm64`, `1396668` B): `dd2ce4d81ce06eb1bfcb0abd82555ca1ad33594389ce421d3095136b07b7c9fb`
+   - `megapixels-dbgsym_2.1.0-1+sm8450.1_arm64.deb` (`megapixels-dbgsym`, `2.1.0-1+sm8450.1`, `arm64`, `152308` B): `ce1bee3a6ab798fb84b158add464fe455a41b4e9c18403b0a710a9ba4bb4b052`
+
+### `dpkg-deb --info` & `dpkg-deb --contents` Comparison vs Installed Packages
+
+Compared against the unmodified installed Debian `forky/main arm64` `.deb`s (`libdng1_0.2.2-1_arm64.deb` sha256 `ca004975a3975494d6f32a4bc62e5802050ad8fde9012a9bb2d12216e49674bb`, `libmegapixels1_0.2.3-1+b1_arm64.deb` sha256 `59eddf98cdedab22374a43fb1b01ebb0c48b531e0f002ef8af38a3e25ecc9911`, `megapixels_2.1.0-1_arm64.deb` sha256 `b8480c08e9d02d8e968d56672051fffb877d856b7df7d8f2a66fb66500c142c2`):
+
+- **`libdng1` (`0.2.2-1` vs `0.2.2-1+sm8450.1`):**
+  - `dpkg-deb --info`: `Version` `0.2.2-1` -> `0.2.2-1+sm8450.1`, `Installed-Size` `83` -> `84` KB, `.deb` size `12064` -> `12472` B; `Depends: libc6 (>= 2.17), libtiff6 (>= 4.5.0~rc1)` unchanged.
+  - `dpkg-deb --contents` / file diff: identical `9`-entry tree; changed files are `./usr/lib/aarch64-linux-gnu/libdng.so.1.2.0` (`67512` B `27c2aabc...` -> `67632` B `da39237c...`, zero `RPATH`/`RUNPATH`) and `./usr/share/doc/libdng1/changelog.Debian.gz` (`367` -> `605` B); `copyright` (`2231` B) and `libdng.so.1` symlink target unchanged.
+- **`libmegapixels1` (`0.2.3-1+b1` vs `0.2.3-1+sm8450.1`):**
+  - `dpkg-deb --info`: `Source: libmegapixels (0.2.3-1)` + `Version: 0.2.3-1+b1` -> `Source: libmegapixels` + `Version: 0.2.3-1+sm8450.1`, `.deb` size `19116` -> `20840` B, `symbols` `52` lines (`1877` B) -> `61` lines (`2358` B, adding the `9` `0002` flash/torch symbols at `0.2.3-1+sm8450.1`); `Installed-Size: 117` and `Depends: libc6 (>= 2.38), libconfig15 (>= 1.8.2+ds)` unchanged.
+  - `dpkg-deb --contents` / file diff: `22` entries vs `21` entries (binNMU `./usr/share/doc/libmegapixels1/changelog.Debian.arm64.gz` `224` B absent in source build); changed files are `./usr/lib/aarch64-linux-gnu/libmegapixels.so.1.1.0` (`67680` B in both, `030a7718...` -> `75f4be64...`, zero `RPATH`/`RUNPATH`) and `./usr/share/doc/libmegapixels1/changelog.Debian.gz` (`384` -> `602` B); `copyright` (`1975` B) and all `13` `/usr/share/megapixels/config/*.conf` files byte-identical.
+- **`megapixels` (`2.1.0-1` vs `2.1.0-1+sm8450.1`):**
+  - `dpkg-deb --info`: `Version` `2.1.0-1` -> `2.1.0-1+sm8450.1`, `.deb` size `1396868` -> `1396668` B, `Installed-Size: 2490` unchanged; `Depends` updated `libc6 (>= 2.38)` -> `libc6 (>= 2.43)` and `libmegapixels1 (>= 0.2.0)` -> `libmegapixels1 (>= 0.2.3-1+sm8450.1)`.
+  - `dpkg-deb --contents` / file diff: identical `29`-entry tree; changed files are `./usr/bin/megapixels` (`266560` B `1c81f468...` -> `266600` B `c71c4e91...`, zero `RPATH`/`RUNPATH`), `./usr/libexec/megapixels/movie_audio_rec` (`67888` B in both, `ad9a107e...` -> `4473c8fb...`, recompiled), `./usr/libexec/megapixels/mpegize.py` (`16589` B `2fa63509...` -> `17463` B `86d9b42d...`, patch `0006`), `./usr/share/megapixels/movie.sh` (`777` B `16a2b4a9...` -> `835` B `9564a4cf...`, patch `0006`), and `./usr/share/doc/megapixels/changelog.Debian.gz` (`2051` -> `1480` B, `2.1.0-1+sm8450.1` entry prepended + `debhelper 14.5` pre-`2023` changelog trimming); all `18` remaining data/config/copyright files byte-identical.
+
 ## Acceptance Criteria Before Retiring Local `LD_PRELOAD` Fixes
 
 Keep all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries and `/usr/local/bin/megapixels` in place until Debian `forky/main arm64` packages ship all five fixes and each item is re-measured on `mb009` with `dpkg -V megapixels libmegapixels1 libdng1` clean and `LD_PRELOAD` unset:
