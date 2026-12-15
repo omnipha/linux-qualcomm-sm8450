@@ -1,0 +1,35 @@
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 18:22:00 +0000
+Subject: [PATCH] debian: match qcom,waipio for sdsp and add Restart=on-failure
+
+On SM8450 hybrid-DTB boots (stock ABL + dtbo_ferrari),
+/proc/device-tree/compatible exposes qcom,waipio-mtp / qcom,waipio rather
+than qcom,sm8450. Match "qcom,waipio" alongside "qcom,sm8450" in
+debian/bin/hexagonrpcd so SDSP is selected without local overrides, and
+configure Restart=on-failure in debian/hexagonrpcd.service.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+--- a/debian/bin/hexagonrpcd
++++ b/debian/bin/hexagonrpcd
+@@ -8,7 +8,7 @@
+ 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-adsp-secure"}
+ 				break
+ 				;;
+-			"qcom,sdm845"|"qcom,sm8450")
++			"qcom,sdm845"|"qcom,sm8450"|"qcom,waipio")
+ 				hexagonrpcd_device=${hexagonrpcd_device:-"/dev/fastrpc-sdsp"}
+ 				hexagonrpcd_dsp=${hexagonrpcd_dsp:-"sdsp"}
+ 				break
+--- a/debian/hexagonrpcd.service
++++ b/debian/hexagonrpcd.service
+@@ -33,6 +33,8 @@
+ CapabilityBoundingSet=
+ ExecStart=/usr/bin/hexagonrpcd
+ User=fastrpc
++Restart=on-failure
++RestartSec=2
+ Group=fastrpc
+ 
+ [Install]

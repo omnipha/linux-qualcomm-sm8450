@@ -1,0 +1,114 @@
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 18:24:00 +0000
+Subject: [PATCH 3/3] udev/systemd: set SM8450 ACCEL_MOUNT_MATRIX and order after hexagonrpcd
+
+SLPI bmi26x on realme GT 2 Pro (SM8450) emits Android-frame proper
+acceleration (X and Y negated relative to Linux IIO / iio-sensor-proxy).
+Set ACCEL_MOUNT_MATRIX="-1, 0, 0; 0, -1, 0; 0, 0, 1" on fastrpc-sdsp
+when devicetree compatible matches realme,gt2pro, qcom,sm8450, or
+qcom,waipio so iio-sensor-proxy applies the mount matrix natively via
+drv-ssc-accel without LD_PRELOAD, and order iio-sensor-proxy.service
+After=hexagonrpcd.service (weak ordering).
+
+Add udev devicetree-compatible and mount-matrix regression tests in
+tests/integration-test.py.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Ref: omnipha/linux-qualcomm-sm8450#104
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+--- a/data/80-iio-sensor-proxy.rules
++++ b/data/80-iio-sensor-proxy.rules
+@@ -23,6 +23,7 @@
+ # These DSPs expose itself as /dev/fastrpc-* in the misc subsystem.
+ SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-light ssc-compass"
+ SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-light ssc-proximity ssc-compass"
++SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{ACCEL_MOUNT_MATRIX}=="", ATTR{[devicetree/base]compatible}=="realme,gt2pro*|qcom,sm8450*|qcom,waipio*", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"
+ 
+ ENV{IIO_SENSOR_PROXY_TYPE}=="", GOTO="iio_sensor_proxy_end"
+ 
+--- a/data/iio-sensor-proxy.service.in
++++ b/data/iio-sensor-proxy.service.in
+@@ -1,5 +1,6 @@
+ [Unit]
+ Description=IIO Sensor Proxy service
++After=hexagonrpcd.service
+ 
+ [Service]
+ Type=dbus
+--- a/tests/integration-test.py
++++ b/tests/integration-test.py
+@@ -1070,14 +1070,20 @@
+             env = os.environ.copy()
+             env['UMOCKDEV_DIR'] = self.testbed.get_root_dir()
+ 
+-            def run_udev(devpath):
++            def run_udev(devpath, compat_bytes=None):
++                compat_path = ''
++                if compat_bytes is not None and os.path.exists('/sys/firmware/devicetree/base/compatible'):
++                    compat_path = os.path.join(rules_dir, 'compatible')
++                    with open(compat_path, 'wb') as cf:
++                        cf.write(compat_bytes)
+                 cmd = [
+                     'unshare', '-U', '-r', '-m', 'sh', '-c',
+                     'mount -t tmpfs tmpfs /etc/udev/rules.d && '
+                     'mount -t tmpfs tmpfs /usr/lib/udev/rules.d && '
++                    'if [ -n "$3" ]; then mount --bind "$3" /sys/firmware/devicetree/base/compatible; fi && '
+                     'cp "$1/80-iio-sensor-proxy.rules" /usr/lib/udev/rules.d/ && '
+                     'udevadm test --action=add "$2"',
+-                    'sh', rules_dir, devpath,
++                    'sh', rules_dir, devpath, compat_path,
+                 ]
+                 res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                 self.assertEqual(res.returncode, 0, res.stderr)
+@@ -1087,9 +1093,50 @@
+             self.assertIn('IIO_SENSOR_PROXY_TYPE=ssc-accel ssc-light ssc-proximity ssc-compass', out_sdsp)
+             self.assertIn('SYSTEMD_WANTS=iio-sensor-proxy.service', out_sdsp)
+ 
++            if os.path.exists('/sys/firmware/devicetree/base/compatible'):
++                for compat in (b'realme,gt2pro\x00qcom,sm8450\x00', b'qcom,waipio-mtp\x00qcom,waipio\x00qcom,mtp\x00'):
++                    out_dt = run_udev(sdsp, compat)
++                    self.assertIn('ACCEL_MOUNT_MATRIX=-1, 0, 0; 0, -1, 0; 0, 0, 1', out_dt)
++                out_other = run_udev(sdsp, b'qcom,sdm845\x00')
++                self.assertNotIn('ACCEL_MOUNT_MATRIX=', out_other)
++
+             out_sec = run_udev(sdsp_sec)
+             self.assertNotIn('IIO_SENSOR_PROXY_TYPE=', out_sec)
+             self.assertNotIn('SYSTEMD_WANTS=iio-sensor-proxy.service', out_sec)
++            self.assertNotIn('ACCEL_MOUNT_MATRIX=', out_sec)
++
++    def test_accel_mount_matrix_invert_xy(self):
++        '''ACCEL_MOUNT_MATRIX -1,0,0;0,-1,0;0,0,1 maps SLPI upright (+Y) to normal'''
++        accel = self.testbed.add_device('iio', 'iio-accel', None,
++            ['in_accel_x_raw', '0.9',
++             'in_accel_y_raw', '9.6',
++             'in_accel_z_raw', '2.7',
++             'in_accel_scale', '1',
++             'sampling_frequency', '5.2',
++             'name', 'IIO Test Accelerometer'],
++            ['NAME', '"IIO Accelerometer"',
++             'IIO_SENSOR_PROXY_TYPE', 'iio-poll-accel',
++             'ACCEL_MOUNT_MATRIX', '-1, 0, 0; 0, -1, 0; 0, 0, 1']
++        )
++        self.start_daemon()
++        try:
++            self.proxy.ClaimAccelerometer()
++            self.assertEventually(lambda: self.get_dbus_property('AccelerometerOrientation') == 'normal')
++            self.assertEqual(self.get_dbus_property('AccelerometerTilt'), 'vertical')
++
++            self.testbed.set_attribute(accel, 'in_accel_x_raw', '-9.81')
++            self.testbed.set_attribute(accel, 'in_accel_y_raw', '0')
++            self.testbed.set_attribute(accel, 'in_accel_z_raw', '0')
++            self.assertEventually(lambda: self.get_dbus_property('AccelerometerOrientation') == 'left-up')
++
++            self.testbed.set_attribute(accel, 'in_accel_x_raw', '9.81')
++            self.assertEventually(lambda: self.get_dbus_property('AccelerometerOrientation') == 'right-up')
++
++            self.testbed.set_attribute(accel, 'in_accel_x_raw', '0')
++            self.testbed.set_attribute(accel, 'in_accel_y_raw', '-9.81')
++            self.assertEventually(lambda: self.get_dbus_property('AccelerometerOrientation') == 'bottom-up')
++        finally:
++            self.stop_daemon()
+ 
+     #
+     # Helper methods

@@ -140,9 +140,27 @@ ensure_identity_placement "ak0991x_0_platform.placement" "sns_ak0991x"
 ensure_cfg_identity_placement "waipio_qrd_bmi26x.json"
 ensure_cfg_identity_placement "waipio_qrd_ak0991x.json"
 
-if getent group fastrpc >/dev/null 2>&1; then
-	chown -R root:fastrpc "${SENSORS_DIR}"
-else
-	chown -R root:root "${SENSORS_DIR}"
+FASTRPC_USER="${FASTRPC_USER:-fastrpc}"
+FASTRPC_GROUP="${FASTRPC_GROUP:-fastrpc}"
+
+if [ "$(id -u)" -eq 0 ]; then
+	if getent group "${FASTRPC_GROUP}" >/dev/null 2>&1; then
+		chown -R "root:${FASTRPC_GROUP}" "${SENSORS_DIR}"
+	else
+		chown -R root:root "${SENSORS_DIR}"
+	fi
 fi
-chmod -R a+rX "${SENSORS_DIR}"
+chmod -R u+rwX,go=rX "${SENSORS_DIR}"
+
+# hexagonrpcd runs as User=fastrpc Group=fastrpc with ReadWritePaths scoped to
+# ${REG_ROOT}; keep socinfo/config read-only and grant fastrpc write access
+# only on the nested registry root and subdir.
+if [ "$(id -u)" -eq 0 ]; then
+	if id -u "${FASTRPC_USER}" >/dev/null 2>&1 && getent group "${FASTRPC_GROUP}" >/dev/null 2>&1; then
+		chown -R "${FASTRPC_USER}:${FASTRPC_GROUP}" "${REG_ROOT}"
+		chmod -R u+rwX,go=rX "${REG_ROOT}"
+	elif getent group "${FASTRPC_GROUP}" >/dev/null 2>&1; then
+		chown -R "root:${FASTRPC_GROUP}" "${REG_ROOT}"
+		chmod -R ug+rwX,o=rX "${REG_ROOT}"
+	fi
+fi

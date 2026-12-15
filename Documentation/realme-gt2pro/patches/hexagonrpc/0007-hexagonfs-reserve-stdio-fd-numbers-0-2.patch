@@ -1,0 +1,39 @@
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Tue, 15 Dec 2026 18:31:00 +0000
+Subject: [PATCH] hexagonfs: reserve fd numbers 0..2 so SLPI never receives stdio fd 2
+
+When <fw_dir>/acdb/ is absent, fastrpc_apps_std_init() fails to open
+/vendor/etc/acdbdata/ and only occupies fds[0] and fds[1], causing the
+first apps_std_fopen_with_env() call to return fd=2. On SM8450 SLPI,
+sns_registry skips fwrite/fclose on fd=2 and immediately calls frename()
+on the empty temp.json, truncating live calibration files (observed on
+alsps_platform.prox.fac_cal, 463 B -> 0 B).
+
+Reserve slots 0..2 in allocate_file_number() so allocated fds are always
+>= 3, and assert fd >= 3 in tests/test_apps_std.c.
+
+Ref: omnipha/linux-qualcomm-sm8450#73
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+--- a/hexagonrpcd/hexagonfs.c
++++ b/hexagonrpcd/hexagonfs.c
+@@ -105,7 +105,8 @@
+ {
+ 	size_t i;
+ 
+-	for (i = 0; i < HEXAGONFS_MAX_FD; i++) {
++	/* Reserve 0..2 (stdin/stdout/stderr) so SLPI never treats fd 2 as stdio. */
++	for (i = 3; i < HEXAGONFS_MAX_FD; i++) {
+ 		if (fds[i] == NULL) {
+ 			fd->is_assigned = true;
+ 			fds[i] = fd;
+--- a/tests/test_apps_std.c
++++ b/tests/test_apps_std.c
+@@ -999,6 +999,7 @@
+ 	ASSERT_EQ_U32(rpc_fopen_env(iface, "ADSP_LIBRARY_PATH",
+ 				    "/mnt/vendor/persist/sensors/registry/registry/../temp.json",
+ 				    "w", &fd), AEE_SUCCESS);
++	ASSERT_TRUE(fd >= 3);
+ 	ASSERT_EQ_U32(rpc_fwrite(iface, fd, "{\"flat\":1}\n", 11, &n, &eof), AEE_SUCCESS);
+ 	ASSERT_EQ_U32(rpc_fclose(iface, fd), AEE_SUCCESS);
+ 	snprintf(p, sizeof(p), "%s/sensors/registry/temp.json", fx->fw_b);

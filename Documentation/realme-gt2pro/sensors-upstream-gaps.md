@@ -259,3 +259,44 @@ Keep all three local drop-ins active until every item in the corresponding group
    - `hexagonrpcd` resolves `..` `sns_reg_version` paths cleanly (`0` `sns_reg_version: No such file or directory` and `0` `sns_reg_version for writing` lines) and host `sensors/registry` file depth matches `rpcd_builder.c` (`SENSORS_REGISTRY`), AND either `hexagonrpcd` handles SLPI `temp.json` writes / read-only registry cleanly or `iio-sensor-proxy`/`libssc` cold-boot SUID discovery succeeds beyond SLPI registry startup without `ExecStartPre` `ssccli` retry overrides (verified via rebuilt-package cold boot).
    - `iio-sensor-proxy` either owns `net.hadess.SensorProxy` after `find_sensors()` or broadcasts `PropertiesChanged` on `Has*` updates so already-running `deck`, `gsd-power`, and `gsd-media-keys` claim sensors on cold boot without `LD_PRELOAD`.
    - Upright SLPI accel axis orientation (`#104`: `normal` when upright, verified via `monitor-sensor` and `deck`/`keel` `DisplayConfig` transform `0`) is handled cleanly without `gt2pro-sensor-proxy-fix.so` X/Y negation.
+
+## Live Package Installation & Service-Restart Verification (`2026-12-15`)
+
+Verified live on `mb009` (`RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `20a23f5c-4223-422f-8b18-48e21095b58a`, `cold` mode) with all local sensor drop-in workarounds disabled and without touching `deck`, `keel`, `rudder`, network, or graphics services. A private mode-`700` rollback backup (`/home/user/sm8450-73-rollback/`) holds the stock `.deb`s (`hexagonrpcd_0.4.0-2` `cc35eb45...`, `libhexagonrpc0.4_0.4.0-2` `c89ec3fa...`, `iio-sensor-proxy_3.9-1` `a72d111c...`), the three removed override/udev files, `gt2pro-sensor-proxy-fix.so`, `gt2pro-sensors-init`, and a pre-install snapshot of `/var/lib/droid-juicer/sensors/sensors/registry/`.
+
+### Live Integration Gaps Closed
+
+1. **Hybrid-DTB `qcom,waipio` selection & systemd restart in `hexagonrpcd` (`0006`):** Live `/proc/device-tree/compatible` on `mb009` exposes `qcom,waipio-mtp qcom,waipio qcom,mtp` rather than `qcom,sm8450`. [patches/hexagonrpc/0006-debian-bin-hexagonrpcd-select-sdsp-for-qcom-waipio.patch](patches/hexagonrpc/0006-debian-bin-hexagonrpcd-select-sdsp-for-qcom-waipio.patch) (`1167` B, `431311a2104a9462018b7694740e58b7a5bce3e5853ef045096a8ecb4e68104a`) adds `"qcom,waipio"` alongside `"qcom,sm8450"` in `debian/bin/hexagonrpcd` and adds `Restart=on-failure` / `RestartSec=2` to `debian/hexagonrpcd.service`.
+2. **SLPI `fd == 2` stdio truncation bug in `hexagonfs` (`0007`):** When `<fw_dir>/acdb/` is absent, `fastrpc_apps_std_init()` fails to open `/vendor/etc/acdbdata/` and leaves slot `2` free; the first `apps_std_fopen_with_env()` returns `fd=2`. Live `HEXAGONRPC_VERBOSE` + RPC tracing showed SM8450 SLPI `sns_registry` skips `fwrite`/`fclose` on `fd=2` and immediately calls `frename(temp.json, alsps_platform.prox.fac_cal)`, truncating the `463` B proximity factory calibration file to `0` B. [patches/hexagonrpc/0007-hexagonfs-reserve-stdio-fd-numbers-0-2.patch](patches/hexagonrpc/0007-hexagonfs-reserve-stdio-fd-numbers-0-2.patch) (`1583` B, `a52f642ce7f956c72c6ad9d42432ef992c7105efbfe6fc5b136fbda0c8558eb3`) reserves slots `0..2` in `allocate_file_number()` so allocated fds are always `>= 3`, and adds a `fd >= 3` assertion in `tests/test_apps_std.c`.
+3. **Native `ACCEL_MOUNT_MATRIX` (`#104`) & `hexagonrpcd` ordering in `iio-sensor-proxy` (`0003`):** [patches/iio-sensor-proxy/0003-udev-set-sm8450-accel-mount-matrix-and-order-after-h.patch](patches/iio-sensor-proxy/0003-udev-set-sm8450-accel-mount-matrix-and-order-after-h.patch) (`5746` B, `6d7dcfaabf3c110ae40ed74a7563540dbfcca21dcac687afee9ae37deed92b92`) sets `ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"` on `fastrpc-sdsp` when `ATTR{[devicetree/base]compatible}` matches `realme,gt2pro*|qcom,sm8450*|qcom,waipio*` (and `ACCEL_MOUNT_MATRIX` is unset), adds `After=hexagonrpcd.service` to `data/iio-sensor-proxy.service.in`, and adds DT-compatible udev and mount-matrix X/Y-inversion tests in `tests/integration-test.py`.
+4. **Host registry ownership in [`gt2pro-sensors-init`](gt2pro-sensors-init):** Updated to grant `fastrpc:fastrpc` `u+rwX,go=rX` recursively on `${REG_ROOT}` (`/var/lib/droid-juicer/sensors/sensors/registry`, including `registry/`) while keeping `socinfo/`, `sensors/config/`, and `sensors/sns_reg.conf` `root:fastrpc` read-only (`u+rwX,go=rX`), with regression coverage in [`tools/testing/gt2pro/test_sensors_init.py`](../../tools/testing/gt2pro/test_sensors_init.py).
+
+### Built & Installed Package Identity (SHA-256)
+
+- **`hexagonrpc 0.4.0-2+sm8450.5` (intermediate `qcom,waipio` wrapper build; `meson test` `3/3`, `systemd-analyze verify` `rc=0`, zero `RPATH`/`RUNPATH`):**
+  - `hexagonrpc_0.4.0-2+sm8450.5.dsc` (`1390` B): `664399cca7f0e86c69dcdfa09fa2f6675f38e5adc58f93986db76961b08acdc6`
+  - `hexagonrpc_0.4.0-2+sm8450.5.debian.tar.xz` (`29296` B): `48356f1a6e962ce92f45b9508524262f0d13d9dd52e55e09900acf8f7fe16f30`
+  - `hexagonrpcd_0.4.0-2+sm8450.5_arm64.deb` (`30148` B): `a763631bbee1da904be9dbea8e58a7407251062c02606e24aaa6289bc8b5d189`
+  - `libhexagonrpc0.4_0.4.0-2+sm8450.5_arm64.deb` (`8172` B): `f97f64c2b97092cc9d3a0c3587a4b0a791f83b7441ff4eecd64384cc3688909e`
+- **`hexagonrpc 0.4.0-2+sm8450.6` (installed live; `meson test` `3/3`, `systemd-analyze verify` `rc=0`, zero `RPATH`/`RUNPATH`):**
+  - `hexagonrpc_0.4.0-2+sm8450.6.dsc` (`1390` B): `9b9c10bda8ad0c9799c1eb1099c88d42e74fb41ced7492b20f52b56f11a62536`
+  - `hexagonrpc_0.4.0-2+sm8450.6.debian.tar.xz` (`29808` B): `4bc4cd1a53c8148a41fd296a523d663f92aa0c13ea4d846992417d3e48f7d4c6`
+  - `hexagonrpcd_0.4.0-2+sm8450.6_arm64.deb` (`30288` B): `63f116023b8dc6ce222a2eb9349ab308c4b7701e87ad58c9d2fd200647aaba23`
+  - `libhexagonrpc0.4_0.4.0-2+sm8450.6_arm64.deb` (`8328` B): `b424491163070e1f3740b6f1534467f9d5e9c95245e69bb1dfaf6f6dc8cd32c5`
+  - `libhexagonrpc-dev_0.4.0-2+sm8450.6_arm64.deb` (`6380` B): `276feb84e112bffd8408fa646036ed86622d8dbe75862f12241824ac3400d63c`
+- **`iio-sensor-proxy 3.9-1+sm8450.2` (installed live; `meson test` `3/3`, `integration-test.py` `24/24` against `debroot`, `systemd-analyze verify` `rc=0`, zero `RPATH`/`RUNPATH`):**
+  - `iio-sensor-proxy_3.9-1+sm8450.2.dsc` (`1289` B): `153ed4ca49e53e210a47d46aaf321ee28526bacbf210f0623adaa05786fa8f4c`
+  - `iio-sensor-proxy_3.9-1+sm8450.2.debian.tar.xz` (`12560` B): `fcb7c0138fb56764a127022caf2a8aafde941a74c1813cbeac82c7890abe247a`
+  - `iio-sensor-proxy_3.9-1+sm8450.2_arm64.deb` (`37704` B): `9f32a318bbecb35dd8ddbbc95c56219970b29287ac69b153fbb5f1c47530c9a9`
+  - `iio-sensor-proxy-dbgsym_3.9-1+sm8450.2_arm64.deb` (`115140` B): `24b7c2ac084d7fd23fcd05bda13a8e8394870fc4dd9f0bd7dd308c57c70a6869`
+
+### Live Service-Restart Results (Overrides Removed)
+
+- Installed `libhexagonrpc0.4` + `hexagonrpcd` `0.4.0-2+sm8450.6` and `iio-sensor-proxy` `3.9-1+sm8450.2` (`dpkg -V` clean); removed `/etc/systemd/system/hexagonrpcd.service.d/override.conf`, `/etc/systemd/system/iio-sensor-proxy.service.d/10-gt2pro-ssc.conf`, `/etc/udev/rules.d/81-gt2pro-iio-sensor-proxy.rules`, and `/usr/local/lib/gt2pro-sensor-proxy-fix.so`.
+- Synced and ran `/usr/local/sbin/gt2pro-sensors-init` (`test_sensors_init.py` `2/2` passed plus root `fastrpc` ownership check); restored `alsps_platform.prox.fac_cal` (`463` B) from rollback backup before restarting with `+sm8450.6`.
+- `udevadm info /dev/fastrpc-sdsp` reports `IIO_SENSOR_PROXY_TYPE=ssc-accel ssc-light ssc-proximity ssc-compass` and `ACCEL_MOUNT_MATRIX=-1, 0, 0; 0, -1, 0; 0, 0, 1`.
+- `hexagonrpcd` (`fastrpc:fastrpc`) runs `/usr/libexec/hexagonrpc/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /var/lib/droid-juicer/sensors/`; `iio-sensor-proxy` runs without `LD_PRELOAD` and owns `net.hadess.SensorProxy` (`:1.171`).
+- Journal since restart (`2026-12-15 18:31:18` UTC) has `0` `sns_reg_version` ENOENT lines, `0` `temp.json` / `for writing` refusal lines, and `0` `'registry' sensor unavailable` lines; `alsps_platform.prox.fac_cal` updated cleanly (`463` B, `dynamic_cali_offset` `ver: 169246`, `0` empty registry files).
+- `monitor-sensor` reported `Has accelerometer (orientation: normal, tilt: vertical)`, `Has ambient light sensor (value: 0.000000, unit: lux)`, `Has proximity sensor (near: 0)`, and `Has compass` (`233.705170`); `org.gnome.Mutter.DisplayConfig.GetCurrentState` remained at transform `0` (`1080x2412@120`).
+
+*Scope boundary (cold boot still open):* All live verification above ran via `systemctl restart` on `boot_id` `20a23f5c-4223-422f-8b18-48e21095b58a`. Cold-boot acceptance cannot be executed from within the on-device `agy` session (rebooting terminates the session before post-boot journal inspection) and remains open under `#73`.
