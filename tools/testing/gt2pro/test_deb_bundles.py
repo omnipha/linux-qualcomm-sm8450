@@ -1784,5 +1784,502 @@ class SensorMigrationTests(unittest.TestCase):
         self.assertEqual(ovl_ok.returncode, 0, f"STDOUT:\n{ovl_ok.stdout}\nSTDERR:\n{ovl_ok.stderr}")
 
 
+class CameraMigrationTests(unittest.TestCase):
+    """Isolated tests for #116 version-gated camera wrapper, fallback preservation, and rollback."""
+
+    CAMERA_PRELOADS = (
+        "gt2pro-megapixels-quit-fix",
+        "gt2pro-megapixels-stride-fix",
+        "gt2pro-megapixels-mono-fix",
+        "gt2pro-megapixels-flash-fix",
+        "gt2pro-megapixels-dcp-fix",
+    )
+
+    LEGACY_WRAPPER_TEXT = textwrap.dedent("""\
+        #!/bin/sh
+        set -eu
+        for fix in \\
+        \t/usr/local/lib/gt2pro-megapixels-dcp-fix.so \\
+        \t/usr/local/lib/gt2pro-megapixels-mono-fix.so \\
+        \t/usr/local/lib/gt2pro-megapixels-stride-fix.so \\
+        \t/usr/local/lib/gt2pro-megapixels-quit-fix.so \\
+        \t/usr/local/lib/gt2pro-megapixels-flash-fix.so; do
+        \tif [ -r "${fix}" ]; then
+        \t\texport LD_PRELOAD="${fix}${LD_PRELOAD:+:${LD_PRELOAD}}"
+        \tfi
+        done
+
+        mp_pid=""
+
+        reset_led() {
+        \tfor led_dir in /sys/class/leds/white:flash /sys/class/leds/amber:flash; do
+        \t\tif [ -r "${led_dir}/brightness" ] && [ -w "${led_dir}/brightness" ]; then
+        \t\t\tread -r bval < "${led_dir}/brightness" 2>/dev/null || bval="0"
+        \t\t\tif [ "${bval}" != "0" ]; then
+        \t\t\t\tprintf '0\\n' > "${led_dir}/brightness" 2>/dev/null || true
+        \t\t\tfi
+        \t\tfi
+        \t\tif [ -r "${led_dir}/flash_strobe" ] && [ -w "${led_dir}/flash_strobe" ]; then
+        \t\t\tread -r sval < "${led_dir}/flash_strobe" 2>/dev/null || sval="0"
+        \t\t\tif [ "${sval}" = "1" ]; then
+        \t\t\t\tprintf '0\\n' > "${led_dir}/flash_strobe" 2>/dev/null || true
+        \t\t\tfi
+        \t\tfi
+        \tdone
+        }
+
+        on_sig() {
+        \tif [ -n "${mp_pid}" ]; then
+        \t\tkill -TERM "${mp_pid}" 2>/dev/null || true
+        \tfi
+        }
+
+        trap on_sig INT TERM
+        trap reset_led EXIT
+
+        /usr/bin/megapixels "$@" &
+        mp_pid=$!
+        rc=0
+        wait "${mp_pid}" || rc=$?
+        exit "${rc}"
+    """)
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gt2pro-cam-mig-"))
+        self.tmp.chmod(0o755)
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.src = REPO_ROOT / "Documentation/realme-gt2pro"
+        self.arch = subprocess.check_output(
+            ["dpkg", "--print-architecture"], text=True
+        ).strip()
+
+    def _prepare_wrapper_chroot(self, name: str) -> Path:
+        root = self.tmp / name
+        for sub in (
+            "dev",
+            "etc/megapixels/config",
+            "etc/systemd/system",
+            "etc/udev/rules.d",
+            "opt",
+            "run",
+            "tmp",
+            "usr/bin",
+            "usr/lib",
+            "usr/local/bin",
+            "usr/local/lib",
+            "usr/local/sbin",
+            "usr/local/src",
+            "usr/share/glib-2.0/schemas",
+        ):
+            d = root / sub
+            d.mkdir(parents=True, exist_ok=True)
+            chmod_tree_0755(d, root)
+        init_synth_dpkg_root(root)
+        (root / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+        (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+        for link_name, target in (("bin", "usr/bin"), ("sbin", "usr/sbin"), ("lib", "usr/lib")):
+            lp = root / link_name
+            if not lp.exists():
+                lp.symlink_to(target)
+
+        copied_libs: set[str] = set()
+        for bp in (
+            "/bin/sh", "/usr/bin/awk", "/usr/bin/mawk", "/usr/bin/dpkg",
+            "/usr/bin/dpkg-query", "/usr/bin/env", "/usr/bin/printf",
+        ):
+            copy_into_chroot(Path(bp), root, copied_libs)
+
+        # Stub /usr/bin/megapixels to print LD_PRELOAD and arguments cleanly.
+        stub = root / "usr/bin/megapixels"
+        stub.write_text("#!/bin/sh\nprintf 'PRELOAD=%s\\nARGS=%s\\n' \"${LD_PRELOAD:-}\" \"$*\"\n", encoding="utf-8")
+        stub.chmod(0o755)
+        return root
+
+    def _write_cam_status(self, root: Path, pkgs: list[tuple[str, str, str]]) -> None:
+        stanzas = []
+        for pkg, ver, status in pkgs:
+            stanzas.append(
+                f"Package: {pkg}\n"
+                f"Status: {status}\n"
+                f"Priority: optional\n"
+                f"Section: misc\n"
+                f"Maintainer: Synthetic Test <test@example.invalid>\n"
+                f"Architecture: {self.arch}\n"
+                f"Version: {ver}\n"
+                f"Description: Synthetic camera test package\n"
+            )
+        (root / "var/lib/dpkg/status").write_text("\n".join(stanzas), encoding="utf-8")
+
+    def _run_sync(self, root: Path) -> subprocess.CompletedProcess[str]:
+        cmd = [str(ROOTFS_SYNC), "--root", str(root), "--src", str(self.src)]
+        if unshare_available():
+            cmd = ["unshare", "-Ur", *cmd]
+        return subprocess.run(cmd, capture_output=True, text=True)
+
+    def _run_wrapper(self, root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "unshare", "-Ur", "/usr/sbin/chroot", str(root),
+                "/usr/bin/env", "-i",
+                "PATH=/usr/local/bin:/usr/bin:/bin",
+                "/usr/local/bin/megapixels", *args,
+            ],
+            capture_output=True, text=True,
+        )
+
+    def test_wrapper_version_gating_all_package_states(self) -> None:
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        root = self._prepare_wrapper_chroot("cam-wrapper-states")
+        sync_res = self._run_sync(root)
+        self.assertEqual(sync_res.returncode, 0, sync_res.stderr)
+
+        # Ensure gt2pro-rootfs-sync generated the wrapper and compiled/staged fallback preloads.
+        self.assertTrue((root / "usr/local/bin/megapixels").is_file())
+        for name in self.CAMERA_PRELOADS:
+            self.assertTrue((root / "usr/local/src" / f"{name}.c").is_file())
+            if shutil.which("gcc") or shutil.which("clang") or shutil.which("aarch64-linux-gnu-gcc"):
+                self.assertTrue((root / "usr/local/lib" / f"{name}.so").is_file())
+            else:
+                (root / "usr/local/lib" / f"{name}.so").write_bytes(b"\x7fELF-test")
+
+        expected_preloads = ":".join([
+            "/usr/local/lib/gt2pro-megapixels-flash-fix.so",
+            "/usr/local/lib/gt2pro-megapixels-quit-fix.so",
+            "/usr/local/lib/gt2pro-megapixels-stride-fix.so",
+            "/usr/local/lib/gt2pro-megapixels-mono-fix.so",
+            "/usr/local/lib/gt2pro-megapixels-dcp-fix.so",
+        ])
+
+        preload_cases = {
+            "stock": [
+                ("megapixels", "2.1.0-1", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+b1", "install ok installed"),
+                ("libdng1", "0.2.2-1", "install ok installed"),
+            ],
+            "mixed-stock-libmegapixels": [
+                ("megapixels", "2.1.0-1+sm8450.3", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+b1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+            ],
+            "mixed-older-sm8450-megapixels": [
+                ("megapixels", "2.1.0-1+sm8450.2", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+            ],
+            "mixed-older-sm8450-libdng": [
+                ("megapixels", "2.1.0-1+sm8450.3", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.1", "install ok installed"),
+            ],
+            "missing-libdng": [
+                ("megapixels", "2.1.0-1+sm8450.3", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+            ],
+            "half-configured-megapixels": [
+                ("megapixels", "2.1.0-1+sm8450.3", "install ok half-configured"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+            ],
+            "unknown-non-sm8450-plus": [
+                ("megapixels", "2.1.0-1+unknown", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+            ],
+            "unknown-distro-2.1.0-2": [
+                ("megapixels", "2.1.0-2", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+            ],
+            "empty-status": [],
+        }
+
+        for label, pkgs in preload_cases.items():
+            with self.subTest(preload_case=label):
+                self._write_cam_status(root, pkgs)
+                res = self._run_wrapper(root, "--test-arg")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(f"PRELOAD={expected_preloads}\n", res.stdout)
+                self.assertIn("ARGS=--test-arg\n", res.stdout)
+
+        # Missing dpkg status file altogether -> must still retain preloads.
+        (root / "var/lib/dpkg/status").unlink()
+        res_nostat = self._run_wrapper(root, "--no-stat")
+        self.assertEqual(res_nostat.returncode, 0, res_nostat.stderr)
+        self.assertIn(f"PRELOAD={expected_preloads}\n", res_nostat.stdout)
+
+        unpreloaded_cases = {
+            "exact-patched": [
+                ("megapixels", "2.1.0-1+sm8450.3", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+            ],
+            "hold-patched": [
+                ("megapixels", "2.1.0-1+sm8450.3", "hold ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.1", "hold ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.2", "hold ok installed"),
+            ],
+            "newer-sm8450": [
+                ("megapixels", "2.1.0-1+sm8450.4", "install ok installed"),
+                ("libmegapixels1", "0.2.3-1+sm8450.2", "install ok installed"),
+                ("libdng1", "0.2.2-1+sm8450.3", "install ok installed"),
+            ],
+        }
+
+        for label, pkgs in unpreloaded_cases.items():
+            with self.subTest(unpreloaded_case=label):
+                self._write_cam_status(root, pkgs)
+                res = self._run_wrapper(root, "--patched")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn("PRELOAD=\n", res.stdout)
+                self.assertIn("ARGS=--patched\n", res.stdout)
+
+        # Repeated rootfs-sync on fully patched root preserves fallback .so and keeps wrapper unpreloaded.
+        res_repeat = self._run_sync(root)
+        self.assertEqual(res_repeat.returncode, 0, res_repeat.stderr)
+        for name in self.CAMERA_PRELOADS:
+            self.assertTrue((root / "usr/local/lib" / f"{name}.so").is_file())
+        res_after_sync = self._run_wrapper(root, "--after-sync")
+        self.assertEqual(res_after_sync.returncode, 0, res_after_sync.stderr)
+        self.assertIn("PRELOAD=\n", res_after_sync.stdout)
+
+    def test_rootfs_sync_upgrades_legacy_wrapper_and_preserves_custom_files(self) -> None:
+        self.assertFalse((BUNDLES_DIR / "camera-debs.manifest").exists())
+
+        # Case A: legacy unconditional wrapper (mb009 pre-migration sha256 3a00f614...) is upgraded cleanly.
+        root_legacy = self._prepare_wrapper_chroot("legacy-upgrade")
+        legacy_p = root_legacy / "usr/local/bin/megapixels"
+        legacy_p.write_text(self.LEGACY_WRAPPER_TEXT, encoding="utf-8")
+        legacy_p.chmod(0o755)
+        self.assertEqual(
+            sha256_file(legacy_p),
+            "3a00f6143bf594eacd385fdd3f3996cdb8ec219eb7634a518fb94ced15cf6961",
+        )
+        self._write_cam_status(root_legacy, [
+            ("megapixels", "2.1.0-1+sm8450.3", "install ok installed"),
+            ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+            ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+        ])
+        res_upg = self._run_sync(root_legacy)
+        self.assertEqual(res_upg.returncode, 0, res_upg.stderr)
+        self.assertIn("# gt2pro-managed-camera-wrapper", legacy_p.read_text(encoding="utf-8"))
+        self.assertTrue((root_legacy / "etc/megapixels/config/realme,gt2pro.conf").is_file())
+        self.assertTrue((root_legacy / "etc/udev/rules.d/82-gt2pro-camera-flash.rules").is_file())
+
+        # Case B: unknown custom wrapper, preload .c/.so, .dcp calibration, and custom rules are preserved.
+        root_custom = self._prepare_wrapper_chroot("custom-preserve")
+        self._write_cam_status(root_custom, [
+            ("megapixels", "2.1.0-1+sm8450.3", "install ok installed"),
+            ("libmegapixels1", "0.2.3-1+sm8450.1", "install ok installed"),
+            ("libdng1", "0.2.2-1+sm8450.2", "install ok installed"),
+        ])
+        custom_files = {
+            "usr/local/bin/megapixels": "#!/bin/sh\n# custom user wrapper\nexec /usr/bin/megapixels \"$@\"\n",
+            "usr/local/src/gt2pro-megapixels-quit-fix.c": "/* custom quit fix */\nint custom_q(void) { return 1; }\n",
+            "usr/local/lib/gt2pro-megapixels-flash-fix.so": "\x7fELF-custom-flash\n",
+            "etc/megapixels/config/qcom,waipio-mtp,Rear.dcp": "CUSTOM-DCP\n",
+            "etc/udev/rules.d/99-local.rules": "# custom udev\n",
+        }
+        for rel, content in custom_files.items():
+            p = root_custom / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        (root_custom / "usr/local/bin/megapixels").chmod(0o755)
+        custom_link = root_custom / "usr/local/lib/gt2pro-megapixels-dcp-fix.so"
+        custom_link.symlink_to("custom-dcp.so")
+
+        res_cust = self._run_sync(root_custom)
+        self.assertEqual(res_cust.returncode, 0, res_cust.stderr)
+        for rel, content in custom_files.items():
+            self.assertEqual((root_custom / rel).read_text(encoding="utf-8"), content)
+        self.assertTrue(custom_link.is_symlink())
+        self.assertEqual(os.readlink(custom_link), "custom-dcp.so")
+        self.assertIn("preserving non-managed usr/local/bin/megapixels", res_cust.stdout)
+        self.assertIn("preserving non-managed usr/local/src/gt2pro-megapixels-quit-fix.c", res_cust.stdout)
+        self.assertIn("preserving non-managed usr/local/lib/gt2pro-megapixels-flash-fix.so", res_cust.stdout)
+
+    def test_live_like_camera_upgrade_repeat_and_rollback_in_chroot(self) -> None:
+        cam_dir = REPO_ROOT / "out/camera-debs"
+        stock_debs = [
+            Path("/var/cache/apt/archives/libdng1_0.2.2-1_arm64.deb"),
+            Path("/var/cache/apt/archives/libmegapixels1_0.2.3-1+b1_arm64.deb"),
+            Path("/var/cache/apt/archives/megapixels_2.1.0-1_arm64.deb"),
+        ]
+        if not cam_dir.is_dir() or not (cam_dir / "VERSIONS").is_file():
+            self.skipTest(f"{cam_dir} or VERSIONS not populated")
+        if not all(p.is_file() for p in stock_debs):
+            self.skipTest("stock camera .debs absent in /var/cache/apt/archives")
+        if not unshare_available():
+            self.skipTest("unshare -Ur unavailable")
+
+        # Seed isolated root with full live-like dpkg status (with camera packages reset to stock versions).
+        status_path = Path("/var/lib/dpkg/status")
+        if not status_path.is_file():
+            self.skipTest("/var/lib/dpkg/status unavailable")
+        stock_override = {
+            "libdng1": "0.2.2-1",
+            "libmegapixels1": "0.2.3-1+b1",
+            "megapixels": "2.1.0-1",
+        }
+        stanzas_fixed = []
+        for stanza in status_path.read_text(encoding="utf-8", errors="ignore").strip().split("\n\n"):
+            lines = stanza.splitlines()
+            pkg = st = None
+            for l in lines:
+                if l.startswith("Package: "):
+                    pkg = l.split(": ", 1)[1].strip()
+                elif l.startswith("Status: "):
+                    st = l.split(": ", 1)[1].strip()
+            if not pkg or st != "install ok installed":
+                continue
+            if pkg in stock_override:
+                lines = [
+                    f"Version: {stock_override[pkg]}" if l.startswith("Version: ") else l
+                    for l in lines
+                ]
+            stanzas_fixed.append("\n".join(lines))
+
+        helper_suite = RealBundleIsolatedChrootTests()
+        with tempfile.TemporaryDirectory(prefix="gt2pro-cam-live-", dir="/tmp") as td:
+            td_path = Path(td)
+            td_path.chmod(0o755)
+            root = helper_suite._prepare_chroot_skeleton(td_path, stanzas_fixed)
+            for sub in (
+                "etc/megapixels/config", "etc/systemd/system", "etc/udev/rules.d",
+                "usr/local/src", "usr/share/glib-2.0/schemas", "var/backups",
+            ):
+                d = root / sub
+                d.mkdir(parents=True, exist_ok=True)
+                chmod_tree_0755(d, root)
+            (root / "etc/group").write_text("root:x:0:\ndaemon:x:1:\ndialout:x:20:\nvideo:x:44:\nnogroup:x:65534:\n", encoding="utf-8")
+
+            # Seed custom calibration, udev rule, legacy wrapper, and fallback .so files.
+            (root / "etc/megapixels/config/qcom,waipio-mtp,Rear.dcp").write_text("CUSTOM-DCP\n", encoding="utf-8")
+            (root / "etc/udev/rules.d/99-local.rules").write_text("# custom rule\n", encoding="utf-8")
+            (root / "usr/local/bin/megapixels").write_text(self.LEGACY_WRAPPER_TEXT, encoding="utf-8")
+            (root / "usr/local/bin/megapixels").chmod(0o755)
+            for name in self.CAMERA_PRELOADS:
+                shutil.copy2(self.src / f"{name}.c", root / "usr/local/src" / f"{name}.c")
+                src_so = Path("/usr/local/lib") / f"{name}.so"
+                if src_so.is_file():
+                    shutil.copy2(src_so, root / "usr/local/lib" / f"{name}.so")
+                else:
+                    (root / "usr/local/lib" / f"{name}.so").write_bytes(b"\x7fELF-fallback")
+
+            # Pre-seed placeholder /usr/bin/megapixels so stock-state bind mount succeeds.
+            (root / "usr/bin/megapixels").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (root / "usr/bin/megapixels").chmod(0o755)
+
+            # Generate the updated wrapper from committed gt2pro-rootfs-sync in an isolated stage dir.
+            stage_gen = td_path / "stage-cam-wrapper"
+            (stage_gen / "etc/systemd/system").mkdir(parents=True)
+            (stage_gen / "etc/udev/rules.d").mkdir(parents=True)
+            (stage_gen / "etc/group").write_text("root:x:0:\n", encoding="utf-8")
+            (stage_gen / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+            gen_res = self._run_sync(stage_gen)
+            self.assertEqual(gen_res.returncode, 0, gen_res.stderr)
+
+            # Stage backup of stock debs + pre-deploy wrapper.
+            stub_file = td_path / "megapixels.stub"
+            stub_file.write_text("#!/bin/sh\nprintf 'EXEC_PRELOAD=%s\\n' \"${LD_PRELOAD:-}\"\n", encoding="utf-8")
+            stub_file.chmod(0o755)
+
+            patched_debs = [
+                cam_dir / "libdng1_0.2.2-1+sm8450.2_arm64.deb",
+                cam_dir / "libmegapixels1_0.2.3-1+sm8450.1_arm64.deb",
+                cam_dir / "megapixels_2.1.0-1+sm8450.3_arm64.deb",
+            ]
+            (root / "run/stage").mkdir(parents=True, exist_ok=True)
+            (root / "run/bkp").mkdir(parents=True, exist_ok=True)
+            for pdeb in patched_debs:
+                shutil.copy2(pdeb, root / "run/stage" / pdeb.name)
+            for sdeb in stock_debs:
+                shutil.copy2(sdeb, root / "run/bkp" / sdeb.name)
+            shutil.copy2(root / "usr/local/bin/megapixels", root / "run/bkp/megapixels.wrapper.orig")
+
+            inner = textwrap.dedent(f"""\
+                set -eu
+                export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${{PATH:-}}"
+                TD="{td_path}"
+                ln -s usr/bin "$TD/root/bin"
+                ln -s usr/sbin "$TD/root/sbin"
+                ln -s usr/lib "$TD/root/lib"
+                touch "$TD/root/dev/null" "$TD/root/dev/urandom"
+                mount --bind /dev/null "$TD/root/dev/null"
+                mount --bind /dev/urandom "$TD/root/dev/urandom"
+                cleanup() {{
+                    umount "$TD/root/usr/bin/megapixels" 2>/dev/null || true
+                    umount "$TD/root/dev/null" 2>/dev/null || true
+                    umount "$TD/root/dev/urandom" 2>/dev/null || true
+                }}
+                trap cleanup EXIT
+                chroot "$TD/root" /sbin/ldconfig
+
+                # 1. Deploy new version-gated wrapper on stock packages -> must still load all 5 preloads.
+                cp "{stage_gen / 'usr/local/bin/megapixels'}" "$TD/root/usr/local/bin/megapixels"
+                chmod 0755 "$TD/root/usr/local/bin/megapixels"
+                mount --bind "{stub_file}" "$TD/root/usr/bin/megapixels"
+                out_stock=$(chroot "$TD/root" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/megapixels)
+                umount "$TD/root/usr/bin/megapixels"
+                echo "$out_stock" | grep -Fq "gt2pro-megapixels-flash-fix.so"
+                echo "$out_stock" | grep -Fq "gt2pro-megapixels-dcp-fix.so"
+
+                # 2. Install ONLY the three patched camera packages cleanly.
+                DEBIAN_FRONTEND=noninteractive chroot "$TD/root" dpkg -i -G --force-confold \
+                    "/run/stage/{patched_debs[0].name}" "/run/stage/{patched_debs[1].name}" "/run/stage/{patched_debs[2].name}"
+                chroot "$TD/root" dpkg -V megapixels libmegapixels1 libdng1
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Status}}\\n' \
+                    libdng1 libmegapixels1 megapixels
+
+                # Verify wrapper drops LD_PRELOAD when patched (via bind-mounted stub without altering installed files).
+                mount --bind "{stub_file}" "$TD/root/usr/bin/megapixels"
+                out_patched=$(chroot "$TD/root" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/megapixels)
+                umount "$TD/root/usr/bin/megapixels"
+                [ "$out_patched" = "EXEC_PRELOAD=" ]
+
+                # 3. Downgrade guard: dpkg -i -G with stock debs must refuse downgrade and keep patched versions.
+                chroot "$TD/root" dpkg -i -G --force-confold \
+                    "/run/bkp/{stock_debs[0].name}" "/run/bkp/{stock_debs[1].name}" "/run/bkp/{stock_debs[2].name}"
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\n' megapixels | grep -Fxq 'megapixels	2.1.0-1+sm8450.3'
+
+                # 4. Fallback .so and custom files must still exist, and camera-debs verify passes.
+                [ -f "$TD/root/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
+                [ -f "$TD/root/usr/local/lib/gt2pro-megapixels-flash-fix.so" ]
+                grep -Fxq "CUSTOM-DCP" "$TD/root/etc/megapixels/config/qcom,waipio-mtp,Rear.dcp"
+                grep -Fxq "# custom rule" "$TD/root/etc/udev/rules.d/99-local.rules"
+                "{HELPER}" verify --name camera-debs --src "{cam_dir}" --require-versions \
+                    --check megapixels --check imagemagick --check libimage-exiftool-perl
+
+                # 5. Rollback to stock debs (explicit downgrade) -> wrapper automatically re-enables all 5 preloads!
+                DEBIAN_FRONTEND=noninteractive chroot "$TD/root" dpkg -i --force-confold \
+                    "/run/bkp/{stock_debs[0].name}" "/run/bkp/{stock_debs[1].name}" "/run/bkp/{stock_debs[2].name}"
+                chroot "$TD/root" dpkg -V megapixels libmegapixels1 libdng1
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\t${{Status}}\\n' \
+                    libdng1 libmegapixels1 megapixels
+                mount --bind "{stub_file}" "$TD/root/usr/bin/megapixels"
+                out_rollback=$(chroot "$TD/root" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/megapixels)
+                umount "$TD/root/usr/bin/megapixels"
+                echo "$out_rollback" | grep -Fq "gt2pro-megapixels-flash-fix.so"
+                echo "$out_rollback" | grep -Fq "gt2pro-megapixels-dcp-fix.so"
+
+                # 6. Original legacy wrapper restore also works cleanly.
+                cp "$TD/root/run/bkp/megapixels.wrapper.orig" "$TD/root/usr/local/bin/megapixels"
+                chmod 0755 "$TD/root/usr/local/bin/megapixels"
+                mount --bind "{stub_file}" "$TD/root/usr/bin/megapixels"
+                out_orig=$(chroot "$TD/root" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/megapixels)
+                umount "$TD/root/usr/bin/megapixels"
+                echo "$out_orig" | grep -Fq "gt2pro-megapixels-quit-fix.so"
+            """)
+            res = subprocess.run(["unshare", "-Ur", "-m", "sh", "-c", inner], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            self.assertIn("libdng1\t0.2.2-1+sm8450.2\tinstall ok installed", res.stdout)
+            self.assertIn("libmegapixels1\t0.2.3-1+sm8450.1\tinstall ok installed", res.stdout)
+            self.assertIn("megapixels\t2.1.0-1+sm8450.3\tinstall ok installed", res.stdout)
+            self.assertIn("libdng1\t0.2.2-1\tinstall ok installed", res.stdout)
+            self.assertIn("libmegapixels1\t0.2.3-1+b1\tinstall ok installed", res.stdout)
+            self.assertIn("megapixels\t2.1.0-1\tinstall ok installed", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

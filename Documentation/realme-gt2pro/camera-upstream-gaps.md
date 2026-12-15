@@ -344,3 +344,33 @@ Keep all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries and `/usr/local/
 3. `gc02m1` (`1600x1200` `Y10P`) previews in grayscale and writes `PHOTOMETRIC_LINEARRAW` (`34892`) DNGs without `gt2pro-megapixels-mono-fix.so`.
 4. `white:flash` + `amber:flash` dual (`2x`) / single (`1x`) strobe and torch (`brightness`) work and deterministically reset `flash_strobe=0` before hardware timeout without `gt2pro-megapixels-flash-fix.so`.
 5. `.dcp` calibration discovery searches `/proc/device-tree/compatible` entries across standard config directories without `gt2pro-megapixels-dcp-fix.so`.
+
+## Live Package Migration & `deck` Verification (`2026-12-15`)
+
+Migrated `mb009` (`RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `531d75ee-e1ab-47a1-afdb-8871cbb1d9ff` unchanged) from stock `megapixels 2.1.0-1` / `libmegapixels1 0.2.3-1+b1` / `libdng1 0.2.2-1` + unconditional `LD_PRELOAD` to the patched `.deb`s and a version-gated `/usr/local/bin/megapixels` wrapper without running live `gt2pro-rootfs-sync` or `gt2pro-early-setup` and without touching unrelated packages or restarting `deck`/`keel`/`rudder`, network, graphics, or sensor services.
+
+### Version-Gated Wrapper & Isolated Tests
+
+- Updated [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync) so `/usr/local/bin/megapixels` (`# gt2pro-managed-camera-wrapper`) queries `dpkg-query` at launch and skips `LD_PRELOAD` only when `megapixels >= 2.1.0-1+sm8450.3`, `libmegapixels1 >= 0.2.3-1+sm8450.1`, and `libdng1 >= 0.2.2-1+sm8450.2` are all installed (`install`/`hold ok installed`) with `+sm8450.` versions, while retaining all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries (never deleted) for stock, mixed, missing, or unknown versions and preserving unknown custom wrapper/preload/config files (`is_managed_camera_file`).
+- Verified `sh -n`, `bash -n`, `python3 -m py_compile`, `out/camera-debs/SHA256SUMS` (`32/32`), `gt2pro-deb-bundle verify --name camera-debs --src out/camera-debs --require-versions --check megapixels --check imagemagick --check libimage-exiftool-perl` (`OK`, `Documentation/realme-gt2pro/bundles/camera-debs.manifest` absent), and `python3 tools/testing/gt2pro/test_deb_bundles.py` (`20/20` `OK`, including `CameraMigrationTests`: stock, mixed, missing, half-configured, unknown non-`+sm8450.`, exact patched, `hold`, newer `+sm8450.`, legacy wrapper upgrade, custom `.c`/`.so`/wrapper/`.dcp` preservation, `dpkg -i -G` downgrade refusal, and isolated `chroot` upgrade + rollback).
+
+### Private Rollback Backup & Live Deployment
+
+- Created private mode-`0700` rollback backup `/home/user/sm8450-116-rollback/` (`SHA256SUMS` `6/6` `OK`, `pre-migration-inventory.txt` mode `0600`) containing exact stock `.deb`s (`libdng1_0.2.2-1_arm64.deb` `ca004975...`, `libmegapixels1_0.2.3-1+b1_arm64.deb` `59eddf98...`, `megapixels_2.1.0-1_arm64.deb` `b8480c08...`), original wrapper (`wrapper/megapixels.orig` `3a00f614...`), `realme,gt2pro.conf`, `82-gt2pro-camera-flash.rules`, and `restore-stock.sh` (tested end-to-end against an isolated `unshare -Ur -m` chroot after installing the 3 patched `.deb`s, cleanly restoring `0.2.2-1`, `0.2.3-1+b1`, `2.1.0-1` and `3a00f614...` with `dpkg -V` `rc=0`).
+- Verified dependency closure for the 3 patched `.deb`s against live `dpkg` state, deployed only the generated version-gated `/usr/local/bin/megapixels` (`989073348757b90cd614fa037a1f9e33d9c6b3e8e432d344736affbd4225d89a`) atomically, and installed only `libdng1 0.2.2-1+sm8450.2`, `libmegapixels1 0.2.3-1+sm8450.1`, and `megapixels 2.1.0-1+sm8450.3` (`dpkg -i -G --force-confold`, `dpkg -V megapixels libmegapixels1 libdng1` `rc=0`, `dpkg --audit` `rc=0`).
+
+### Live Default App Path (`deck`/`keel`) & Health Verification
+
+- Launched `megapixels` via the default `deck`/`keel` path (`Exec=megapixels` -> `/usr/local/bin/megapixels` -> `/usr/bin/megapixels`, `PID 253229`, `LD_PRELOAD` unset, `LD_ENV=[]`, `org.gtk.Actions.List` exposing `torch` and `flash-mode`). `/proc/253229/maps` confirmed `/usr/lib/aarch64-linux-gnu/libmegapixels.so.1.1.0` and `/usr/lib/aarch64-linux-gnu/libdng.so.1.2.0` with zero `gt2pro-megapixels-*.so` entries; `app.quit` exited with `rc=0`.
+- Captured and validated all four real sensors via `app.capture` / `app.switch-camera` (kept private under `/home/user/Pictures/`, mode `0600`):
+  - `Rear` (`imx766`): `4096x3072` CFA (`CFAPattern2 0 1 1 2`), DNG `15,877,296` B (`fdbf6814...`), `dumpdng` `15,728,640` B `rc=0`, `dng_validate` `rc=0`, JPEG `874,639` B.
+  - `Ultrawide` (`s5kjn1`): `4080x3072` CFA (`CFAPattern2 1 0 2 1`), DNG `15,815,280` B (`1a5cbd4a...`), `dumpdng` `15,667,200` B `rc=0`, `dng_validate` `rc=0`, JPEG `777,110` B.
+  - `Front` (`imx615`): `6560x4928` CFA (`CFAPattern2 0 1 1 2`), DNG `40,789,640` B (`642f3a75...`), `dumpdng` `40,409,600` B `rc=0`, `dng_validate` `rc=0`, JPEG `1,241,575` B.
+  - `Macro` (`gc02m1`): `1600x1200` `Linear Raw` (`SamplesPerPixel 1`), DNG `2,423,364` B (`3024bfca...`), `dumpdng` `2,400,000` B `rc=0`, `dng_validate` `rc=0`, JPEG `398,590` B.
+- Post-test device health: `dpkg -V megapixels libmegapixels1 libdng1` clean, all 5 `/usr/local/lib/gt2pro-megapixels-*.so` libraries and `/var/cache/apt/archives/` stock `.deb`s hash-identical, rollback `SHA256SUMS` `6/6` `OK`, `0` failed systemd units, `hexagonrpcd`/`iio-sensor-proxy`/`gt2pro-sensors-init`/`deck` all `active`, `white:flash`/`amber:flash` `brightness=0` / `flash_strobe=0` / `flash_fault=""`, `0` boot journal errors during run, and `boot_id` `531d75ee-e1ab-47a1-afdb-8871cbb1d9ff` unchanged.
+
+### Remaining Open Gates (`#116` Stays Open)
+
+- Upstream/Debian `forky/main arm64` acceptance of the `libdng`/`libmegapixels`/`megapixels` patches.
+- Clean-image `ROOTFS_IMG` sync (`scripts/build-gt2pro-set.sh`) and cold-boot acceptance of the deployed `gt2pro-rootfs-sync` / `gt2pro-early-setup` scripts (not executed live in this issue).
+- Physical `.dcp` color calibration (`#115`) and photo/exposure quality checks (separate physical tasks).
