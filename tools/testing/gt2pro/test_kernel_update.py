@@ -24,9 +24,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "Documentation" / "realme-gt2pro" / "gt2pro-kernel-update"
 ROOTFS_SYNC = REPO_ROOT / "Documentation" / "realme-gt2pro" / "gt2pro-rootfs-sync"
 BUILD_SET_SCRIPT = REPO_ROOT / "scripts" / "build-gt2pro-set.sh"
-HARDENED_UPDATER_SHA256 = "ccab8f48bbb4e2cfccf27c20de26a0450ab8fd6eff84fee5c7bea0659184254c"
+CURRENT_UPDATER_VERSION = 8
 OLD_V6_COMMIT = "b58473e325e206380808e4bc5299cdb99bf45fca"
 OLD_V6_SHA256 = "4ddfc34c1120a3dcd4b769d18bfaf718d6aff5f3eacbbb8e9eac9b367d8f0d84"
+OLD_V7_COMMIT = "331037a8bc86d91ded6a0b54c2315ca3186f9a9b"
+OLD_V7_SHA256 = "ccab8f48bbb4e2cfccf27c20de26a0450ab8fd6eff84fee5c7bea0659184254c"
 
 
 def load_updater_module():
@@ -249,6 +251,282 @@ class KernelUpdatePanicGuardTests(unittest.TestCase):
             self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
 
 
+class RuntimePanicGuardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = load_updater_module()
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gt2pro-runtime-panic-test."))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+
+    def _write_runtime(
+        self,
+        name: str,
+        cmdline: str | bytes,
+        sysctl: str | bytes = "120\n",
+    ) -> tuple[Path, Path]:
+        cmd_p = self.tmp / f"{name}.cmdline"
+        sys_p = self.tmp / f"{name}.panic"
+        cmd_p.write_bytes(cmdline.encode("utf-8") if isinstance(cmdline, str) else cmdline)
+        sys_p.write_bytes(sysctl.encode("utf-8") if isinstance(sysctl, str) else sysctl)
+        return cmd_p, sys_p
+
+    def test_single_valid_runtime_panic_values(self) -> None:
+        cases = [
+            ("panic=1\n", "1\n", 1),
+            ("panic=5\n", "5\n", 5),
+            ("earlycon=tty0,115200n8 console=ttyGS0 panic_on_no_udc=1 oops=panic panic=120 reboot=cold\n", "120\n", 120),
+            ("console=tty0\tpanic=600\n", "600\n", 600),
+            ("console=tty0 panic=120 reboot=cold -- panic=0\n", "120\n", 120),
+        ]
+        for idx, (cmdline, sysctl, expected) in enumerate(cases):
+            with self.subTest(cmdline=cmdline, sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"valid_{idx}", cmdline, sysctl)
+                cmd_t, sys_t = self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+                self.assertEqual(cmd_t, expected)
+                self.assertEqual(sys_t, expected)
+
+    def test_missing_runtime_panic_rejected(self) -> None:
+        cases = [
+            "",
+            "\n",
+            "earlycon=tty0 console=tty0 oops=panic panic_on_no_udc=1 reboot=cold\n",
+            "console=tty0 -- panic=120\n",
+            "console=tty0\u00a0panic=120\n",
+            "panic_on_no_udc=120 oops=panic my_panic=120\n",
+        ]
+        for idx, cmdline in enumerate(cases):
+            with self.subTest(cmdline=cmdline):
+                cmd_p, sys_p = self._write_runtime(f"missing_{idx}", cmdline, "120\n")
+                with self.assertRaises(ValueError):
+                    self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+
+    def test_zero_runtime_panic_rejected(self) -> None:
+        cases = [
+            ("panic=0\n", "0\n"),
+            ("console=tty0 panic=0 reboot=cold\n", "0\n"),
+            ("panic=00\n", "0\n"),
+            ("panic=000\n", "0\n"),
+            ("console=tty0 panic=120 reboot=cold\n", "0\n"),
+        ]
+        for idx, (cmdline, sysctl) in enumerate(cases):
+            with self.subTest(cmdline=cmdline, sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"zero_{idx}", cmdline, sysctl)
+                with self.assertRaises(ValueError):
+                    self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+
+    def test_out_of_range_runtime_panic_rejected(self) -> None:
+        cases = [
+            ("panic=601\n", "601\n"),
+            ("console=tty0 panic=900\n", "900\n"),
+            ("panic=999999\n", "999999\n"),
+            ("panic=-1\n", "-1\n"),
+            ("panic=-120\n", "-120\n"),
+            ("console=tty0 panic=120\n", "601\n"),
+            ("console=tty0 panic=120\n", "-1\n"),
+        ]
+        for idx, (cmdline, sysctl) in enumerate(cases):
+            with self.subTest(cmdline=cmdline, sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"oor_{idx}", cmdline, sysctl)
+                with self.assertRaises(ValueError):
+                    self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+
+    def test_malformed_runtime_panic_and_sysctl_rejected(self) -> None:
+        cmd_cases: list[str | bytes] = [
+            "console=tty0 panic=garbage\n",
+            "console=tty0 panic=\n",
+            "console=tty0 panic\n",
+            "console=tty0 panic=+120\n",
+            "console=tty0 panic=0120\n",
+            "console=tty0 panic=0x78\n",
+            "console=tty0 panic=120s\n",
+            'console=tty0 panic="120"\n',
+            'console=tty0 "panic=120"\n',
+            'console=tty0 foo="bar panic=120\n',
+            b"console=tty0 panic=120\xff\n",
+        ]
+        for idx, cmdline in enumerate(cmd_cases):
+            with self.subTest(cmdline=cmdline):
+                cmd_p, sys_p = self._write_runtime(f"malformed_cmd_{idx}", cmdline, "120\n")
+                with self.assertRaises(ValueError):
+                    self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+
+        sys_cases: list[str | bytes] = [
+            "",
+            "\n",
+            "garbage\n",
+            "+120\n",
+            "0120\n",
+            "120s\n",
+            "120 240\n",
+            b"\xff\n",
+        ]
+        for idx, sysctl in enumerate(sys_cases):
+            with self.subTest(sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"malformed_sys_{idx}", "panic=120\n", sysctl)
+                with self.assertRaises(ValueError):
+                    self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+
+    def test_multiple_and_conflicting_runtime_panic_orders_rejected(self) -> None:
+        cases = [
+            ("earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n", "120\n"),
+            ("earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n", "600\n"),
+            ("earlycon=tty0 panic=120 bootconfig earlycon=tty0 panic=600 reboot=cold\n", "600\n"),
+            ("earlycon=tty0 panic=120 bootconfig earlycon=tty0 panic=600 reboot=cold\n", "120\n"),
+            ("panic=120 panic=0\n", "0\n"),
+            ("panic=0 panic=120\n", "120\n"),
+            ("panic=120 panic=900\n", "900\n"),
+            ("panic=900 panic=120\n", "120\n"),
+            ("panic=120 panic=garbage\n", "120\n"),
+            ("panic=garbage panic=120\n", "120\n"),
+            ("panic=120 panic=120\n", "120\n"),
+            ('"panic=0" panic=120\n', "120\n"),
+            ('panic=120 "panic=0"\n', "120\n"),
+            ("console=tty0 panic=120 reboot=cold\n", "600\n"),
+            ("console=tty0 panic=600 reboot=cold\n", "120\n"),
+        ]
+        for idx, (cmdline, sysctl) in enumerate(cases):
+            with self.subTest(cmdline=cmdline, sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"multi_{idx}", cmdline, sysctl)
+                with self.assertRaises(ValueError):
+                    self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+
+    def test_runtime_override_allows_panic_cases_but_keeps_structural_checks(self) -> None:
+        override_cases = [
+            ("", "0\n", 0),
+            ("panic=0\n", "0\n", 0),
+            ("panic=900\n", "900\n", 900),
+            ("panic=garbage\n", "120\n", 120),
+            ("panic=600 bootconfig panic=120 reboot=cold\n", "120\n", 120),
+            ("panic=120 bootconfig panic=600 reboot=cold\n", "600\n", 600),
+            ('foo="bar panic=120\n', "120\n", 120),
+        ]
+        for idx, (cmdline, sysctl, expected_sys) in enumerate(override_cases):
+            with self.subTest(cmdline=cmdline, sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"override_{idx}", cmdline, sysctl)
+                cmd_t, sys_t = self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), True)
+                self.assertIsNone(cmd_t)
+                self.assertEqual(sys_t, expected_sys)
+
+        missing_cmd = self.tmp / "nonexistent.cmdline"
+        missing_sys = self.tmp / "nonexistent.panic"
+        valid_cmd, valid_sys = self._write_runtime("struct_ok", "panic=120\n", "120\n")
+        bad_sys_cmd, bad_sys = self._write_runtime("struct_bad_sys", "panic=120\n", "not_an_int\n")
+
+        with self.assertRaises(OSError):
+            self.mod.validate_runtime_panic_state(str(missing_cmd), str(valid_sys), True)
+        with self.assertRaises(OSError):
+            self.mod.validate_runtime_panic_state(str(valid_cmd), str(missing_sys), True)
+        with self.assertRaises(ValueError):
+            self.mod.validate_runtime_panic_state(str(bad_sys_cmd), str(bad_sys), True)
+
+    def test_cli_check_runtime_panic_and_override(self) -> None:
+        ok_cmd, ok_sys = self._write_runtime(
+            "cli_ok",
+            "earlycon=tty0 panic_on_no_udc=1 oops=panic panic=120 reboot=cold\n",
+            "120\n",
+        )
+        dup_cmd, dup_sys = self._write_runtime(
+            "cli_dup",
+            "earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n",
+            "120\n",
+        )
+        mismatch_cmd, mismatch_sys = self._write_runtime(
+            "cli_mismatch",
+            "earlycon=tty0 panic=120 reboot=cold\n",
+            "600\n",
+        )
+
+        # Non-root standalone check passes on single bounded panic=120 matching sysctl.
+        with mock.patch.object(self.mod.os, "geteuid", return_value=1000), \
+             mock.patch.object(sys, "argv", [
+                 "gt2pro-kernel-update",
+                 "--check-runtime-panic",
+                 "--proc-cmdline", str(ok_cmd),
+                 "--proc-sys-panic", str(ok_sys),
+             ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("OTA_RUNTIME_PANIC_OK", out.getvalue())
+
+        # Duplicate panic=600 + panic=120 fails safe unless overridden.
+        with mock.patch.object(sys, "argv", [
+            "gt2pro-kernel-update",
+            "--check-runtime-panic",
+            "--proc-cmdline", str(dup_cmd),
+            "--proc-sys-panic", str(dup_sys),
+        ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("multiple/ambiguous panic= arguments", err.getvalue())
+
+        with mock.patch.object(sys, "argv", [
+            "gt2pro-kernel-update",
+            "--check-runtime-panic",
+            "--proc-cmdline", str(dup_cmd),
+            "--proc-sys-panic", str(dup_sys),
+            "--allow-no-panic-timeout",
+        ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("OTA_RUNTIME_PANIC_OVERRIDDEN", out.getvalue())
+
+        # Mismatched /proc/sys/kernel/panic fails safe.
+        with mock.patch.object(sys, "argv", [
+            "gt2pro-kernel-update",
+            "--check-runtime-panic",
+            "--proc-cmdline", str(mismatch_cmd),
+            "--proc-sys-panic", str(mismatch_sys),
+        ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("mismatches", err.getvalue())
+
+        # Combined with --dry-run --boot: fails on ambiguous runtime state even when boot header is valid.
+        boot_img = self.tmp / "valid_boot.img"
+        boot_img.write_bytes(build_synthetic_boot_v4("console=tty0 panic=120 reboot=cold"))
+        boot_sha = sha256_file(boot_img)
+        base_combo = [
+            "gt2pro-kernel-update",
+            "--dry-run",
+            "--slot", "a",
+            "--boot", str(boot_img),
+            "--boot-sha256", boot_sha,
+            "--no-modules",
+            "--no-rootfs-sync",
+            "--work-dir", str(self.tmp / "work"),
+            "--boot-dir", str(self.tmp / "boot"),
+            "--modules-dir", str(self.tmp / "modules"),
+            "--check-runtime-panic",
+        ]
+        with mock.patch.object(
+            self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+        ), mock.patch.object(sys, "argv", [*base_combo, "--proc-cmdline", str(dup_cmd), "--proc-sys-panic", str(dup_sys)]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("multiple/ambiguous panic= arguments", err.getvalue())
+
+        with mock.patch.object(
+            self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+        ), mock.patch.object(sys, "argv", [*base_combo, "--proc-cmdline", str(ok_cmd), "--proc-sys-panic", str(ok_sys)]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -275,18 +553,29 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.mod = load_updater_module()
-        cls.hardened_bytes = SCRIPT.read_bytes()
-        if sha256_bytes(cls.hardened_bytes) != HARDENED_UPDATER_SHA256:
-            raise AssertionError("gt2pro-kernel-update SHA-256 drifted from expected hardened baseline")
+        cls.current_bytes = SCRIPT.read_bytes()
+        cls.current_sha256 = sha256_bytes(cls.current_bytes)
+        expected_hdr = f"# gt2pro-kernel-update-version: {CURRENT_UPDATER_VERSION}".encode("utf-8")
+        if expected_hdr not in cls.current_bytes.splitlines()[:5]:
+            raise AssertionError(f"gt2pro-kernel-update missing expected version header {expected_hdr!r}")
 
         cls.historical_v6_bytes: bytes | None = None
-        res = subprocess.run(
+        res_v6 = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "show", f"{OLD_V6_COMMIT}:Documentation/realme-gt2pro/gt2pro-kernel-update"],
             capture_output=True,
             check=False,
         )
-        if res.returncode == 0 and sha256_bytes(res.stdout) == OLD_V6_SHA256:
-            cls.historical_v6_bytes = res.stdout
+        if res_v6.returncode == 0 and sha256_bytes(res_v6.stdout) == OLD_V6_SHA256:
+            cls.historical_v6_bytes = res_v6.stdout
+
+        cls.historical_v7_bytes: bytes | None = None
+        res_v7 = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", f"{OLD_V7_COMMIT}:Documentation/realme-gt2pro/gt2pro-kernel-update"],
+            capture_output=True,
+            check=False,
+        )
+        if res_v7.returncode == 0 and sha256_bytes(res_v7.stdout) == OLD_V7_SHA256:
+            cls.historical_v7_bytes = res_v7.stdout
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="gt2pro-rootfs-sync-ota-test."))
@@ -370,82 +659,88 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
 
     def test_version_ordered_install_keeps_newer_and_upgrades_older(self) -> None:
         v6_synth = self._synthetic_updater(6, "old-v6")
-        v8_synth = self._synthetic_updater(8, "future-v8")
-        v8_alt = self._synthetic_updater(8, "future-v8-alt")
+        v7_synth = self._synthetic_updater(7, "old-v7")
+        v9_synth = self._synthetic_updater(9, "future-v9")
+        v9_alt = self._synthetic_updater(9, "future-v9-alt")
         custom_bytes = b"#!/usr/bin/env python3\n# custom local updater\n"
         malformed_bytes = b"#!/usr/bin/env python3\n# gt2pro-kernel-update-version: 0\n"
-        dup_ver_bytes = b"#!/usr/bin/env python3\n# gt2pro-kernel-update-version: 8\n# gt2pro-kernel-update-version: 9\n"
+        dup_ver_bytes = b"#!/usr/bin/env python3\n# gt2pro-kernel-update-version: 9\n# gt2pro-kernel-update-version: 10\n"
 
-        # 1. Absent destination -> installs hardened v7 with 0755.
+        # 1. Absent destination -> installs current v8 with 0755.
         root_absent = self._prepare_root("root-absent")
-        src_v7 = self.tmp / "src-v7"
-        src_v7.mkdir()
-        (src_v7 / "gt2pro-kernel-update").write_bytes(self.hardened_bytes)
-        res = self._run_sync(root_absent, src_v7)
+        src_cur = self.tmp / "src-cur"
+        src_cur.mkdir()
+        (src_cur / "gt2pro-kernel-update").write_bytes(self.current_bytes)
+        res = self._run_sync(root_absent, src_cur)
         self.assertEqual(res.returncode, 0, res.stderr)
         dst = root_absent / "usr/local/sbin/gt2pro-kernel-update"
-        self.assertEqual(sha256_file(dst), HARDENED_UPDATER_SHA256)
+        self.assertEqual(sha256_file(dst), self.current_sha256)
         self.assertEqual(dst.stat().st_mode & 0o777, 0o755)
 
-        # 2. Older installed updater (synthetic v6, plus real historical v6 if .git available) -> upgraded to v7.
-        old_cases: list[tuple[str, bytes]] = [("synthetic-v6", v6_synth)]
+        # 2. Older installed updaters (synthetic/historical v6 and v7) -> upgraded to current v8.
+        old_cases: list[tuple[str, int, bytes]] = [
+            ("synthetic-v6", 6, v6_synth),
+            ("synthetic-v7", 7, v7_synth),
+        ]
         if self.historical_v6_bytes is not None:
-            old_cases.append(("historical-v6", self.historical_v6_bytes))
-        for label, old_bytes in old_cases:
+            old_cases.append(("historical-v6", 6, self.historical_v6_bytes))
+        if self.historical_v7_bytes is not None:
+            old_cases.append(("historical-v7", 7, self.historical_v7_bytes))
+        for label, old_ver, old_bytes in old_cases:
             with self.subTest(upgrade_from=label):
                 root = self._prepare_root(f"root-upgrade-{label}")
                 dst_p = root / "usr/local/sbin/gt2pro-kernel-update"
                 dst_p.write_bytes(old_bytes)
                 dst_p.chmod(0o755)
-                res = self._run_sync(root, src_v7)
+                res = self._run_sync(root, src_cur)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(sha256_file(dst_p), HARDENED_UPDATER_SHA256)
-                self.assertIn("(v6 -> v7)", res.stdout)
+                self.assertEqual(sha256_file(dst_p), self.current_sha256)
+                self.assertIn(f"(v{old_ver} -> v{CURRENT_UPDATER_VERSION})", res.stdout)
 
-        # 3. Hardened v7 installed, older source (synthetic v6 or historical v6) -> hardened v7 preserved.
-        for label, old_bytes in old_cases:
-            with self.subTest(keep_v7_against=label):
-                root = self._prepare_root(f"root-keep-v7-{label}")
+        # 3. Current v8 installed, older source (v6 or v7) -> current v8 preserved.
+        for label, _old_ver, old_bytes in old_cases:
+            with self.subTest(keep_current_against=label):
+                root = self._prepare_root(f"root-keep-cur-{label}")
                 dst_p = root / "usr/local/sbin/gt2pro-kernel-update"
-                dst_p.write_bytes(self.hardened_bytes)
+                dst_p.write_bytes(self.current_bytes)
                 dst_p.chmod(0o755)
                 src_old = self.tmp / f"src-old-{label}"
                 src_old.mkdir()
                 (src_old / "gt2pro-kernel-update").write_bytes(old_bytes)
                 res = self._run_sync(root, src_old)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(sha256_file(dst_p), HARDENED_UPDATER_SHA256)
+                self.assertEqual(sha256_file(dst_p), self.current_sha256)
                 self.assertIn("keeping newer installed", res.stdout)
 
-        # 4. Future v8 installed, v7 source -> v8 preserved; v7 installed, v8 source -> upgraded to v8.
-        root_v8 = self._prepare_root("root-keep-v8")
-        dst_v8 = root_v8 / "usr/local/sbin/gt2pro-kernel-update"
-        dst_v8.write_bytes(v8_synth)
-        res = self._run_sync(root_v8, src_v7)
+        # 4. Future v9 installed, current v8 source -> v9 preserved; v8 installed, v9 source -> upgraded to v9.
+        root_v9 = self._prepare_root("root-keep-v9")
+        dst_v9 = root_v9 / "usr/local/sbin/gt2pro-kernel-update"
+        dst_v9.write_bytes(v9_synth)
+        res = self._run_sync(root_v9, src_cur)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(dst_v8.read_bytes(), v8_synth)
-        self.assertIn("(v8 > source v7)", res.stdout)
+        self.assertEqual(dst_v9.read_bytes(), v9_synth)
+        self.assertIn(f"(v9 > source v{CURRENT_UPDATER_VERSION})", res.stdout)
 
-        src_v8 = self.tmp / "src-v8"
-        src_v8.mkdir()
-        (src_v8 / "gt2pro-kernel-update").write_bytes(v8_synth)
-        root_upg_v8 = self._prepare_root("root-upg-v8")
-        dst_upg_v8 = root_upg_v8 / "usr/local/sbin/gt2pro-kernel-update"
-        dst_upg_v8.write_bytes(self.hardened_bytes)
-        res = self._run_sync(root_upg_v8, src_v8)
+        src_v9 = self.tmp / "src-v9"
+        src_v9.mkdir()
+        (src_v9 / "gt2pro-kernel-update").write_bytes(v9_synth)
+        root_upg_v9 = self._prepare_root("root-upg-v9")
+        dst_upg_v9 = root_upg_v9 / "usr/local/sbin/gt2pro-kernel-update"
+        dst_upg_v9.write_bytes(self.current_bytes)
+        res = self._run_sync(root_upg_v9, src_v9)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(dst_upg_v8.read_bytes(), v8_synth)
-        self.assertIn("(v7 -> v8)", res.stdout)
+        self.assertEqual(dst_upg_v9.read_bytes(), v9_synth)
+        self.assertIn(f"(v{CURRENT_UPDATER_VERSION} -> v9)", res.stdout)
 
-        # 5. Equal-version differing bytes keeps installed; unknown/malformed source never clobbers v7;
+        # 5. Equal-version differing bytes keeps installed; unknown/malformed source never clobbers current;
         #    custom installed file and symlink are preserved.
-        src_v8_alt = self.tmp / "src-v8-alt"
-        src_v8_alt.mkdir()
-        (src_v8_alt / "gt2pro-kernel-update").write_bytes(v8_alt)
-        res = self._run_sync(root_v8, src_v8_alt)
+        src_v9_alt = self.tmp / "src-v9-alt"
+        src_v9_alt.mkdir()
+        (src_v9_alt / "gt2pro-kernel-update").write_bytes(v9_alt)
+        res = self._run_sync(root_v9, src_v9_alt)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(dst_v8.read_bytes(), v8_synth)
-        self.assertIn("(v8 == source v8)", res.stdout)
+        self.assertEqual(dst_v9.read_bytes(), v9_synth)
+        self.assertIn("(v9 == source v9)", res.stdout)
 
         for label, bad_src_bytes in (
             ("unversioned", custom_bytes),
@@ -455,19 +750,19 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             with self.subTest(bad_source=label):
                 root = self._prepare_root(f"root-bad-src-{label}")
                 dst_p = root / "usr/local/sbin/gt2pro-kernel-update"
-                dst_p.write_bytes(self.hardened_bytes)
+                dst_p.write_bytes(self.current_bytes)
                 src_bad = self.tmp / f"src-bad-{label}"
                 src_bad.mkdir()
                 (src_bad / "gt2pro-kernel-update").write_bytes(bad_src_bytes)
                 res = self._run_sync(root, src_bad)
                 self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(sha256_file(dst_p), HARDENED_UPDATER_SHA256)
+                self.assertEqual(sha256_file(dst_p), self.current_sha256)
                 self.assertIn("source version unknown", res.stdout)
 
         root_custom = self._prepare_root("root-custom")
         dst_custom = root_custom / "usr/local/sbin/gt2pro-kernel-update"
         dst_custom.write_bytes(custom_bytes)
-        res = self._run_sync(root_custom, src_v7)
+        res = self._run_sync(root_custom, src_cur)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(dst_custom.read_bytes(), custom_bytes)
         self.assertIn("preserving non-managed", res.stdout)
@@ -475,7 +770,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         root_sym = self._prepare_root("root-symlink")
         dst_sym = root_sym / "usr/local/sbin/gt2pro-kernel-update"
         dst_sym.symlink_to("custom-updater")
-        res = self._run_sync(root_sym, src_v7)
+        res = self._run_sync(root_sym, src_cur)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(dst_sym.is_symlink())
         self.assertEqual(os.readlink(dst_sym), "custom-updater")
@@ -485,7 +780,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         """Demonstrate the residual old-script case: an old archive's bundled sync script
         executes its own unconditional install loop and can downgrade the hardened updater
         unless --no-rootfs-sync is passed or the archive is refreshed."""
-        old_updater = self.historical_v6_bytes or self._synthetic_updater(6, "stale-v6")
+        old_updater = self.historical_v7_bytes or self.historical_v6_bytes or self._synthetic_updater(7, "stale-v7")
         old_sync_script = (
             "#!/bin/sh\n"
             "set -eu\n"
@@ -522,7 +817,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         # Passing --no-rootfs-sync avoids executing the stale archive's sync script.
         root_skip = self._prepare_root("root-old-skip")
         dst_skip = root_skip / "usr/local/sbin/gt2pro-kernel-update"
-        dst_skip.write_bytes(self.hardened_bytes)
+        dst_skip.write_bytes(self.current_bytes)
         rc, out, err = self._run_ota_against_synthetic_root(
             dist_dir=dist,
             boot_img=boot_img,
@@ -531,12 +826,12 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0, err)
         self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
-        self.assertEqual(sha256_file(dst_skip), HARDENED_UPDATER_SHA256)
+        self.assertEqual(sha256_file(dst_skip), self.current_sha256)
 
         # Without --no-rootfs-sync, executing the old archive's bundled sync script downgrades dst.
         root_downgrade = self._prepare_root("root-old-downgrade")
         dst_down = root_downgrade / "usr/local/sbin/gt2pro-kernel-update"
-        dst_down.write_bytes(self.hardened_bytes)
+        dst_down.write_bytes(self.current_bytes)
         rc, out, err = self._run_ota_against_synthetic_root(
             dist_dir=dist,
             boot_img=boot_img,
@@ -545,7 +840,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
         self.assertEqual(dst_down.read_bytes(), old_updater)
-        self.assertNotEqual(sha256_file(dst_down), HARDENED_UPDATER_SHA256)
+        self.assertNotEqual(sha256_file(dst_down), self.current_sha256)
 
     def test_update_rootfs_sync_refreshes_bundle_and_checksums(self) -> None:
         out_dir = self.tmp / "out"
@@ -560,7 +855,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         stale_sha = make_rootfs_sync_tar_gz(
             dist_dir / "rootfs-sync.tar.gz",
             {
-                "gt2pro-kernel-update": (self._synthetic_updater(6, "stale"), 0o755),
+                "gt2pro-kernel-update": (self._synthetic_updater(7, "stale"), 0o755),
                 "gt2pro-rootfs-sync": (b"#!/bin/sh\nexit 0\n", 0o755),
             },
         )
@@ -599,7 +894,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
 
         with tarfile.open(dist_dir / "rootfs-sync.tar.gz", "r:gz") as tf:
             members = {os.path.normpath(m.name): tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
-        self.assertEqual(sha256_bytes(members["gt2pro-kernel-update"]), HARDENED_UPDATER_SHA256)
+        self.assertEqual(sha256_bytes(members["gt2pro-kernel-update"]), self.current_sha256)
         self.assertEqual(members["gt2pro-rootfs-sync"], ROOTFS_SYNC.read_bytes())
 
         # Dry-run verifies refreshed bundle cleanly against SHA256SUMS.
@@ -623,21 +918,21 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             self.assertEqual(rc, 0, err.getvalue())
             self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
 
-        # Executing refreshed bundle upgrades an older installed updater and preserves a newer v8 one.
+        # Executing refreshed bundle upgrades an older installed updater and preserves a newer v9 one.
         root_old = self._prepare_root("root-refreshed-upgrades-old")
         (root_old / "usr/local/sbin/gt2pro-kernel-update").write_bytes(
-            self.historical_v6_bytes or self._synthetic_updater(6, "old-v6")
+            self.historical_v7_bytes or self._synthetic_updater(7, "old-v7")
         )
         rc, _, err = self._run_ota_against_synthetic_root(dist_dir=dist_dir, boot_img=boot_img, root=root_old)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(sha256_file(root_old / "usr/local/sbin/gt2pro-kernel-update"), HARDENED_UPDATER_SHA256)
+        self.assertEqual(sha256_file(root_old / "usr/local/sbin/gt2pro-kernel-update"), self.current_sha256)
 
-        v8_bytes = self._synthetic_updater(8, "newer-v8")
-        root_v8 = self._prepare_root("root-refreshed-keeps-v8")
-        (root_v8 / "usr/local/sbin/gt2pro-kernel-update").write_bytes(v8_bytes)
-        rc, out, err = self._run_ota_against_synthetic_root(dist_dir=dist_dir, boot_img=boot_img, root=root_v8)
+        v9_bytes = self._synthetic_updater(9, "newer-v9")
+        root_v9 = self._prepare_root("root-refreshed-keeps-v9")
+        (root_v9 / "usr/local/sbin/gt2pro-kernel-update").write_bytes(v9_bytes)
+        rc, out, err = self._run_ota_against_synthetic_root(dist_dir=dist_dir, boot_img=boot_img, root=root_v9)
         self.assertEqual(rc, 0, err)
-        self.assertEqual((root_v8 / "usr/local/sbin/gt2pro-kernel-update").read_bytes(), v8_bytes)
+        self.assertEqual((root_v9 / "usr/local/sbin/gt2pro-kernel-update").read_bytes(), v9_bytes)
 
         # Checksum tampering is rejected before flash/sync.
         (dist_dir / "rootfs-sync.tar.gz").write_bytes(b"tampered")
