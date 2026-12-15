@@ -52,6 +52,9 @@ Apply in dependency order (`libdng` -> `libmegapixels` -> `megapixels`).
 6. [patches/megapixels/0006-movie-add-VP8-VP9-Theora-GStreamer-fallbacks-and-fix.patch](patches/megapixels/0006-movie-add-VP8-VP9-Theora-GStreamer-fallbacks-and-fix.patch) (Movie recording without `ffmpeg` / `x264` / `openh264`)
    - Replaces `Gst.Registry.get().find_plugin("x264")` / unconditional `openh264enc ! h264parse` fallback in `mpegize.py` (`pipeline_264enc()`) with `Gst.ElementFactory.find()` selection across `x264enc` -> `openh264enc` + `h264parse` -> `vp8enc` (`deadline=1 target-bitrate=3145728 threads=4`) -> `vp9enc` -> `theoraenc`, raising `RuntimeError` if none is present.
    - Fixes `sa_read()` audio caps in `mpegize.py` from `U16LE` and integer `channel-mask=3` to `S16LE` and `channel-mask=(bitmask)0x3` matching `movie_audio_rec.c` (`PA_SAMPLE_S16LE`), handles `message::error` on the GStreamer bus, ensures the destination parent directory exists in `movie.sh.in`, and propagates `mpegize.py` exit codes out of `movie.sh`.
+7. [patches/megapixels/0007-dng-omit-uncalibrated-ForwardMatrix1-and-ColorMatrix2.patch](patches/megapixels/0007-dng-omit-uncalibrated-ForwardMatrix1-and-ColorMatrix2.patch) (Uncalibrated CFA DNG metadata conformance)
+   - Tracks `has_calibration` in `src/process_pipeline.c` (`update_state()`) and clears `state_proc.calibration` before filling preview/AAA fallbacks when `find_calibration()` returns `false`.
+   - Gates `libdng_set_color_matrix_1/2()` and `libdng_set_forward_matrix_1/2()` in `save_dng()` on `has_calibration`, so uncalibrated captures retain `libdng_new()`'s `IDENTITY` `ColorMatrix1` and omit `ColorMatrix2` (which lacks `CalibrationIlluminant1/2`) and `ForwardMatrix1` (`sRGB_to_XYZD65`, which fails Adobe DNG SDK's XYZ D50 check).
 
 ## `patch --dry-run` Verification (`2026-12-14`)
 
@@ -216,6 +219,17 @@ Compared against the unmodified installed Debian `forky/main arm64` `.deb`s (`li
 - **`megapixels` (`2.1.0-1` vs `2.1.0-1+sm8450.1`):**
   - `dpkg-deb --info`: `Version` `2.1.0-1` -> `2.1.0-1+sm8450.1`, `.deb` size `1396868` -> `1396668` B, `Installed-Size: 2490` unchanged; `Depends` updated `libc6 (>= 2.38)` -> `libc6 (>= 2.43)` and `libmegapixels1 (>= 0.2.0)` -> `libmegapixels1 (>= 0.2.3-1+sm8450.1)`.
   - `dpkg-deb --contents` / file diff: identical `29`-entry tree; changed files are `./usr/bin/megapixels` (`266560` B `1c81f468...` -> `266600` B `c71c4e91...`, zero `RPATH`/`RUNPATH`), `./usr/libexec/megapixels/movie_audio_rec` (`67888` B in both, `ad9a107e...` -> `4473c8fb...`, recompiled), `./usr/libexec/megapixels/mpegize.py` (`16589` B `2fa63509...` -> `17463` B `86d9b42d...`, patch `0006`), `./usr/share/megapixels/movie.sh` (`777` B `16a2b4a9...` -> `835` B `9564a4cf...`, patch `0006`), and `./usr/share/doc/megapixels/changelog.Debian.gz` (`2051` -> `1480` B, `2.1.0-1+sm8450.1` entry prepended + `debhelper 14.5` pre-`2023` changelog trimming); all `18` remaining data/config/copyright files byte-identical.
+
+### Uncalibrated CFA DNG Metadata Fix & Isolated Verification (`2026-12-15`)
+
+- **`megapixels`** (`2.1.0-1+sm8450.1` -> `2.1.0-1+sm8450.2`, rebuilt in `/home/user/sm8450-116-env/debbuild-cfa/` adding `0007` only; `dpkg-source -b` `rc=0`, `dpkg-source -x` `rc=0`, `dpkg-buildpackage -us -uc -b -d` `rc=0`):
+  - `megapixels_2.1.0-1+sm8450.2.dsc` (`1335` B): `4e987621152a0bc43a15ea99c6ebeb0e08040409b7b305fc48e1cac83a5b102e`
+  - `megapixels_2.1.0-1+sm8450.2.debian.tar.xz` (`17408` B): `b7f608e0e3c693c2b33e01b252869bfbbce86e7b429a526a9b5db60bff7ba2f9`
+  - `megapixels_2.1.0-1+sm8450.2_arm64.deb` (`1399736` B): `8e1a7bee1a0799506b6d68b043e220ff0fec7e40bb4a08a2e8ca38d98b530155`
+  - `megapixels-dbgsym_2.1.0-1+sm8450.2_arm64.deb` (`152672` B): `f191b8fac2f9c04aeb8bd69276a1a05fbfa9ec7fdb6715af66cfda6e35bb7b29`
+- **Isolated runtime verification (`mb009`, `LD_PRELOAD` unset, `/home/user/sm8450-116-env/debbuild-cfa/debroot` with existing `libdng1` `0.2.2-1+sm8450.1` & `libmegapixels1` `0.2.3-1+sm8450.1`):**
+  - `Rear` (`imx766`) capture `/home/user/sm8450-116-env/debbuild-cfa/captures/IMG20261215083523.dng` (`15877296` B, SHA-256 `94a59f761de33c6245c26b51204c413dd89c195a034cc4aaaa09816133bb7264`; JPEG `718700` B, SHA-256 `542a2706e315e9297e76c0540023e1a66f87f81b1f48ff3684e6fca53ef1309f`): `dumpdng` `4096x3072` `15728640` B `rc=0`, `dng_validate` `rc=0` (`Validation complete`, 4 standard CFA edge-padding warnings, `0` errors; vs `rc=106` on baseline `IMG20261215075812.dng`), `app.quit` `rc=0`, `white:flash`/`amber:flash` `brightness=0`, `flash_strobe=0`, `flash_fault=""`.
+  - Installed Debian packages (`dpkg -V` `rc=0`), `/usr/local`, `/home/user/sm8450-116-env/prefix`, `/home/user/sm8450-116-env/debbuild`, and `/home/user/sm8450-116-env/debroot-captures` remain untouched.
 
 ## Acceptance Criteria Before Retiring Local `LD_PRELOAD` Fixes
 
