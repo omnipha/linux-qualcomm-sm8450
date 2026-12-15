@@ -13,6 +13,7 @@ PASSTHROUGH_ARGS=()
 SHOW_HELP=0
 UPDATE_CAMERA_SHA256=0
 UPDATE_SSC_SHA256=0
+UPDATE_ROOTFS_SYNC=0
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--out-dir)
@@ -33,6 +34,10 @@ while [ "$#" -gt 0 ]; do
 			;;
 		--update-ssc-sha256)
 			UPDATE_SSC_SHA256=1
+			shift
+			;;
+		--update-rootfs-sync)
+			UPDATE_ROOTFS_SYNC=1
 			shift
 			;;
 		-h|--help)
@@ -102,6 +107,55 @@ record_ssc_debs_sha256() {
 
 if [ "${UPDATE_SSC_SHA256}" -eq 1 ]; then
 	record_ssc_debs_sha256
+	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+		(cd "${DIST_DIR}" && sha256sum -c SHA256SUMS >/dev/null)
+	fi
+	exit 0
+fi
+
+package_rootfs_sync() {
+	local rootfs_sync_stage
+	mkdir -p "${DIST_DIR}"
+	[ -f "${DIST_DIR}/SHA256SUMS" ] || : > "${DIST_DIR}/SHA256SUMS"
+	rootfs_sync_stage="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-rootfs-sync-pkg.XXXXXX")"
+	chmod 0755 "${rootfs_sync_stage}"
+	local f mf
+	for f in \
+		gt2pro-bt-init \
+		gt2pro-wifi-init \
+		gt2pro-udhcpc-hook \
+		gt2pro-wifi-connect \
+		gt2pro-reboot-fastboot \
+		gt2pro-kernel-update \
+		gt2pro-live-dmesg \
+		gt2pro-pstore-archive \
+		gt2pro-screenshot \
+		gt2pro-ufs-verify \
+		gt2pro-sensors-init \
+		gt2pro-deb-bundle \
+		gt2pro-rootfs-sync \
+		gt2pro-tap-capture.py \
+		gt2pro-tap-capture-start; do
+		if [ -f "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" ]; then
+			install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" "${rootfs_sync_stage}/${f}"
+		fi
+	done
+	if [ -d "${REPO_ROOT}/Documentation/realme-gt2pro/bundles" ]; then
+		install -d -m 0755 "${rootfs_sync_stage}/bundles"
+		for mf in "${REPO_ROOT}/Documentation/realme-gt2pro/bundles"/*.manifest; do
+			[ -f "${mf}" ] || continue
+			install -m 0644 "${mf}" "${rootfs_sync_stage}/bundles/$(basename "${mf}")"
+		done
+	fi
+	tar -C "${rootfs_sync_stage}" --sort=name --owner=0 --group=0 --numeric-owner \
+		-cf - . | gzip -n -9 > "${DIST_DIR}/rootfs-sync.tar.gz.tmp"
+	mv -f "${DIST_DIR}/rootfs-sync.tar.gz.tmp" "${DIST_DIR}/rootfs-sync.tar.gz"
+	rm -rf "${rootfs_sync_stage}"
+	update_dist_sha256 "rootfs-sync.tar.gz"
+}
+
+if [ "${UPDATE_ROOTFS_SYNC}" -eq 1 ]; then
+	package_rootfs_sync
 	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
 		(cd "${DIST_DIR}" && sha256sum -c SHA256SUMS >/dev/null)
 	fi
@@ -389,39 +443,7 @@ cp -f "${DIST_DIR}/sm8450-realme-gt2pro.dtb" "${boot_payload_dir}/sm8450-realme-
 	sha256sum -c SHA256SUMS >/dev/null
 )
 
-rootfs_sync_stage="$(mktemp -d "${TMPDIR:-/tmp}/gt2pro-rootfs-sync-pkg.XXXXXX")"
-chmod 0755 "${rootfs_sync_stage}"
-for f in \
-	gt2pro-bt-init \
-	gt2pro-wifi-init \
-	gt2pro-udhcpc-hook \
-	gt2pro-wifi-connect \
-	gt2pro-reboot-fastboot \
-	gt2pro-kernel-update \
-	gt2pro-live-dmesg \
-	gt2pro-pstore-archive \
-	gt2pro-screenshot \
-	gt2pro-ufs-verify \
-	gt2pro-sensors-init \
-	gt2pro-deb-bundle \
-	gt2pro-rootfs-sync \
-	gt2pro-tap-capture.py \
-	gt2pro-tap-capture-start; do
-	if [ -f "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" ]; then
-		install -m 0755 "${REPO_ROOT}/Documentation/realme-gt2pro/${f}" "${rootfs_sync_stage}/${f}"
-	fi
-done
-if [ -d "${REPO_ROOT}/Documentation/realme-gt2pro/bundles" ]; then
-	install -d -m 0755 "${rootfs_sync_stage}/bundles"
-	for mf in "${REPO_ROOT}/Documentation/realme-gt2pro/bundles"/*.manifest; do
-		[ -f "${mf}" ] || continue
-		install -m 0644 "${mf}" "${rootfs_sync_stage}/bundles/$(basename "${mf}")"
-	done
-fi
-tar -C "${rootfs_sync_stage}" --sort=name --owner=0 --group=0 --numeric-owner \
-	-cf - . | gzip -n -9 > "${DIST_DIR}/rootfs-sync.tar.gz"
-rm -rf "${rootfs_sync_stage}"
-update_dist_sha256 "rootfs-sync.tar.gz"
+package_rootfs_sync
 
 krel_file="${OUT_DIR}/include/config/kernel.release"
 if [ -r "${krel_file}" ]; then

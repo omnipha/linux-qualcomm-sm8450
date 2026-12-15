@@ -287,13 +287,90 @@ install_if_present() {
 	fi
 }
 
+# Resolve monotonic integer version for gt2pro-kernel-update: either a single
+# '# gt2pro-kernel-update-version: <N>' header (N >= 8 for future edits) or the
+# known SHA-256 history (1..7 through commit 331037a8b). Returns non-zero if unknown.
+kernel_update_version() {
+	path="$1"
+	[ -f "${path}" ] && [ ! -L "${path}" ] || return 1
+	ver_lines="$(grep -c '^# gt2pro-kernel-update-version:' "${path}" 2>/dev/null || true)"
+	case "${ver_lines}" in
+		0) ;;
+		1)
+			ver="$(sed -n 's/^# gt2pro-kernel-update-version:[[:space:]]*\([1-9][0-9]*\)[[:space:]]*$/\1/p' "${path}" 2>/dev/null)"
+			[ -n "${ver}" ] || return 1
+			printf '%s\n' "${ver}"
+			return 0
+			;;
+		*)
+			return 1
+			;;
+	esac
+	sha="$(file_sha256 "${path}")" || return 1
+	case "${sha}" in
+		fe174e66e7bcb207599b24279d2608d0ad1262d9977aa32e962c14a499a932b9) echo 1; return 0 ;;
+		d066446796644d813693b974f7ec8e22b8deed5aaa3ef955ef1e7f60385ae0a4) echo 2; return 0 ;;
+		a8831a492ec90e2b2ee040b5898ee1213cf05e9ed29622af1097f4644613be03) echo 3; return 0 ;;
+		4c0dd0015d54b31b61afcb7c62a73934f801210c4e89980bf900bbc5ceabd489) echo 4; return 0 ;;
+		1ede1b1bd7a081220636918a3ea5618baa19147ceb53614bf5283fe433de4c2f) echo 5; return 0 ;;
+		4ddfc34c1120a3dcd4b769d18bfaf718d6aff5f3eacbbb8e9eac9b367d8f0d84) echo 6; return 0 ;;
+		ccab8f48bbb4e2cfccf27c20de26a0450ab8fd6eff84fee5c7bea0659184254c) echo 7; return 0 ;;
+	esac
+	return 1
+}
+
+install_kernel_update() {
+	src_dir="$1"
+	dst_dir="$2"
+	src="${src_dir}/gt2pro-kernel-update"
+	dst="${dst_dir}/gt2pro-kernel-update"
+	[ -f "${src}" ] || return 0
+
+	if [ -L "${dst}" ]; then
+		echo "INFO: gt2pro-kernel-update: preserving non-managed symlink usr/local/sbin/gt2pro-kernel-update"
+		return 0
+	fi
+	if [ ! -e "${dst}" ]; then
+		install -d -m 0755 "${dst_dir}"
+		install -m 0755 "${src}" "${dst}.tmp"
+		mv -f "${dst}.tmp" "${dst}"
+		return 0
+	fi
+	if [ ! -f "${dst}" ]; then
+		echo "INFO: gt2pro-kernel-update: preserving non-regular usr/local/sbin/gt2pro-kernel-update"
+		return 0
+	fi
+	if [ "$(realpath "${src}")" = "$(realpath -m "${dst}")" ] || cmp -s "${src}" "${dst}"; then
+		chmod 0755 "${dst}"
+		return 0
+	fi
+
+	src_ver="$(kernel_update_version "${src}" || true)"
+	dst_ver="$(kernel_update_version "${dst}" || true)"
+	if [ -n "${src_ver}" ] && [ -n "${dst_ver}" ]; then
+		if [ "${src_ver}" -gt "${dst_ver}" ]; then
+			install -d -m 0755 "${dst_dir}"
+			install -m 0755 "${src}" "${dst}.tmp"
+			mv -f "${dst}.tmp" "${dst}"
+			echo "INFO: gt2pro-kernel-update: updated usr/local/sbin/gt2pro-kernel-update (v${dst_ver} -> v${src_ver})"
+		elif [ "${src_ver}" -lt "${dst_ver}" ]; then
+			echo "INFO: gt2pro-kernel-update: keeping newer installed usr/local/sbin/gt2pro-kernel-update (v${dst_ver} > source v${src_ver})"
+		else
+			echo "INFO: gt2pro-kernel-update: keeping installed usr/local/sbin/gt2pro-kernel-update (v${dst_ver} == source v${src_ver})"
+		fi
+	elif [ -z "${dst_ver}" ]; then
+		echo "INFO: gt2pro-kernel-update: preserving non-managed usr/local/sbin/gt2pro-kernel-update"
+	else
+		echo "INFO: gt2pro-kernel-update: keeping installed usr/local/sbin/gt2pro-kernel-update (v${dst_ver}; source version unknown)"
+	fi
+}
+
 if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	for sbin_helper in \
 		gt2pro-bt-init \
 		gt2pro-wifi-init \
 		gt2pro-udhcpc-hook \
 		gt2pro-reboot-fastboot \
-		gt2pro-kernel-update \
 		gt2pro-live-dmesg \
 		gt2pro-pstore-archive \
 		gt2pro-ufs-verify \
@@ -302,6 +379,7 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 		gt2pro-rootfs-sync; do
 		install_if_present "${SRC}" "${sbin_helper}" "${ROOT}/usr/local/sbin" 0755
 	done
+	install_kernel_update "${SRC}" "${ROOT}/usr/local/sbin"
 	if [ -d "${SRC}/bundles" ]; then
 		for manifest_file in "${SRC}/bundles"/*.manifest; do
 			[ -f "${manifest_file}" ] || continue
