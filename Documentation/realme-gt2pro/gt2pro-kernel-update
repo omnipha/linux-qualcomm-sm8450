@@ -207,22 +207,27 @@ def validate_panic_timeout_cmdline(
             f"{path}: {source_kind} has multiple/ambiguous panic= arguments ({joined}); "
             "expected single bounded panic=<1..600> safety return guard"
         )
-    val, raw = panic_tokens[0]
+    return _validate_single_panic_token(panic_tokens[0][0], panic_tokens[0][1], path, source_kind)
+
+
+def _validate_single_panic_token(
+    val: str | None, raw: str, path: str, source_kind: str
+) -> int:
     if val is None or raw != f"panic={val}" or not re.fullmatch(r"[1-9][0-9]*", val):
         if val == "0" and raw == "panic=0":
             raise ValueError(
                 f"{path}: {source_kind} has unsafe panic=0 (disables panic reboot); "
-                "expected single bounded panic=<1..600> safety return guard"
+                "expected bounded panic=<1..600> safety return guard"
             )
         raise ValueError(
             f"{path}: {source_kind} has malformed panic= argument ({raw!r}); "
-            "expected single bounded panic=<1..600> safety return guard"
+            "expected bounded panic=<1..600> safety return guard"
         )
     timeout = int(val)
     if not (1 <= timeout <= 600):
         raise ValueError(
             f"{path}: {source_kind} has out-of-range panic={timeout}; "
-            "expected single bounded panic=<1..600> safety return guard"
+            "expected bounded panic=<1..600> safety return guard"
         )
     return timeout
 
@@ -231,8 +236,14 @@ def validate_runtime_panic_state(
     cmdline_path: str = "/proc/cmdline",
     panic_sysctl_path: str = "/proc/sys/kernel/panic",
     allow_no_panic_timeout: bool = False,
-) -> tuple[int | None, int]:
-    """Validate effective post-boot /proc/cmdline and /proc/sys/kernel/panic."""
+) -> tuple[int | None, int, list[str], str]:
+    """Validate post-boot /proc/cmdline and /proc/sys/kernel/panic.
+
+    Linux parses core_param(panic, panic_timeout, int, 0644) left-to-right
+    up to '--', so the last valid panic=<int> sets /proc/sys/kernel/panic.
+    Returns (effective_cmdline_timeout, sysctl_timeout, panic_raw_tokens, status)
+    where status is one of 'ok', 'compat_multi_bounded', or 'overridden'.
+    """
     with open(cmdline_path, "rb") as f:
         cmdline = f.read().split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     with open(panic_sysctl_path, "rb") as f:
@@ -243,27 +254,45 @@ def validate_runtime_panic_state(
         )
     sysctl_val = int(raw_sysctl)
     if allow_no_panic_timeout:
-        return None, sysctl_val
+        return None, sysctl_val, [], "overridden"
 
-    cmdline_timeout = validate_panic_timeout_cmdline(
-        cmdline, cmdline_path, source_kind="runtime cmdline"
-    )
+    panic_tokens = [
+        (val, raw)
+        for param, val, raw in _parse_cmdline_args(
+            cmdline, cmdline_path, source_kind="runtime cmdline"
+        )
+        if param == "panic"
+    ]
+    if not panic_tokens:
+        raise ValueError(
+            f"{cmdline_path}: runtime cmdline missing bounded panic=<1..600> safety return guard"
+        )
+
+    parsed_timeouts = [
+        _validate_single_panic_token(val, raw, cmdline_path, "runtime cmdline")
+        for val, raw in panic_tokens
+    ]
+    effective_timeout = parsed_timeouts[-1]
+    raw_tokens = [raw for _, raw in panic_tokens]
+
     if sysctl_val == 0:
         raise ValueError(
             f"{panic_sysctl_path}: runtime kernel.panic is 0 (disables panic reboot); "
-            f"expected {cmdline_timeout}"
+            f"expected {effective_timeout}"
         )
     if not (1 <= sysctl_val <= 600):
         raise ValueError(
             f"{panic_sysctl_path}: runtime kernel.panic={sysctl_val} is out of range <1..600> "
-            f"(expected {cmdline_timeout})"
+            f"(expected {effective_timeout})"
         )
-    if sysctl_val != cmdline_timeout:
+    if sysctl_val != effective_timeout:
         raise ValueError(
             f"{panic_sysctl_path}: runtime kernel.panic={sysctl_val} mismatches "
-            f"{cmdline_path} panic={cmdline_timeout}"
+            f"{cmdline_path} effective panic={effective_timeout}"
         )
-    return cmdline_timeout, sysctl_val
+
+    status = "ok" if len(panic_tokens) == 1 else "compat_multi_bounded"
+    return effective_timeout, sysctl_val, raw_tokens, status
 
 
 def validate_boot_v4(path: str, allow_no_panic_timeout: bool) -> tuple[int, str]:
@@ -534,7 +563,7 @@ def main() -> int:
 
     if args.check_runtime_panic:
         try:
-            cmd_t, sys_t = validate_runtime_panic_state(
+            cmd_t, sys_t, raw_tokens, rt_status = validate_runtime_panic_state(
                 args.proc_cmdline,
                 args.proc_sys_panic,
                 args.allow_no_panic_timeout,
@@ -542,7 +571,7 @@ def main() -> int:
         except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        if args.allow_no_panic_timeout:
+        if rt_status == "overridden":
             print(
                 f"[RUNTIME]  {args.proc_cmdline} guard bypassed (--allow-no-panic-timeout); "
                 f"{args.proc_sys_panic}={sys_t}"
@@ -550,8 +579,21 @@ def main() -> int:
             if not args.boot and not args.vendor_boot:
                 print("OTA_RUNTIME_PANIC_OVERRIDDEN")
                 return 0
+        elif rt_status == "compat_multi_bounded":
+            joined = ", ".join(repr(t) for t in raw_tokens)
+            print(
+                f"[RUNTIME]  {args.proc_cmdline} effective panic={cmd_t}, "
+                f"{args.proc_sys_panic}={sys_t} (compatible multi-source bounded "
+                f"panic=<1..600>: {joined}; future bootloader/DT ordering unproven)"
+            )
+            if not args.boot and not args.vendor_boot:
+                print("OTA_RUNTIME_PANIC_COMPAT_OK")
+                return 0
         else:
-            print(f"[RUNTIME]  {args.proc_cmdline} panic={cmd_t}, {args.proc_sys_panic}={sys_t}")
+            print(
+                f"[RUNTIME]  {args.proc_cmdline} panic={cmd_t}, "
+                f"{args.proc_sys_panic}={sys_t} (single bounded panic=<1..600>)"
+            )
             if not args.boot and not args.vendor_boot:
                 print("OTA_RUNTIME_PANIC_OK")
                 return 0

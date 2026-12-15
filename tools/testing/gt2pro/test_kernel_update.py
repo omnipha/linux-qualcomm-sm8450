@@ -283,9 +283,45 @@ class RuntimePanicGuardTests(unittest.TestCase):
         for idx, (cmdline, sysctl, expected) in enumerate(cases):
             with self.subTest(cmdline=cmdline, sysctl=sysctl):
                 cmd_p, sys_p = self._write_runtime(f"valid_{idx}", cmdline, sysctl)
-                cmd_t, sys_t = self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
+                cmd_t, sys_t, raw_tokens, status = self.mod.validate_runtime_panic_state(
+                    str(cmd_p), str(sys_p), False
+                )
                 self.assertEqual(cmd_t, expected)
                 self.assertEqual(sys_t, expected)
+                self.assertEqual(raw_tokens, [f"panic={expected}"])
+                self.assertEqual(status, "ok")
+
+    def test_compatible_multi_bounded_runtime_panic_values(self) -> None:
+        cases = [
+            (
+                "earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n",
+                "120\n",
+                120,
+                ["panic=600", "panic=120"],
+            ),
+            (
+                "earlycon=tty0 panic=120 bootconfig earlycon=tty0 panic=600 reboot=cold\n",
+                "600\n",
+                600,
+                ["panic=120", "panic=600"],
+            ),
+            (
+                "console=tty0 panic=120 panic=120 reboot=cold\n",
+                "120\n",
+                120,
+                ["panic=120", "panic=120"],
+            ),
+        ]
+        for idx, (cmdline, sysctl, expected, expected_tokens) in enumerate(cases):
+            with self.subTest(cmdline=cmdline, sysctl=sysctl):
+                cmd_p, sys_p = self._write_runtime(f"compat_{idx}", cmdline, sysctl)
+                cmd_t, sys_t, raw_tokens, status = self.mod.validate_runtime_panic_state(
+                    str(cmd_p), str(sys_p), False
+                )
+                self.assertEqual(cmd_t, expected)
+                self.assertEqual(sys_t, expected)
+                self.assertEqual(raw_tokens, expected_tokens)
+                self.assertEqual(status, "compat_multi_bounded")
 
     def test_missing_runtime_panic_rejected(self) -> None:
         cases = [
@@ -368,11 +404,9 @@ class RuntimePanicGuardTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), False)
 
-    def test_multiple_and_conflicting_runtime_panic_orders_rejected(self) -> None:
+    def test_mismatched_and_unbounded_shadowed_runtime_panic_rejected(self) -> None:
         cases = [
-            ("earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n", "120\n"),
             ("earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n", "600\n"),
-            ("earlycon=tty0 panic=120 bootconfig earlycon=tty0 panic=600 reboot=cold\n", "600\n"),
             ("earlycon=tty0 panic=120 bootconfig earlycon=tty0 panic=600 reboot=cold\n", "120\n"),
             ("panic=120 panic=0\n", "0\n"),
             ("panic=0 panic=120\n", "120\n"),
@@ -380,7 +414,6 @@ class RuntimePanicGuardTests(unittest.TestCase):
             ("panic=900 panic=120\n", "120\n"),
             ("panic=120 panic=garbage\n", "120\n"),
             ("panic=garbage panic=120\n", "120\n"),
-            ("panic=120 panic=120\n", "120\n"),
             ('"panic=0" panic=120\n', "120\n"),
             ('panic=120 "panic=0"\n', "120\n"),
             ("console=tty0 panic=120 reboot=cold\n", "600\n"),
@@ -398,16 +431,20 @@ class RuntimePanicGuardTests(unittest.TestCase):
             ("panic=0\n", "0\n", 0),
             ("panic=900\n", "900\n", 900),
             ("panic=garbage\n", "120\n", 120),
-            ("panic=600 bootconfig panic=120 reboot=cold\n", "120\n", 120),
-            ("panic=120 bootconfig panic=600 reboot=cold\n", "600\n", 600),
+            ("panic=0 bootconfig panic=120 reboot=cold\n", "120\n", 120),
+            ("panic=120 bootconfig panic=600 reboot=cold\n", "120\n", 120),
             ('foo="bar panic=120\n', "120\n", 120),
         ]
         for idx, (cmdline, sysctl, expected_sys) in enumerate(override_cases):
             with self.subTest(cmdline=cmdline, sysctl=sysctl):
                 cmd_p, sys_p = self._write_runtime(f"override_{idx}", cmdline, sysctl)
-                cmd_t, sys_t = self.mod.validate_runtime_panic_state(str(cmd_p), str(sys_p), True)
+                cmd_t, sys_t, raw_tokens, status = self.mod.validate_runtime_panic_state(
+                    str(cmd_p), str(sys_p), True
+                )
                 self.assertIsNone(cmd_t)
                 self.assertEqual(sys_t, expected_sys)
+                self.assertEqual(raw_tokens, [])
+                self.assertEqual(status, "overridden")
 
         missing_cmd = self.tmp / "nonexistent.cmdline"
         missing_sys = self.tmp / "nonexistent.panic"
@@ -427,14 +464,19 @@ class RuntimePanicGuardTests(unittest.TestCase):
             "earlycon=tty0 panic_on_no_udc=1 oops=panic panic=120 reboot=cold\n",
             "120\n",
         )
-        dup_cmd, dup_sys = self._write_runtime(
-            "cli_dup",
+        compat_cmd, compat_sys = self._write_runtime(
+            "cli_compat",
             "earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n",
+            "120\n",
+        )
+        unbounded_cmd, unbounded_sys = self._write_runtime(
+            "cli_unbounded",
+            "earlycon=tty0 panic=0 bootconfig earlycon=tty0 panic=120 reboot=cold\n",
             "120\n",
         )
         mismatch_cmd, mismatch_sys = self._write_runtime(
             "cli_mismatch",
-            "earlycon=tty0 panic=120 reboot=cold\n",
+            "earlycon=tty0 panic=600 bootconfig earlycon=tty0 panic=120 reboot=cold\n",
             "600\n",
         )
 
@@ -452,24 +494,39 @@ class RuntimePanicGuardTests(unittest.TestCase):
             self.assertEqual(rc, 0, err.getvalue())
             self.assertIn("OTA_RUNTIME_PANIC_OK", out.getvalue())
 
-        # Duplicate panic=600 + panic=120 fails safe unless overridden.
+        # Compatible multi-source bounded state (panic=600 then panic=120, sysctl 120) passes with diagnostic.
+        with mock.patch.object(self.mod.os, "geteuid", return_value=1000), \
+             mock.patch.object(sys, "argv", [
+                 "gt2pro-kernel-update",
+                 "--check-runtime-panic",
+                 "--proc-cmdline", str(compat_cmd),
+                 "--proc-sys-panic", str(compat_sys),
+             ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("OTA_RUNTIME_PANIC_COMPAT_OK", out.getvalue())
+            self.assertIn("future bootloader/DT ordering unproven", out.getvalue())
+
+        # Unbounded shadowed panic=0 fails safe unless overridden.
         with mock.patch.object(sys, "argv", [
             "gt2pro-kernel-update",
             "--check-runtime-panic",
-            "--proc-cmdline", str(dup_cmd),
-            "--proc-sys-panic", str(dup_sys),
+            "--proc-cmdline", str(unbounded_cmd),
+            "--proc-sys-panic", str(unbounded_sys),
         ]):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = self.mod.main()
             self.assertEqual(rc, 1)
-            self.assertIn("multiple/ambiguous panic= arguments", err.getvalue())
+            self.assertIn("unsafe panic=0", err.getvalue())
 
         with mock.patch.object(sys, "argv", [
             "gt2pro-kernel-update",
             "--check-runtime-panic",
-            "--proc-cmdline", str(dup_cmd),
-            "--proc-sys-panic", str(dup_sys),
+            "--proc-cmdline", str(unbounded_cmd),
+            "--proc-sys-panic", str(unbounded_sys),
             "--allow-no-panic-timeout",
         ]):
             out, err = io.StringIO(), io.StringIO()
@@ -491,7 +548,8 @@ class RuntimePanicGuardTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("mismatches", err.getvalue())
 
-        # Combined with --dry-run --boot: fails on ambiguous runtime state even when boot header is valid.
+        # Combined with --dry-run --boot: fails on mismatched runtime state even when boot header is valid,
+        # and passes on both single and compat multi-bounded runtime cmdlines.
         boot_img = self.tmp / "valid_boot.img"
         boot_img.write_bytes(build_synthetic_boot_v4("console=tty0 panic=120 reboot=cold"))
         boot_sha = sha256_file(boot_img)
@@ -510,21 +568,26 @@ class RuntimePanicGuardTests(unittest.TestCase):
         ]
         with mock.patch.object(
             self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
-        ), mock.patch.object(sys, "argv", [*base_combo, "--proc-cmdline", str(dup_cmd), "--proc-sys-panic", str(dup_sys)]):
+        ), mock.patch.object(sys, "argv", [*base_combo, "--proc-cmdline", str(mismatch_cmd), "--proc-sys-panic", str(mismatch_sys)]):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = self.mod.main()
             self.assertEqual(rc, 1)
-            self.assertIn("multiple/ambiguous panic= arguments", err.getvalue())
+            self.assertIn("mismatches", err.getvalue())
 
-        with mock.patch.object(
-            self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
-        ), mock.patch.object(sys, "argv", [*base_combo, "--proc-cmdline", str(ok_cmd), "--proc-sys-panic", str(ok_sys)]):
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = self.mod.main()
-            self.assertEqual(rc, 0, err.getvalue())
-            self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
+        for label, cmd_p, sys_p in (
+            ("single", ok_cmd, ok_sys),
+            ("compat", compat_cmd, compat_sys),
+        ):
+            with self.subTest(combo=label):
+                with mock.patch.object(
+                    self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+                ), mock.patch.object(sys, "argv", [*base_combo, "--proc-cmdline", str(cmd_p), "--proc-sys-panic", str(sys_p)]):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = self.mod.main()
+                    self.assertEqual(rc, 0, err.getvalue())
+                    self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
 
 
 def sha256_bytes(data: bytes) -> str:
