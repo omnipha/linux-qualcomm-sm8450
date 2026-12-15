@@ -372,5 +372,20 @@ Migrated `mb009` (`RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `531d75ee-e
 ### Remaining Open Gates (`#116` Stays Open)
 
 - Upstream/Debian `forky/main arm64` acceptance of the `libdng`/`libmegapixels`/`megapixels` patches.
-- Clean-image `ROOTFS_IMG` sync (`scripts/build-gt2pro-set.sh`) and cold-boot acceptance of the deployed `gt2pro-rootfs-sync` / `gt2pro-early-setup` scripts (not executed live in this issue).
+- Clean-image `ROOTFS_IMG` sync (`scripts/build-gt2pro-set.sh`) (`out/dist/debian-rootfs-ui-arm64.img` absent) and cold-boot verification of the deployed `gt2pro-early-setup` / `gt2pro-rootfs-sync`.
 - Physical `.dcp` color calibration (`#115`) and photo/exposure quality checks (separate physical tasks).
+
+## Live `gt2pro-rootfs-sync` & `gt2pro-early-setup` Deployment (`2026-12-15`)
+
+Deployed the committed `ec8cd5b17` version-gated [`gt2pro-rootfs-sync`](gt2pro-rootfs-sync), [`gt2pro-deb-bundle`](gt2pro-deb-bundle), and staging-generated `gt2pro-early-setup` live on `mb009` (`RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `531d75ee-e1ab-47a1-afdb-8871cbb1d9ff` unchanged) without running live `gt2pro-rootfs-sync` or `gt2pro-early-setup` against `/`, without restarting services or `systemctl daemon-reload`, and without touching live packages or `/usr/local/bin/megapixels`.
+
+- **Pre-deploy staging & isolated tests:**
+  - `sh -n` (`gt2pro-rootfs-sync`, `gt2pro-deb-bundle`, staged `gt2pro-early-setup`), `bash -n` (`scripts/build-gt2pro-set.sh`, `build-gt2pro.sh`), `python3 -m py_compile` (`tools/testing/gt2pro/test_deb_bundles.py`), and `python3 tools/testing/gt2pro/test_deb_bundles.py` (`20/20` `OK`) passed.
+  - Isolated staging run of `gt2pro-rootfs-sync` generated `gt2pro-early-setup` (`d7e9a306aaa371b98c9f5956cd4ea70ee308bf7291f1d5fe8492a5fb84686051`), kept `/usr/local/bin/megapixels` (`989073348757b90cd614fa037a1f9e33d9c6b3e8e432d344736affbd4225d89a`), all five `gt2pro-megapixels-*.so` libraries, and sensor migration state untouched across repeated runs, and repeated `unshare -Ur -m` chroot execution of the generated `gt2pro-early-setup` (`exit 0` x2) preserved the wrapper, five `.so` files, and absent sensor drop-ins.
+- **Rollback backup:**
+  - Created private mode-`0700` backup `/var/backups/gt2pro-rootfs-deploy/20261215T210129Z/` containing the prior `/usr/local/sbin/gt2pro-rootfs-sync` (`79e5d382...`), `gt2pro-early-setup` (`a5e10fa7...`), and `gt2pro-deb-bundle` (`5d3a2e77...`), mode-`0600` `SHA256SUMS` (`3/3` `OK`), and `restore.sh` (verified against an isolated staging root restoring all three prior hashes cleanly).
+- **Atomic live deployment & pre-reboot state:**
+  - Atomically deployed via same-filesystem temp files (`0755 root:root`, `cmp -s` verified): `/usr/local/sbin/gt2pro-rootfs-sync` (`a83a97ff8449c703b973c84b78a0dea091bdd62b8e638d239efe9469f45838da`), `/usr/local/sbin/gt2pro-early-setup` (`d7e9a306aaa371b98c9f5956cd4ea70ee308bf7291f1d5fe8492a5fb84686051`), and `/usr/local/sbin/gt2pro-deb-bundle` (`5d3a2e772436333bc1f49b527a7189eee658eadc79bb388366340d3f6939d4ce`), `sh -n` clean.
+  - Pre-reboot readiness verified: `/boot/boot.img` SHA-256 `d82ffea35dd6bb675733c3995b827707680335696936ad879d7831d17d488b45`, `/sys/kernel/reboot/mode` = `cold`, `megapixels 2.1.0-1+sm8450.3` / `libmegapixels1 0.2.3-1+sm8450.1` / `libdng1 0.2.2-1+sm8450.2` / `hexagonrpcd 0.4.0-2+sm8450.6` / `libhexagonrpc0.4 0.4.0-2+sm8450.6` / `iio-sensor-proxy 3.9-1+sm8450.2` (`dpkg -V` clean, no new `/var/log/dpkg.log` entries), `/usr/local/bin/megapixels` (`98907334...`), 5 fallback `.so` files, `/var/cache/apt/archives/` stock `.deb`s, and `/home/user/sm8450-116-rollback/` (`SHA256SUMS` `6/6` `OK`) intact, `0` failed systemd units, `hexagonrpcd`/`iio-sensor-proxy`/`gt2pro-sensors-init`/`gt2pro-early-setup`/`deck` active, `white:flash`/`amber:flash` idle (`brightness=0`, `flash_strobe=0`, `flash_fault=""`).
+- **Cold-boot verification boundary (`#116` stays open):**
+  - Cold reboot was not executed from this on-device agent session (`openclaw-gateway` / `agy` running on `mb009` would terminate on reboot and could not survive to wait for reconnect and run post-boot verification). Supervisor-executed cold reboot and post-boot verification of `gt2pro-early-setup.service`, plus clean-image `ROOTFS_IMG` and upstream/Debian acceptance, remain open.
