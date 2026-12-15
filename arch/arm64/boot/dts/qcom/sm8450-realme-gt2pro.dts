@@ -1299,6 +1299,11 @@
 	};
 };
 
+&ipa {
+	firmware-name = "qcom/sm8450/ipa_fws.mdt";
+	status = "okay";
+};
+
 &remoteproc_adsp {
 	firmware-name = "qcom/sm8450/adsp.mdt";
 	status = "okay";

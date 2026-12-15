@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2026 Omnipha
+ *
+ * Runtime DT overlay for realme GT 2 Pro (SM8450 / RE547F) legacy hybrid DTBs
+ * that leave /soc/interconnect@1700000 (aggre2_noc) disabled with downstream
+ * compatible/cells and omit the mainline /soc/ipa@3f40000 node.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,gcc-sm8450.h>
+#include <dt-bindings/clock/qcom,rpmh.h>
+#include <dt-bindings/interconnect/qcom,sm8450.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	fragment@0 {
+		target-path = "/soc/interconnect@1700000";
+
+		__overlay__ {
+			compatible = "qcom,sm8450-aggre2-noc";
+			#interconnect-cells = <2>;
+			clocks = <&clock_gcc GCC_AGGRE_NOC_PCIE_0_AXI_CLK>,
+				 <&clock_gcc GCC_AGGRE_NOC_PCIE_1_AXI_CLK>,
+				 <&clock_gcc GCC_AGGRE_UFS_PHY_AXI_CLK>,
+				 <&clock_rpmh RPMH_IPA_CLK>;
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target-path = "/soc";
+
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			ipa@3f40000 {
+				compatible = "qcom,sm8450-ipa";
+
+				iommus = <&apps_smmu 0x5c0 0x0>,
+					 <&apps_smmu 0x5c2 0x0>;
+				reg = <0x03f40000 0x10000>,
+				      <0x03f50000 0x5000>,
+				      <0x03e04000 0xfc000>;
+				reg-names = "ipa-reg",
+					    "ipa-shared",
+					    "gsi";
+
+				interrupts-extended = <&intc GIC_SPI 654 IRQ_TYPE_EDGE_RISING>,
+						      <&intc GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>,
+						      <&smp2p_ipa_1_in 0 IRQ_TYPE_EDGE_RISING>,
+						      <&smp2p_ipa_1_in 1 IRQ_TYPE_EDGE_RISING>;
+				interrupt-names = "ipa",
+						  "gsi",
+						  "ipa-clock-query",
+						  "ipa-setup-ready";
+
+				clocks = <&clock_rpmh RPMH_IPA_CLK>;
+				clock-names = "core";
+
+				interconnects = <&aggre2_noc MASTER_IPA 0 &mc_virt SLAVE_EBI1 0>,
+						<&gem_noc MASTER_APPSS_PROC 0 &config_noc SLAVE_IPA_CFG 0>;
+				interconnect-names = "memory",
+						     "config";
+
+				qcom,qmp = <&aoss_qmp>;
+
+				qcom,smem-states = <&smp2p_ipa_1_out 0>,
+						   <&smp2p_ipa_1_out 1>;
+				qcom,smem-state-names = "ipa-clock-enabled-valid",
+							"ipa-clock-enabled";
+
+				qcom,gsi-loader = "self";
+				memory-region = <&ipa_fw_mem>;
+				firmware-name = "qcom/sm8450/ipa_fws.mdt";
+
+				status = "okay";
+			};
+		};
+	};
+};

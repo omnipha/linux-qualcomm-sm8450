@@ -625,17 +625,21 @@ def patch_interconnects(dts: str) -> str:
         ("/soc/interconnect@1680000", "qcom,sm8450-system-noc"),
         ("/soc/interconnect@16c0000", "qcom,sm8450-pcie-anoc"),
         ("/soc/interconnect@16e0000", "qcom,sm8450-aggre1-noc"),
+        ("/soc/interconnect@1700000", "qcom,sm8450-aggre2-noc"),
         ("/soc/interconnect@1740000", "qcom,sm8450-mmss-noc"),
         ("/soc/interconnect@19100000", "qcom,sm8450-gem-noc"),
         ("/soc/interconnect@320C0000", "qcom,sm8450-nsp-noc"),
         ("/soc/interconnect@3c40000", "qcom,sm8450-lpass-ag-noc"),
     ]
     for path, compat in nocs:
-        def _upd(blk: str, c=compat) -> str:
+        def _upd(blk: str, c=compat, p=path) -> str:
             blk = set_prop(blk, "compatible", f'\t\t\tcompatible = "{c}";')
             blk = set_prop(blk, "#interconnect-cells", "\t\t\t#interconnect-cells = <2>;")
             blk = del_prop(blk, "qcom,bcm-voter-names")
             blk = set_prop(blk, "qcom,bcm-voters", "\t\t\tqcom,bcm-voters = <0x5b>;")
+            if p == "/soc/interconnect@1700000":
+                blk = set_prop(blk, "clocks", "\t\t\tclocks = <0x23 8 0x23 9 0x23 10 0x1f 12>;")
+                blk = set_prop(blk, "status", '\t\t\tstatus = "okay";')
             return blk
         dts = replace_node_body(dts, path, _upd)
     return dts
@@ -689,7 +693,6 @@ def patch_disable_stock_stubs(dts: str) -> str:
     # Unused stock dtb0 consumer stubs replaced by -ml nodes or out of current scope;
     # keeping them disabled unblocks fw_devlink sync_state() on gcc/dispcc/camcc/qnoc.
     for unused_stub in (
-        "/soc/interconnect@1700000",
         "/soc/qcom,pcie@1c00000",
         "/soc/qcom,pcie@1c08000",
         "/soc/ufshc@1d84000",
@@ -1486,7 +1489,27 @@ def patch_add_mainline_nodes(dts: str) -> str:
 """
     dts = insert_before_node(dts, "/soc", top_nodes)
 
-    soc_ml_nodes = """\t\tphy-ml@88e3000 {
+    soc_ml_nodes = """\t\tipa@3f40000 {
+\t\t\tcompatible = "qcom,sm8450-ipa";
+\t\t\tiommus = <0x96 0x5c0 0x0 0x96 0x5c2 0x0>;
+\t\t\treg = <0x03f40000 0x10000 0x03f50000 0x5000 0x03e04000 0xfc000>;
+\t\t\treg-names = "ipa-reg", "ipa-shared", "gsi";
+\t\t\tinterrupts-extended = <0x01 0x00 654 0x01 0x01 0x00 432 0x04 0xc6 0x00 0x01 0xc6 0x01 0x01>;
+\t\t\tinterrupt-names = "ipa", "gsi", "ipa-clock-query", "ipa-setup-ready";
+\t\t\tclocks = <0x1f 12>;
+\t\t\tclock-names = "core";
+\t\t\tinterconnects = <0x42 5 0 0x43 1 0 0x9c 2 0 0x9d 17 0>;
+\t\t\tinterconnect-names = "memory", "config";
+\t\t\tqcom,qmp = <0x41>;
+\t\t\tqcom,smem-states = <0xc5 0x00 0xc5 0x01>;
+\t\t\tqcom,smem-state-names = "ipa-clock-enabled-valid", "ipa-clock-enabled";
+\t\t\tqcom,gsi-loader = "self";
+\t\t\tmemory-region = <0x264>;
+\t\t\tfirmware-name = "qcom/sm8450/ipa_fws.mdt";
+\t\t\tstatus = "okay";
+\t\t};
+
+\t\tphy-ml@88e3000 {
 \t\t\tcompatible = "qcom,sm8450-usb-hs-phy", "qcom,usb-snps-hs-7nm-phy";
 \t\t\treg = <0x88e3000 0x400>;
 \t\t\tstatus = "okay";
