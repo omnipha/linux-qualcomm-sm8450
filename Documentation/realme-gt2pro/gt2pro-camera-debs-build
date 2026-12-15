@@ -708,15 +708,38 @@ def write_sha256sums(out_dir: Path) -> Path:
 
 def update_bundle_dir(out_dir: Path, bundle_dir: Path) -> None:
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    stale_prefixes = ("libdng1_", "libmegapixels1_", "megapixels_")
+    stale_deb_prefixes = ("libdng1_", "libmegapixels1_", "megapixels_")
     for old_deb in bundle_dir.glob("*.deb"):
-        if old_deb.name.startswith(stale_prefixes):
+        if old_deb.name.startswith(stale_deb_prefixes):
             old_deb.unlink()
-    for meta in SOURCES.values():
-        src_deb = out_dir / meta["runtime_deb"]
-        dst_deb = bundle_dir / meta["runtime_deb"]
-        shutil.copy2(src_deb, dst_deb)
-        dst_deb.chmod(0o644)
+    stale_src_prefixes = ("libdng_", "libmegapixels_", "megapixels_")
+    for old_id in list(bundle_dir.glob("*.dsc")) + list(bundle_dir.glob("*.debian.tar.xz")):
+        if old_id.name.startswith(stale_src_prefixes):
+            old_id.unlink()
+
+    for pkg, meta in SOURCES.items():
+        ver = meta["target_version"]
+        for fname in (meta["runtime_deb"], f"{pkg}_{ver}.dsc", f"{pkg}_{ver}.debian.tar.xz"):
+            src_f = out_dir / fname
+            dst_f = bundle_dir / fname
+            shutil.copy2(src_f, dst_f)
+            dst_f.chmod(0o644)
+
+    # Write SHA256SUMS over *.deb so unmanifested gt2pro-deb-bundle stage/install verifies them.
+    deb_sums = [
+        f"{sha256_file(deb)}  {deb.name}"
+        for deb in sorted(bundle_dir.glob("*.deb"))
+    ]
+    bundle_sums = bundle_dir / "SHA256SUMS"
+    bundle_sums.write_text("\n".join(deb_sums) + "\n", encoding="utf-8")
+    bundle_sums.chmod(0o644)
+
+
+def update_dist_sha256(bundle_dir: Path, dist_dir: Path) -> None:
+    set_script = REPO_ROOT / "scripts/build-gt2pro-set.sh"
+    env = os.environ.copy()
+    env["CAMERA_DEBS_DIR"] = str(bundle_dir)
+    run([str(set_script), "--dist-dir", str(dist_dir), "--update-camera-sha256"], env=env)
 
 
 def main() -> int:
@@ -736,8 +759,19 @@ def main() -> int:
     parser.add_argument(
         "--bundle-dir",
         type=Path,
-        default=None,
-        help="Optional camera-debs bundle directory to update with the 3 patched runtime .debs",
+        default=REPO_ROOT / "out/camera-debs",
+        help="Target camera-debs bundle directory (default: out/camera-debs)",
+    )
+    parser.add_argument(
+        "--dist-dir",
+        type=Path,
+        default=REPO_ROOT / "out/dist",
+        help="Target dist directory for out/dist/SHA256SUMS update (default: out/dist)",
+    )
+    parser.add_argument(
+        "--no-bundle",
+        action="store_true",
+        help="Skip populating --bundle-dir and updating out/dist/SHA256SUMS",
     )
     parser.add_argument(
         "--cache-dir",
@@ -795,8 +829,10 @@ def main() -> int:
     verify_built_debs(out_dir)
     sums = write_sha256sums(out_dir)
 
-    if args.bundle_dir is not None:
-        update_bundle_dir(out_dir, args.bundle_dir.resolve())
+    if not args.no_bundle:
+        bundle_dir = args.bundle_dir.resolve()
+        update_bundle_dir(out_dir, bundle_dir)
+        update_dist_sha256(bundle_dir, args.dist_dir.resolve())
 
     print(sums.read_text(encoding="utf-8"), end="")
     return 0

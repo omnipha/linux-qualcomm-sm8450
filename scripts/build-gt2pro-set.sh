@@ -11,6 +11,7 @@ DIST_DIR_ENV="${DIST_DIR:-}"
 ROOTFS_IMG_ENV="${ROOTFS_IMG:-}"
 PASSTHROUGH_ARGS=()
 SHOW_HELP=0
+UPDATE_CAMERA_SHA256=0
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--out-dir)
@@ -24,6 +25,10 @@ while [ "$#" -gt 0 ]; do
 		--rootfs-img)
 			ROOTFS_IMG_ENV="$2"
 			shift 2
+			;;
+		--update-camera-sha256)
+			UPDATE_CAMERA_SHA256=1
+			shift
 			;;
 		-h|--help)
 			SHOW_HELP=1
@@ -42,6 +47,37 @@ ROOTFS_IMG="${ROOTFS_IMG_ENV:-${DIST_DIR}/debian-rootfs-ui-arm64.img}"
 DEBIAN_URL="${DEBIAN_URL:-http://172.16.42.2:8081/$(basename "${ROOTFS_IMG}")}"
 DEFAULT_CMDLINE="earlycon=tty0,115200n8 console=ttyGS0 console=ttyMSM0,115200n8 console=tty0 ignore_loglevel loglevel=8 initcall_debug clk_ignore_unused pd_ignore_unused nokaslr printk.time=1 printk.devkmsg=on panic_on_no_udc=1 oops=panic panic=120 reboot=cold no_autorender root=PARTLABEL=linux rootfstype=ext4 rw rootwait debian_url=${DEBIAN_URL}"
 CMDLINE="${CMDLINE:-${DEFAULT_CMDLINE}}"
+
+update_dist_sha256() {
+	local fname="$1"
+	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+		grep -v "  ${fname//./\\.}\$" "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
+		(cd "${DIST_DIR}" && sha256sum "${fname}" >> SHA256SUMS.tmp)
+		mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
+	fi
+}
+
+record_camera_debs_sha256() {
+	local cam_dir="${CAMERA_DEBS_DIR:-${OUT_DIR}/camera-debs}"
+	[ -d "${cam_dir}" ] || return 0
+	mkdir -p "${DIST_DIR}"
+	[ -f "${DIST_DIR}/SHA256SUMS" ] || : > "${DIST_DIR}/SHA256SUMS"
+	local f rel_f
+	shopt -s nullglob
+	for f in "${cam_dir}"/*+sm8450.*.deb "${cam_dir}"/*+sm8450.*.dsc "${cam_dir}"/*+sm8450.*.debian.tar.xz; do
+		rel_f="$(realpath --relative-to="${DIST_DIR}" "${f}")"
+		update_dist_sha256 "${rel_f}"
+	done
+	shopt -u nullglob
+}
+
+if [ "${UPDATE_CAMERA_SHA256}" -eq 1 ]; then
+	record_camera_debs_sha256
+	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
+		(cd "${DIST_DIR}" && sha256sum -c SHA256SUMS >/dev/null)
+	fi
+	exit 0
+fi
 
 stage_deb_bundle() {
 	local mnt="$1"
@@ -351,15 +387,6 @@ if [ -d "${REPO_ROOT}/Documentation/realme-gt2pro/bundles" ]; then
 		install -m 0644 "${mf}" "${rootfs_sync_stage}/bundles/$(basename "${mf}")"
 	done
 fi
-update_dist_sha256() {
-	local fname="$1"
-	if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
-		grep -v "  ${fname//./\\.}\$" "${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp" || true
-		(cd "${DIST_DIR}" && sha256sum "${fname}" >> SHA256SUMS.tmp)
-		mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
-	fi
-}
-
 tar -C "${rootfs_sync_stage}" --sort=name --owner=0 --group=0 --numeric-owner \
 	-cf - . | gzip -n -9 > "${DIST_DIR}/rootfs-sync.tar.gz"
 rm -rf "${rootfs_sync_stage}"
@@ -423,6 +450,8 @@ else
 	trap - EXIT
 	update_dist_sha256 "modules.tar.gz"
 fi
+
+record_camera_debs_sha256
 
 if [ -f "${DIST_DIR}/SHA256SUMS" ]; then
 	(cd "${DIST_DIR}" && sha256sum -c SHA256SUMS >/dev/null)
