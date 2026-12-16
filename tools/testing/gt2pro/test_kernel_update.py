@@ -24,11 +24,16 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "Documentation" / "realme-gt2pro" / "gt2pro-kernel-update"
 ROOTFS_SYNC = REPO_ROOT / "Documentation" / "realme-gt2pro" / "gt2pro-rootfs-sync"
 BUILD_SET_SCRIPT = REPO_ROOT / "scripts" / "build-gt2pro-set.sh"
-CURRENT_UPDATER_VERSION = 8
+CURRENT_UPDATER_VERSION = 9
+CURRENT_ROOTFS_SYNC_VERSION = 2
 OLD_V6_COMMIT = "b58473e325e206380808e4bc5299cdb99bf45fca"
 OLD_V6_SHA256 = "4ddfc34c1120a3dcd4b769d18bfaf718d6aff5f3eacbbb8e9eac9b367d8f0d84"
 OLD_V7_COMMIT = "331037a8bc86d91ded6a0b54c2315ca3186f9a9b"
 OLD_V7_SHA256 = "ccab8f48bbb4e2cfccf27c20de26a0450ab8fd6eff84fee5c7bea0659184254c"
+HARDENED_SYNC_V1_COMMIT = "00034618dd09b14a59fa12252cd87ec0ee852b1e"
+HARDENED_SYNC_V1_SHA256 = "9a78de5274152eea5cc7280e006abfb3072ac0f69b5d5e9640a7b80fcf76fdc0"
+PRE87_SYNC_COMMIT = "ec8cd5b17d7e0731e7cb2fd0f5db5624e877e3bc"
+PRE87_SYNC_SHA256 = "a83a97ff8449c703b973c84b78a0dea091bdd62b8e638d239efe9469f45838da"
 
 
 def load_updater_module():
@@ -640,6 +645,24 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         if res_v7.returncode == 0 and sha256_bytes(res_v7.stdout) == OLD_V7_SHA256:
             cls.historical_v7_bytes = res_v7.stdout
 
+        cls.hardened_sync_v1_bytes: bytes | None = None
+        res_sync_v1 = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", f"{HARDENED_SYNC_V1_COMMIT}:Documentation/realme-gt2pro/gt2pro-rootfs-sync"],
+            capture_output=True,
+            check=False,
+        )
+        if res_sync_v1.returncode == 0 and sha256_bytes(res_sync_v1.stdout) == HARDENED_SYNC_V1_SHA256:
+            cls.hardened_sync_v1_bytes = res_sync_v1.stdout
+
+        cls.pre87_sync_bytes: bytes | None = None
+        res_sync_pre87 = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "show", f"{PRE87_SYNC_COMMIT}:Documentation/realme-gt2pro/gt2pro-rootfs-sync"],
+            capture_output=True,
+            check=False,
+        )
+        if res_sync_pre87.returncode == 0 and sha256_bytes(res_sync_pre87.stdout) == PRE87_SYNC_SHA256:
+            cls.pre87_sync_bytes = res_sync_pre87.stdout
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="gt2pro-rootfs-sync-ota-test."))
         self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
@@ -671,6 +694,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         boot_img: Path,
         root: Path,
         extra_args: list[str] | None = None,
+        expect_no_flash: bool = False,
     ) -> tuple[int, str, str]:
         work_dir = self.tmp / f"ota-work-{len(list(self.tmp.iterdir()))}"
         boot_dir = self.tmp / f"ota-boot-{len(list(self.tmp.iterdir()))}"
@@ -708,7 +732,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
 
         with mock.patch.object(self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)), \
              mock.patch.object(self.mod, "backup_partition", return_value="0" * 64), \
-             mock.patch.object(self.mod, "flash_partition_verified", return_value=None), \
+             mock.patch.object(self.mod, "flash_partition_verified", return_value=None) as flash_mock, \
              mock.patch.object(self.mod.os, "geteuid", return_value=0), \
              mock.patch.object(self.mod.os, "sync", return_value=None), \
              mock.patch.object(self.mod.os, "access", side_effect=wrapped_access), \
@@ -718,18 +742,21 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             err = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = self.mod.main()
+        if expect_no_flash:
+            flash_mock.assert_not_called()
         return rc, out.getvalue(), err.getvalue()
 
     def test_version_ordered_install_keeps_newer_and_upgrades_older(self) -> None:
         v6_synth = self._synthetic_updater(6, "old-v6")
         v7_synth = self._synthetic_updater(7, "old-v7")
-        v9_synth = self._synthetic_updater(9, "future-v9")
-        v9_alt = self._synthetic_updater(9, "future-v9-alt")
+        future_ver = CURRENT_UPDATER_VERSION + 1
+        v_future_synth = self._synthetic_updater(future_ver, f"future-v{future_ver}")
+        v_future_alt = self._synthetic_updater(future_ver, f"future-v{future_ver}-alt")
         custom_bytes = b"#!/usr/bin/env python3\n# custom local updater\n"
         malformed_bytes = b"#!/usr/bin/env python3\n# gt2pro-kernel-update-version: 0\n"
         dup_ver_bytes = b"#!/usr/bin/env python3\n# gt2pro-kernel-update-version: 9\n# gt2pro-kernel-update-version: 10\n"
 
-        # 1. Absent destination -> installs current v8 with 0755.
+        # 1. Absent destination -> installs current version with 0755.
         root_absent = self._prepare_root("root-absent")
         src_cur = self.tmp / "src-cur"
         src_cur.mkdir()
@@ -740,7 +767,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         self.assertEqual(sha256_file(dst), self.current_sha256)
         self.assertEqual(dst.stat().st_mode & 0o777, 0o755)
 
-        # 2. Older installed updaters (synthetic/historical v6 and v7) -> upgraded to current v8.
+        # 2. Older installed updaters (synthetic/historical v6 and v7) -> upgraded to current.
         old_cases: list[tuple[str, int, bytes]] = [
             ("synthetic-v6", 6, v6_synth),
             ("synthetic-v7", 7, v7_synth),
@@ -760,7 +787,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
                 self.assertEqual(sha256_file(dst_p), self.current_sha256)
                 self.assertIn(f"(v{old_ver} -> v{CURRENT_UPDATER_VERSION})", res.stdout)
 
-        # 3. Current v8 installed, older source (v6 or v7) -> current v8 preserved.
+        # 3. Current installed, older source (v6 or v7) -> current preserved.
         for label, _old_ver, old_bytes in old_cases:
             with self.subTest(keep_current_against=label):
                 root = self._prepare_root(f"root-keep-cur-{label}")
@@ -775,35 +802,35 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
                 self.assertEqual(sha256_file(dst_p), self.current_sha256)
                 self.assertIn("keeping newer installed", res.stdout)
 
-        # 4. Future v9 installed, current v8 source -> v9 preserved; v8 installed, v9 source -> upgraded to v9.
-        root_v9 = self._prepare_root("root-keep-v9")
-        dst_v9 = root_v9 / "usr/local/sbin/gt2pro-kernel-update"
-        dst_v9.write_bytes(v9_synth)
-        res = self._run_sync(root_v9, src_cur)
+        # 4. Future version installed, current source -> future preserved; current installed, future source -> upgraded.
+        root_future = self._prepare_root(f"root-keep-v{future_ver}")
+        dst_future = root_future / "usr/local/sbin/gt2pro-kernel-update"
+        dst_future.write_bytes(v_future_synth)
+        res = self._run_sync(root_future, src_cur)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(dst_v9.read_bytes(), v9_synth)
-        self.assertIn(f"(v9 > source v{CURRENT_UPDATER_VERSION})", res.stdout)
+        self.assertEqual(dst_future.read_bytes(), v_future_synth)
+        self.assertIn(f"(v{future_ver} > source v{CURRENT_UPDATER_VERSION})", res.stdout)
 
-        src_v9 = self.tmp / "src-v9"
-        src_v9.mkdir()
-        (src_v9 / "gt2pro-kernel-update").write_bytes(v9_synth)
-        root_upg_v9 = self._prepare_root("root-upg-v9")
-        dst_upg_v9 = root_upg_v9 / "usr/local/sbin/gt2pro-kernel-update"
-        dst_upg_v9.write_bytes(self.current_bytes)
-        res = self._run_sync(root_upg_v9, src_v9)
+        src_future = self.tmp / f"src-v{future_ver}"
+        src_future.mkdir()
+        (src_future / "gt2pro-kernel-update").write_bytes(v_future_synth)
+        root_upg_future = self._prepare_root(f"root-upg-v{future_ver}")
+        dst_upg_future = root_upg_future / "usr/local/sbin/gt2pro-kernel-update"
+        dst_upg_future.write_bytes(self.current_bytes)
+        res = self._run_sync(root_upg_future, src_future)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(dst_upg_v9.read_bytes(), v9_synth)
-        self.assertIn(f"(v{CURRENT_UPDATER_VERSION} -> v9)", res.stdout)
+        self.assertEqual(dst_upg_future.read_bytes(), v_future_synth)
+        self.assertIn(f"(v{CURRENT_UPDATER_VERSION} -> v{future_ver})", res.stdout)
 
         # 5. Equal-version differing bytes keeps installed; unknown/malformed source never clobbers current;
         #    custom installed file and symlink are preserved.
-        src_v9_alt = self.tmp / "src-v9-alt"
-        src_v9_alt.mkdir()
-        (src_v9_alt / "gt2pro-kernel-update").write_bytes(v9_alt)
-        res = self._run_sync(root_v9, src_v9_alt)
+        src_future_alt = self.tmp / f"src-v{future_ver}-alt"
+        src_future_alt.mkdir()
+        (src_future_alt / "gt2pro-kernel-update").write_bytes(v_future_alt)
+        res = self._run_sync(root_future, src_future_alt)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(dst_v9.read_bytes(), v9_synth)
-        self.assertIn("(v9 == source v9)", res.stdout)
+        self.assertEqual(dst_future.read_bytes(), v_future_synth)
+        self.assertIn(f"(v{future_ver} == source v{future_ver})", res.stdout)
 
         for label, bad_src_bytes in (
             ("unversioned", custom_bytes),
@@ -839,10 +866,10 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         self.assertEqual(os.readlink(dst_sym), "custom-updater")
         self.assertIn("preserving non-managed symlink", res.stdout)
 
-    def test_old_bundle_old_sync_script_downgrades_unless_skipped(self) -> None:
-        """Demonstrate the residual old-script case: an old archive's bundled sync script
-        executes its own unconditional install loop and can downgrade the hardened updater
-        unless --no-rootfs-sync is passed or the archive is refreshed."""
+    def test_old_and_unversioned_bundle_refused_unless_overridden_or_skipped(self) -> None:
+        """gt2pro-kernel-update validates bundled gt2pro-rootfs-sync before flashing and
+        before executing: unversioned/old bundles fail closed unless --no-rootfs-sync or
+        the explicit --allow-old-rootfs-sync recovery override is passed."""
         old_updater = self.historical_v7_bytes or self.historical_v6_bytes or self._synthetic_updater(7, "stale-v7")
         old_sync_script = (
             "#!/bin/sh\n"
@@ -860,50 +887,304 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             "install -m 0755 \"${SRC}/gt2pro-kernel-update\" \"${ROOT}/usr/local/sbin/gt2pro-kernel-update\"\n"
         ).encode("utf-8")
 
-        dist = self.tmp / "old-dist"
-        dist.mkdir()
-        boot_img = dist / "boot.img"
+        sync_cases: list[tuple[str, bytes]] = [("synthetic-unversioned", old_sync_script)]
+        if self.pre87_sync_bytes is not None:
+            sync_cases.append(("historical-pre87", self.pre87_sync_bytes))
+
+        for label, sync_payload in sync_cases:
+            with self.subTest(bundle=label):
+                dist = self.tmp / f"old-dist-{label}"
+                dist.mkdir()
+                boot_img = dist / "boot.img"
+                boot_img.write_bytes(build_synthetic_boot_v4("console=tty0 panic=120 reboot=cold"))
+                boot_sha = sha256_file(boot_img)
+                tar_sha = make_rootfs_sync_tar_gz(
+                    dist / "rootfs-sync.tar.gz",
+                    {
+                        "gt2pro-kernel-update": (old_updater, 0o755),
+                        "gt2pro-rootfs-sync": (sync_payload, 0o755),
+                    },
+                )
+                (dist / "SHA256SUMS").write_text(
+                    f"{boot_sha}  boot.img\n{tar_sha}  rootfs-sync.tar.gz\n",
+                    encoding="utf-8",
+                )
+
+                # 1. Dry-run refuses stale/unversioned bundled gt2pro-rootfs-sync.
+                with mock.patch.object(
+                    self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+                ), mock.patch.object(sys, "argv", [
+                    "gt2pro-kernel-update",
+                    "--dry-run",
+                    "--slot", "a",
+                    "--boot", str(boot_img),
+                    "--sha256sums", str(dist / "SHA256SUMS"),
+                    "--no-modules",
+                    "--work-dir", str(self.tmp / f"dry-old-{label}"),
+                ]):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = self.mod.main()
+                    self.assertEqual(rc, 1)
+                    self.assertIn("--allow-old-rootfs-sync", err.getvalue())
+                    self.assertIn("--no-rootfs-sync", err.getvalue())
+
+                # 2. Default OTA fails closed BEFORE flashing and preserves installed current updater.
+                root_refuse = self._prepare_root(f"root-old-refuse-{label}")
+                dst_refuse = root_refuse / "usr/local/sbin/gt2pro-kernel-update"
+                dst_refuse.write_bytes(self.current_bytes)
+                rc, out, err = self._run_ota_against_synthetic_root(
+                    dist_dir=dist,
+                    boot_img=boot_img,
+                    root=root_refuse,
+                    expect_no_flash=True,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("lacks '# gt2pro-rootfs-sync-version: <N>'", err)
+                self.assertEqual(sha256_file(dst_refuse), self.current_sha256)
+
+                # 3. --no-rootfs-sync preserves skip semantics (both via SHA256SUMS and explicit --rootfs-sync).
+                for flag_label, extra in (
+                    ("auto", ["--no-rootfs-sync"]),
+                    ("explicit", ["--rootfs-sync", str(dist / "rootfs-sync.tar.gz"), "--no-rootfs-sync"]),
+                ):
+                    with self.subTest(skip=flag_label):
+                        root_skip = self._prepare_root(f"root-old-skip-{label}-{flag_label}")
+                        dst_skip = root_skip / "usr/local/sbin/gt2pro-kernel-update"
+                        dst_skip.write_bytes(self.current_bytes)
+                        rc, out, err = self._run_ota_against_synthetic_root(
+                            dist_dir=dist,
+                            boot_img=boot_img,
+                            root=root_skip,
+                            extra_args=extra,
+                        )
+                        self.assertEqual(rc, 0, err)
+                        self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
+                        self.assertEqual(sha256_file(dst_skip), self.current_sha256)
+
+        # 4. Explicit recovery override (--allow-old-rootfs-sync) passes dry-run and executes synthetic old bundle.
+        dist_synth = self.tmp / "old-dist-synthetic-unversioned"
+        boot_synth = dist_synth / "boot.img"
+        with mock.patch.object(
+            self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+        ), mock.patch.object(sys, "argv", [
+            "gt2pro-kernel-update",
+            "--dry-run",
+            "--slot", "a",
+            "--boot", str(boot_synth),
+            "--sha256sums", str(dist_synth / "SHA256SUMS"),
+            "--no-modules",
+            "--allow-old-rootfs-sync",
+            "--work-dir", str(self.tmp / "dry-override"),
+        ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("[OVERRIDE]", out.getvalue())
+            self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
+
+        root_override = self._prepare_root("root-old-override")
+        dst_over = root_override / "usr/local/sbin/gt2pro-kernel-update"
+        dst_over.write_bytes(self.current_bytes)
+        rc, out, err = self._run_ota_against_synthetic_root(
+            dist_dir=dist_synth,
+            boot_img=boot_synth,
+            root=root_override,
+            extra_args=["--allow-old-rootfs-sync"],
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn("[OVERRIDE]", out)
+        self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
+        self.assertEqual(dst_over.read_bytes(), old_updater)
+
+    def test_rootfs_sync_freshness_variants_and_extracted_guard(self) -> None:
+        """Test valid (current v2, known-good #87 SHA v1, future v3), invalid/malformed,
+        missing, symlinked, and post-extraction validation cases."""
+        boot_img = self.tmp / "variants-boot.img"
         boot_img.write_bytes(build_synthetic_boot_v4("console=tty0 panic=120 reboot=cold"))
         boot_sha = sha256_file(boot_img)
+
+        # A. Valid bundles: current repo script (v2), future synthetic v3, and known-good #87 SHA (v1).
+        valid_cases: list[tuple[str, bytes, int]] = [
+            ("current-repo-v2", ROOTFS_SYNC.read_bytes(), CURRENT_ROOTFS_SYNC_VERSION),
+            (
+                "future-v3",
+                b"#!/bin/sh\n# gt2pro-rootfs-sync-version: 3\nexit 0\n",
+                3,
+            ),
+        ]
+        if self.hardened_sync_v1_bytes is not None:
+            valid_cases.append(("known-sha-v1", self.hardened_sync_v1_bytes, 1))
+
+        for label, sync_payload, expected_ver in valid_cases:
+            with self.subTest(valid_bundle=label):
+                dist = self.tmp / f"valid-{label}"
+                dist.mkdir()
+                tar_sha = make_rootfs_sync_tar_gz(
+                    dist / "rootfs-sync.tar.gz",
+                    {
+                        "gt2pro-kernel-update": (self._synthetic_updater(7, "stale-v7"), 0o755),
+                        "gt2pro-rootfs-sync": (sync_payload, 0o755),
+                    },
+                )
+                (dist / "SHA256SUMS").write_text(
+                    f"{boot_sha}  boot.img\n{tar_sha}  rootfs-sync.tar.gz\n",
+                    encoding="utf-8",
+                )
+                root = self._prepare_root(f"root-valid-{label}")
+                dst = root / "usr/local/sbin/gt2pro-kernel-update"
+                dst.write_bytes(self.current_bytes)
+                rc, out, err = self._run_ota_against_synthetic_root(
+                    dist_dir=dist,
+                    boot_img=boot_img,
+                    root=root,
+                )
+                self.assertEqual(rc, 0, err)
+                self.assertIn(f"(gt2pro-rootfs-sync v{expected_ver})", out)
+                self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
+                self.assertEqual(sha256_file(dst), self.current_sha256)
+
+        # B. Missing rootfs-sync.tar.gz from SHA256SUMS passes cleanly; explicit missing --rootfs-sync fails.
+        dist_no_tar = self.tmp / "dist-no-tar"
+        dist_no_tar.mkdir()
+        (dist_no_tar / "SHA256SUMS").write_text(f"{boot_sha}  boot.img\n", encoding="utf-8")
+        with mock.patch.object(
+            self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+        ), mock.patch.object(sys, "argv", [
+            "gt2pro-kernel-update",
+            "--dry-run",
+            "--slot", "a",
+            "--boot", str(boot_img),
+            "--sha256sums", str(dist_no_tar / "SHA256SUMS"),
+            "--no-modules",
+            "--work-dir", str(self.tmp / "dry-no-tar"),
+        ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
+
+        with mock.patch.object(
+            self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)
+        ), mock.patch.object(sys, "argv", [
+            "gt2pro-kernel-update",
+            "--dry-run",
+            "--slot", "a",
+            "--boot", str(boot_img),
+            "--sha256sums", str(dist_no_tar / "SHA256SUMS"),
+            "--rootfs-sync", str(dist_no_tar / "missing-rootfs-sync.tar.gz"),
+            "--no-modules",
+            "--work-dir", str(self.tmp / "dry-missing-explicit"),
+        ]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod.main()
+            self.assertEqual(rc, 1)
+
+        # C. Malformed/duplicate/non-UTF-8 headers and missing/symlink archive members fail before flashing.
+        bad_payloads: list[tuple[str, bytes, str]] = [
+            ("zero", b"#!/bin/sh\n# gt2pro-rootfs-sync-version: 0\n", "malformed version header"),
+            ("negative", b"#!/bin/sh\n# gt2pro-rootfs-sync-version: -2\n", "malformed version header"),
+            ("alpha", b"#!/bin/sh\n# gt2pro-rootfs-sync-version: abc\n", "malformed version header"),
+            (
+                "duplicate",
+                b"#!/bin/sh\n# gt2pro-rootfs-sync-version: 2\n# gt2pro-rootfs-sync-version: 3\n",
+                "multiple version headers",
+            ),
+            ("binary", b"\xff\xfe\x00\x01", "not valid UTF-8 text"),
+        ]
+        for label, bad_bytes, err_substr in bad_payloads:
+            with self.subTest(bad_sync=label):
+                dist_bad = self.tmp / f"bad-{label}"
+                dist_bad.mkdir()
+                tar_sha = make_rootfs_sync_tar_gz(
+                    dist_bad / "rootfs-sync.tar.gz",
+                    {"gt2pro-rootfs-sync": (bad_bytes, 0o755)},
+                )
+                (dist_bad / "SHA256SUMS").write_text(
+                    f"{boot_sha}  boot.img\n{tar_sha}  rootfs-sync.tar.gz\n",
+                    encoding="utf-8",
+                )
+                root = self._prepare_root(f"root-bad-{label}")
+                rc, _out, err = self._run_ota_against_synthetic_root(
+                    dist_dir=dist_bad,
+                    boot_img=boot_img,
+                    root=root,
+                    expect_no_flash=True,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn(err_substr, err)
+
+        # Archive missing gt2pro-rootfs-sync and archive with symlink gt2pro-rootfs-sync.
+        dist_missing_entry = self.tmp / "bad-missing-entry"
+        dist_missing_entry.mkdir()
         tar_sha = make_rootfs_sync_tar_gz(
-            dist / "rootfs-sync.tar.gz",
-            {
-                "gt2pro-kernel-update": (old_updater, 0o755),
-                "gt2pro-rootfs-sync": (old_sync_script, 0o755),
-            },
+            dist_missing_entry / "rootfs-sync.tar.gz",
+            {"other-file": (b"hello\n", 0o644)},
         )
-        (dist / "SHA256SUMS").write_text(
+        (dist_missing_entry / "SHA256SUMS").write_text(
             f"{boot_sha}  boot.img\n{tar_sha}  rootfs-sync.tar.gz\n",
             encoding="utf-8",
         )
-
-        # Passing --no-rootfs-sync avoids executing the stale archive's sync script.
-        root_skip = self._prepare_root("root-old-skip")
-        dst_skip = root_skip / "usr/local/sbin/gt2pro-kernel-update"
-        dst_skip.write_bytes(self.current_bytes)
-        rc, out, err = self._run_ota_against_synthetic_root(
-            dist_dir=dist,
+        rc, _out, err = self._run_ota_against_synthetic_root(
+            dist_dir=dist_missing_entry,
             boot_img=boot_img,
-            root=root_skip,
-            extra_args=["--no-rootfs-sync"],
+            root=self._prepare_root("root-missing-entry"),
+            expect_no_flash=True,
         )
-        self.assertEqual(rc, 0, err)
-        self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
-        self.assertEqual(sha256_file(dst_skip), self.current_sha256)
+        self.assertEqual(rc, 1)
+        self.assertIn("missing required entry 'gt2pro-rootfs-sync'", err)
 
-        # Without --no-rootfs-sync, executing the old archive's bundled sync script downgrades dst.
-        root_downgrade = self._prepare_root("root-old-downgrade")
-        dst_down = root_downgrade / "usr/local/sbin/gt2pro-kernel-update"
-        dst_down.write_bytes(self.current_bytes)
-        rc, out, err = self._run_ota_against_synthetic_root(
-            dist_dir=dist,
-            boot_img=boot_img,
-            root=root_downgrade,
+        dist_symlink = self.tmp / "bad-symlink-entry"
+        dist_symlink.mkdir()
+        sym_tar = dist_symlink / "rootfs-sync.tar.gz"
+        with tarfile.open(sym_tar, "w:gz") as tf:
+            info = tarfile.TarInfo(name="./gt2pro-rootfs-sync")
+            info.type = tarfile.SYMTYPE
+            info.linkname = "/bin/true"
+            tf.addfile(info)
+        sym_sha = sha256_file(sym_tar)
+        (dist_symlink / "SHA256SUMS").write_text(
+            f"{boot_sha}  boot.img\n{sym_sha}  rootfs-sync.tar.gz\n",
+            encoding="utf-8",
         )
-        self.assertEqual(rc, 0, err)
-        self.assertIn("OTA_FLASH_VERIFIED_NO_REBOOT", out)
-        self.assertEqual(dst_down.read_bytes(), old_updater)
-        self.assertNotEqual(sha256_file(dst_down), self.current_sha256)
+        rc, _out, err = self._run_ota_against_synthetic_root(
+            dist_dir=dist_symlink,
+            boot_img=boot_img,
+            root=self._prepare_root("root-symlink-entry"),
+            expect_no_flash=True,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("must be a regular file", err)
+
+        # D. Below-minimum version check.
+        with mock.patch.object(self.mod, "MIN_ROOTFS_SYNC_VERSION", 2):
+            with self.assertRaisesRegex(ValueError, "below minimum supported v2"):
+                self.mod.parse_rootfs_sync_version(
+                    b"#!/bin/sh\n# gt2pro-rootfs-sync-version: 1\n",
+                    "<synthetic>",
+                )
+
+        # E. Post-extraction guard refuses tampered/unversioned/symlinked extracted script before execution.
+        ext_dir = self.tmp / "extracted-check"
+        ext_dir.mkdir()
+        ext_script = ext_dir / "gt2pro-rootfs-sync"
+        ext_script.write_bytes(b"#!/bin/sh\n# gt2pro-rootfs-sync-version: 2\nexit 0\n")
+        expected_sha = sha256_file(ext_script)
+        self.assertEqual(self.mod.validate_extracted_rootfs_sync(str(ext_script), expected_sha), 2)
+
+        ext_script.write_bytes(b"#!/bin/sh\n# tampered unversioned\n")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+            self.mod.validate_extracted_rootfs_sync(str(ext_script), expected_sha)
+        with self.assertRaisesRegex(ValueError, "lacks '# gt2pro-rootfs-sync-version: <N>'"):
+            self.mod.validate_extracted_rootfs_sync(str(ext_script), None)
+
+        ext_sym = ext_dir / "gt2pro-rootfs-sync-sym"
+        ext_sym.symlink_to("gt2pro-rootfs-sync")
+        with self.assertRaisesRegex(ValueError, "missing or not a regular file"):
+            self.mod.validate_extracted_rootfs_sync(str(ext_sym), None)
 
     def test_update_rootfs_sync_refreshes_bundle_and_checksums(self) -> None:
         out_dir = self.tmp / "out"
@@ -981,7 +1262,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             self.assertEqual(rc, 0, err.getvalue())
             self.assertIn("OTA_DRY_RUN_OK", out.getvalue())
 
-        # Executing refreshed bundle upgrades an older installed updater and preserves a newer v9 one.
+        # Executing refreshed bundle upgrades an older installed updater and preserves a newer one.
         root_old = self._prepare_root("root-refreshed-upgrades-old")
         (root_old / "usr/local/sbin/gt2pro-kernel-update").write_bytes(
             self.historical_v7_bytes or self._synthetic_updater(7, "old-v7")
@@ -990,12 +1271,13 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(sha256_file(root_old / "usr/local/sbin/gt2pro-kernel-update"), self.current_sha256)
 
-        v9_bytes = self._synthetic_updater(9, "newer-v9")
-        root_v9 = self._prepare_root("root-refreshed-keeps-v9")
-        (root_v9 / "usr/local/sbin/gt2pro-kernel-update").write_bytes(v9_bytes)
-        rc, out, err = self._run_ota_against_synthetic_root(dist_dir=dist_dir, boot_img=boot_img, root=root_v9)
+        future_ver = CURRENT_UPDATER_VERSION + 1
+        v_future_bytes = self._synthetic_updater(future_ver, f"newer-v{future_ver}")
+        root_future = self._prepare_root(f"root-refreshed-keeps-v{future_ver}")
+        (root_future / "usr/local/sbin/gt2pro-kernel-update").write_bytes(v_future_bytes)
+        rc, out, err = self._run_ota_against_synthetic_root(dist_dir=dist_dir, boot_img=boot_img, root=root_future)
         self.assertEqual(rc, 0, err)
-        self.assertEqual((root_v9 / "usr/local/sbin/gt2pro-kernel-update").read_bytes(), v9_bytes)
+        self.assertEqual((root_future / "usr/local/sbin/gt2pro-kernel-update").read_bytes(), v_future_bytes)
 
         # Checksum tampering is rejected before flash/sync.
         (dist_dir / "rootfs-sync.tar.gz").write_bytes(b"tampered")

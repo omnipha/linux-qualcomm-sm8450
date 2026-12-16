@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# gt2pro-kernel-update-version: 8
+# gt2pro-kernel-update-version: 9
 # SPDX-License-Identifier: BSD-3-Clause
 """WLAN/local OTA kernel updater for realme GT 2 Pro (SM8450 / mb009).
 
@@ -37,6 +37,13 @@ VENDOR_BOOT_MAGIC = b"VNDRBOOT"
 VENDOR_BOOT_V4 = struct.Struct("<8s5I2048sI16sIIQ4I")
 BLKFLSBUF = 0x1261
 CHUNK_SIZE = 1024 * 1024
+MIN_ROOTFS_SYNC_VERSION = 1
+KNOWN_ROOTFS_SYNC_SHA256 = {
+    # Commit 00034618d (#87): first gt2pro-rootfs-sync with version-ordered gt2pro-kernel-update install.
+    "9a78de5274152eea5cc7280e006abfb3072ac0f69b5d5e9640a7b80fcf76fdc0": 1,
+}
+_ROOTFS_SYNC_VER_PREFIX = "# gt2pro-rootfs-sync-version:"
+_ROOTFS_SYNC_VER_RE = re.compile(r"^# gt2pro-rootfs-sync-version:[ \t]*([1-9][0-9]*)[ \t]*$")
 
 
 def active_slot_from_cmdline() -> str:
@@ -68,6 +75,107 @@ def validate_tar_gz(path: str, required_member: str | None = None) -> None:
             names = {os.path.normpath(m.name) for m in members}
             if required_member not in names:
                 raise ValueError(f"{path}: missing required entry '{required_member}'")
+
+
+def _tar_member_relpath(name: str) -> str:
+    return name[2:] if name.startswith("./") else name
+
+
+def parse_rootfs_sync_version(payload: bytes, source: str) -> tuple[int, str]:
+    """Validate bundled gt2pro-rootfs-sync freshness via version header or known SHA-256."""
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{source}: bundled gt2pro-rootfs-sync is not valid UTF-8 text") from exc
+
+    ver_lines = [line for line in text.splitlines() if line.startswith(_ROOTFS_SYNC_VER_PREFIX)]
+    if len(ver_lines) > 1:
+        raise ValueError(
+            f"{source}: bundled gt2pro-rootfs-sync has multiple version headers; "
+            f"expected single '{_ROOTFS_SYNC_VER_PREFIX} <N>'"
+        )
+    if len(ver_lines) == 1:
+        m = _ROOTFS_SYNC_VER_RE.fullmatch(ver_lines[0])
+        if not m:
+            raise ValueError(
+                f"{source}: bundled gt2pro-rootfs-sync has malformed version header "
+                f"({ver_lines[0]!r}); expected '{_ROOTFS_SYNC_VER_PREFIX} <N>' with N >= {MIN_ROOTFS_SYNC_VERSION}"
+            )
+        ver = int(m.group(1))
+        if ver < MIN_ROOTFS_SYNC_VERSION:
+            raise ValueError(
+                f"{source}: bundled gt2pro-rootfs-sync version v{ver} is below minimum "
+                f"supported v{MIN_ROOTFS_SYNC_VERSION} (pass --no-rootfs-sync or --allow-old-rootfs-sync)"
+            )
+        return ver, "header"
+
+    sha = hashlib.sha256(payload).hexdigest()
+    ver = KNOWN_ROOTFS_SYNC_SHA256.get(sha)
+    if ver is not None and ver >= MIN_ROOTFS_SYNC_VERSION:
+        return ver, f"sha256:{sha[:12]}"
+
+    raise ValueError(
+        f"{source}: bundled gt2pro-rootfs-sync lacks '{_ROOTFS_SYNC_VER_PREFIX} <N>' and has unknown "
+        f"sha256={sha}; refusing stale/unversioned script that could downgrade helpers "
+        "(refresh rootfs-sync.tar.gz, pass --no-rootfs-sync, or pass --allow-old-rootfs-sync to override)"
+    )
+
+
+def validate_rootfs_sync_bundle(tar_path: str, allow_old: bool = False) -> tuple[int | None, str]:
+    """Validate bundled gt2pro-rootfs-sync inside rootfs-sync.tar.gz before flashing/extracting."""
+    with tarfile.open(tar_path, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+            raise ValueError(f"{tar_path}: empty tar archive")
+        matches = [m for m in members if _tar_member_relpath(m.name) == "gt2pro-rootfs-sync"]
+        if not matches:
+            raise ValueError(f"{tar_path}: missing required entry 'gt2pro-rootfs-sync'")
+        if len(matches) > 1:
+            raise ValueError(f"{tar_path}: multiple entries for 'gt2pro-rootfs-sync'")
+        member = matches[0]
+        if not member.isfile():
+            raise ValueError(f"{tar_path}: 'gt2pro-rootfs-sync' must be a regular file")
+        extracted = tf.extractfile(member)
+        if extracted is None:
+            raise ValueError(f"{tar_path}: unable to read 'gt2pro-rootfs-sync' from archive")
+        payload = extracted.read()
+
+    member_sha = hashlib.sha256(payload).hexdigest()
+    if allow_old:
+        try:
+            ver, _kind = parse_rootfs_sync_version(payload, tar_path)
+            return ver, member_sha
+        except ValueError:
+            return None, member_sha
+
+    ver, _kind = parse_rootfs_sync_version(payload, tar_path)
+    return ver, member_sha
+
+
+def validate_extracted_rootfs_sync(
+    sync_bin: str,
+    expected_member_sha: str | None = None,
+    allow_old: bool = False,
+) -> int | None:
+    """Validate the extracted bundled gt2pro-rootfs-sync right before execution."""
+    if os.path.islink(sync_bin) or not os.path.isfile(sync_bin):
+        raise ValueError(f"{sync_bin}: extracted gt2pro-rootfs-sync is missing or not a regular file")
+    with open(sync_bin, "rb") as f:
+        payload = f.read()
+    actual_sha = hashlib.sha256(payload).hexdigest()
+    if expected_member_sha is not None and actual_sha != expected_member_sha:
+        raise RuntimeError(
+            f"{sync_bin}: extracted gt2pro-rootfs-sync SHA-256 mismatch "
+            f"(expected {expected_member_sha}, got {actual_sha})"
+        )
+    if allow_old:
+        try:
+            ver, _kind = parse_rootfs_sync_version(payload, sync_bin)
+            return ver
+        except ValueError:
+            return None
+    ver, _kind = parse_rootfs_sync_version(payload, sync_bin)
+    return ver
 
 
 def fetch_to_file(src: str, dst: str) -> str:
@@ -528,6 +636,8 @@ def main() -> int:
     p.add_argument("--rootfs-sync-sha256", help="Expected SHA-256 hex digest of rootfs-sync.tar.gz")
     p.add_argument("--no-rootfs-sync", action="store_true",
                    help="Skip syncing gt2pro-* helpers and systemd units during OTA")
+    p.add_argument("--allow-old-rootfs-sync", action="store_true",
+                   help="Allow executing a bundled gt2pro-rootfs-sync lacking a valid/minimum '# gt2pro-rootfs-sync-version: <N>' header or known-good SHA-256 (recovery override; may downgrade helpers)")
     p.add_argument("--sha256sums", help="Path or HTTP(S) URL to SHA256SUMS manifest")
     p.add_argument("--boot-sha256", help="Expected SHA-256 hex digest of boot.img")
     p.add_argument("--vendor-boot-sha256", help="Expected SHA-256 hex digest of vendor_boot.img")
@@ -675,6 +785,7 @@ def main() -> int:
             print(f"[AUTO]     rootfs-sync.tar.gz -> {rootfs_sync_src}")
 
         rootfs_sync_staged = None
+        rootfs_sync_member_sha = None
         if rootfs_sync_src:
             exp = expected_hash(args.rootfs_sync_sha256, rootfs_sync_src, "rootfs-sync.tar.gz", sums)
             rootfs_sync_staged = os.path.join(args.work_dir, "rootfs-sync.tar.gz")
@@ -682,7 +793,19 @@ def main() -> int:
             if got != exp:
                 raise RuntimeError(f"rootfs-sync.tar.gz SHA-256 mismatch: expected {exp}, got {got}")
             validate_tar_gz(rootfs_sync_staged, required_member="gt2pro-rootfs-sync")
-            print(f"[VERIFIED] rootfs-sync.tar.gz -> sha256={got}")
+            if args.no_rootfs_sync:
+                print(f"[VERIFIED] rootfs-sync.tar.gz -> sha256={got} (execution skipped via --no-rootfs-sync)")
+            else:
+                sync_ver, rootfs_sync_member_sha = validate_rootfs_sync_bundle(
+                    rootfs_sync_staged, allow_old=args.allow_old_rootfs_sync
+                )
+                if sync_ver is not None:
+                    print(f"[VERIFIED] rootfs-sync.tar.gz -> sha256={got} (gt2pro-rootfs-sync v{sync_ver})")
+                else:
+                    print(
+                        f"[OVERRIDE] rootfs-sync.tar.gz -> sha256={got} "
+                        "(allowing unversioned/old gt2pro-rootfs-sync via --allow-old-rootfs-sync)"
+                    )
 
         if args.dry_run:
             print("OTA_DRY_RUN_OK")
@@ -741,6 +864,11 @@ def main() -> int:
                 os.makedirs(sync_dir, exist_ok=True)
                 subprocess.run(["tar", "-C", sync_dir, "-xzf", rootfs_sync_staged], check=True)
                 sync_bin = os.path.join(sync_dir, "gt2pro-rootfs-sync")
+                validate_extracted_rootfs_sync(
+                    sync_bin,
+                    expected_member_sha=rootfs_sync_member_sha,
+                    allow_old=args.allow_old_rootfs_sync,
+                )
                 subprocess.run([sync_bin, "--root", "/", "--src", sync_dir], check=True)
                 print(f"[ROOTFS]   synced helpers, systemd units, and configs from rootfs-sync.tar.gz")
             elif os.path.exists("/usr/local/sbin/gt2pro-rootfs-sync"):
