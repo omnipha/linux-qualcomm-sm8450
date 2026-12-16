@@ -437,3 +437,15 @@ Investigated strong colour casts across all three Bayer sensors (`imx766` green 
     - `Rear` (`imx766`): `IMG20261216095238.jpg` full-frame `256x256` R/G/B `0.2105/0.2083/0.2107` (max dev `0.74%`, `std=0.2472`), white-box ROI `0.3434/0.3340/0.3723` (`6.40%`), `AsShotNeutral` `0.7462 1 0.3460`.
     - `Ultrawide` (`s5kjn1`): `IMG20261216095250.jpg` full-frame `256x256` R/G/B `0.2944/0.2954/0.2994` (max dev `1.00%`, `std=0.2349`), white-box ROI `0.8068/0.8073/0.7972` (`0.81%`), `AsShotNeutral` `0.9689 1 0.4375`.
     - `Front` (`imx615`): `IMG20261216095305.jpg` full-frame `256x256` R/G/B `0.2803/0.2834/0.2842` (max dev `0.83%`, `std=0.1842`), center wall ROI `0.6390/0.6124/0.6147` (`2.73%`), `AsShotNeutral` `0.8795 1 0.3349`.
+    - `Macro` (`gc02m1`) regression in `+sm8450.5`: `IMG20261216095327.jpg` regressed to near-black (`mean=0.00176`, `std=0.0028`, `12055 B`) while raw SubIFD (`mean=327.0`) and embedded GLES2 thumbnail (`mean=0.449`, `std=0.257`) remained exposed. Root cause: `data/postprocess.sh` unconditionally passed `-w` to `dcraw_emu` (`+M -H 4 -o 1 -q 3 -T -w -fbdd 1`), which collapses 1-channel `PHOTOMETRIC_LINEARRAW` DNGs (omitting `AsShotNeutral` per DNG 1.4) to black.
+
+## Monochrome `LinearRaw` `postprocess.sh -w` Fix (`#124`, `2026-12-16`)
+
+- **Fix (`megapixels 2.1.0-1+sm8450.6`):** Updated [patches/megapixels/0011-debayer-aaa-dng-fix-uncalibrated-grey-world-WB-and-C.patch](patches/megapixels/0011-debayer-aaa-dng-fix-uncalibrated-grey-world-WB-and-C.patch) (`data/postprocess.sh`) to skip `-w` when `raw-identify -v` / `dcraw -i -v` reports `Raw colors: 1` (or `exiftool` reports `Linear Raw`), keeping `-w` for Bayer CFA DNGs.
+- **Isolated `.deb` build & 4-camera verification (`+sm8450.6` + `libmegapixels1`/`libdng1` `+sm8450.3`, live system untouched):**
+  - `gt2pro-camera-debs-build --no-bundle`: `rc=0` (`libdng` `4/4`, `libmegapixels` `1/1`, zero `RPATH`/`RUNPATH`). `tools/testing/gt2pro/test_deb_bundles.py`: `20/20` `OK`.
+  - Unpacked `.deb` payload under the same lit indoor room bulb (`dng_validate rc=0`, `BlackLevel=64` on all 4):
+    - `Rear` (`imx766`, `-w -fbdd 1`): `mean=0.2624`, `std=0.2613`, full-frame R/G/B `0.2636/0.2607/0.2629` (max dev `0.62%`), lit ceiling ROI `0.2620/0.2666/0.2783` (`3.46%`).
+    - `Ultrawide` (`s5kjn1`, `-w -fbdd 1`): `mean=0.3233`, `std=0.2375`, full-frame R/G/B `0.3212/0.3223/0.3265` (max dev `0.97%`), ceiling ROI `0.2511/0.2613/0.2783` (`5.60%`).
+    - `Front` (`imx615`, `-w -fbdd 1`): `mean=0.2752`, `std=0.1759`, full-frame R/G/B `0.2719/0.2749/0.2787` (max dev `1.26%`), center panel ROI `0.6650/0.6352/0.6323` (`3.23%`).
+    - `Macro` (`gc02m1`, `-fbdd 1` without `-w`): `1200x1600 Gray`, `864530 B`, `mean=0.4103`, `std=0.2778`, `1/54`, `ISO 244`.

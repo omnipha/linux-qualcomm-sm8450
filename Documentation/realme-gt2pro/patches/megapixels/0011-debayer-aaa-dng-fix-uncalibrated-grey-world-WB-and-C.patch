@@ -22,8 +22,9 @@ Fix six defects in the uncalibrated camera colour pipeline:
    inverse gains (1/red, 1, 1/blue) per DNG spec instead of raw gains,
    and emit XYZD65_to_sRGB ColorMatrix1 + LIBDNG_ILLUMINANT_D65 when no
    .dcp calibration is loaded.
-6. data/postprocess.sh: pass -w to dcraw_emu (matching dcraw) so the
-   DNG AsShotNeutral white balance is applied when rendering JPEGs.
+6. data/postprocess.sh: pass -w to dcraw_emu (and dcraw) only for CFA DNGs;
+   skip -w on monochrome LinearRaw DNGs (Raw colors: 1, which omit
+   AsShotNeutral per DNG 1.4 and otherwise render near-black).
 
 For omnipha/linux-qualcomm-sm8450#124.
 
@@ -45,26 +46,53 @@ index 2d506c1..029feb1 100644
      gl_Position = vec4(transform * vec3(vert, 1), 1);
  }
 diff --git a/data/postprocess.sh b/data/postprocess.sh
-index c1ee615..55a14fd 100755
+index c1ee615..4a7b9f2 100755
 --- a/data/postprocess.sh
 +++ b/data/postprocess.sh
-@@ -49,12 +49,14 @@ TIFF_EXT="dng.tiff"
+@@ -44,22 +44,40 @@
+ cp "$BURST_DIR"/1.dng "$TARGET_NAME.dng"
+ 
+ # Create a .jpg if raw processing tools are installed
++# Monochrome LinearRaw DNGs omit AsShotNeutral (DNG 1.4); passing -w on a
++# 1-channel DNG causes dcraw_emu/dcraw to output near-black frames.
++WB_FLAG="-w"
++if command -v "raw-identify" > /dev/null &&
++   raw-identify -v "$MAIN_PICTURE.dng" 2>/dev/null | grep -q '^Raw colors: 1$'; then
++	WB_FLAG=""
++elif [ -x "/usr/lib/libraw/raw-identify" ] &&
++     /usr/lib/libraw/raw-identify -v "$MAIN_PICTURE.dng" 2>/dev/null | grep -q '^Raw colors: 1$'; then
++	WB_FLAG=""
++elif command -v "dcraw" > /dev/null &&
++     dcraw -i -v "$MAIN_PICTURE.dng" 2>/dev/null | grep -q '^Raw colors: 1$'; then
++	WB_FLAG=""
++elif command -v "exiftool" > /dev/null &&
++     exiftool -s3 -SubIFD:PhotometricInterpretation "$MAIN_PICTURE.dng" 2>/dev/null | grep -q '^Linear Raw$'; then
++	WB_FLAG=""
++fi
+ DCRAW=""
+ TIFF_EXT="dng.tiff"
  if command -v "dcraw_emu" > /dev/null
  then
  	DCRAW=dcraw_emu
-+	# -w		Use camera white balance (AsShotNeutral)
++	# -w		Use camera white balance (AsShotNeutral; Bayer/CFA only)
  	# -fbdd 1	Raw denoising with FBDD
 -	set -- -fbdd 1
-+	set -- -w -fbdd 1
++	set -- $WB_FLAG -fbdd 1
  elif [ -x "/usr/lib/libraw/dcraw_emu" ]; then
  	DCRAW=/usr/lib/libraw/dcraw_emu
-+	# -w		Use camera white balance (AsShotNeutral)
++	# -w		Use camera white balance (AsShotNeutral; Bayer/CFA only)
  	# -fbdd 1	Raw denoising with FBDD
 -	set -- -fbdd 1
-+	set -- -w -fbdd 1
++	set -- $WB_FLAG -fbdd 1
  elif command -v "dcraw" > /dev/null
  then
  	DCRAW=dcraw
+ 	TIFF_EXT="tiff"
+-	set -- -w
++	set -- $WB_FLAG
+ fi
+ 
+ CONVERT=""
 diff --git a/src/gles2_debayer.c b/src/gles2_debayer.c
 index 7678c14..4029da7 100644
 --- a/src/gles2_debayer.c
