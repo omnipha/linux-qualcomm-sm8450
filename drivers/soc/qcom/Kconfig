@@ -378,3 +378,12 @@ config QCOM_GT2PRO_IPA_FIXUP
 	  the bootloader DTB still leaves /soc/interconnect@1700000 disabled as
 	  qcom,waipio-aggre2_noc and omits /soc/ipa@3f40000, enabling aggre2_noc
 	  and IPA v5.1 from boot_a alone.
+
+config QCOM_GT2PRO_GC02M1_FIXUP
+	bool "realme GT 2 Pro boot_a GC02M1 Bayer DT overlay fixup"
+	depends on ARCH_QCOM && OF_OVERLAY && VIDEO_GC02M1
+	help
+	  Apply an arch_initcall DT overlay on realme GT 2 Pro (SM8450) when
+	  the bootloader DTB still binds /soc/cci-ml@ac16000/i2c-bus@0/camera@37
+	  as monochrome "galaxycore,gc02m1b", switching it to "galaxycore,gc02m1"
+	  from boot_a alone without affecting other boards or mono variants.

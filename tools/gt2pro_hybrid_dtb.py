@@ -1987,7 +1987,7 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\t\t#size-cells = <0>;
 
 \t\t\t\tcamera@37 {
-\t\t\t\t\tcompatible = "galaxycore,gc02m1b";
+\t\t\t\t\tcompatible = "galaxycore,gc02m1";
 \t\t\t\t\treg = <0x37>;
 \t\t\t\t\tclocks = <0x26 82>;
 \t\t\t\t\tassigned-clocks = <0x26 82>;

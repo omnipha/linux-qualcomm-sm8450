@@ -838,7 +838,7 @@
 			camss_csiphy5_ep: endpoint {
 				clock-lanes = <4>;
 				data-lanes = <0>;
-				remote-endpoint = <&gc02m1b_ep>;
+				remote-endpoint = <&gc02m1_ep>;
 			};
 		};
 	};
@@ -938,7 +938,7 @@
 
 &cci1_i2c0 {
 	camera@37 {
-		compatible = "galaxycore,gc02m1b";
+		compatible = "galaxycore,gc02m1";
 		reg = <0x37>;
 
 		clocks = <&camcc CAM_CC_MCLK3_CLK>;
@@ -956,7 +956,7 @@
 		orientation = <1>;
 
 		port {
-			gc02m1b_ep: endpoint {
+			gc02m1_ep: endpoint {
 				data-lanes = <0>;
 				link-frequencies = /bits/ 64 <336000000>;
 				remote-endpoint = <&camss_csiphy5_ep>;

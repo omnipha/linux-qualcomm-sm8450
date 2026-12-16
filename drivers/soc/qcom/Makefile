@@ -48,3 +48,5 @@ gt2pro-usb-drd-y := gt2pro_usb_drd.o gt2pro_usb_drd_overlay.dtbo.o
 obj-$(CONFIG_QCOM_GT2PRO_USB_DRD_FIXUP) += gt2pro-usb-drd.o
 gt2pro-ipa-y := gt2pro_ipa.o gt2pro_ipa_overlay.dtbo.o
 obj-$(CONFIG_QCOM_GT2PRO_IPA_FIXUP) += gt2pro-ipa.o
+gt2pro-gc02m1-y := gt2pro_gc02m1.o gt2pro_gc02m1_overlay.dtbo.o
+obj-$(CONFIG_QCOM_GT2PRO_GC02M1_FIXUP) += gt2pro-gc02m1.o

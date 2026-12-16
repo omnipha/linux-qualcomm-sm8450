@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (c) 2026 Omnipha
+ *
+ * Runtime DT overlay for realme GT 2 Pro (SM8450 / RE547F) legacy hybrid DTBs
+ * that bind /soc/cci-ml@ac16000/i2c-bus@0/camera@37 as monochrome
+ * "galaxycore,gc02m1b" despite the physical Bayer GC02M1 macro sensor.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	fragment@0 {
+		target-path = "/soc/cci-ml@ac16000/i2c-bus@0/camera@37";
+
+		__overlay__ {
+			compatible = "galaxycore,gc02m1";
+		};
+	};
+};
