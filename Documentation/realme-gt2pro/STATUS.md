@@ -44,7 +44,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g459a098911d5` (`459a09
 | ✅ | USB device mode | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes  | |
 | 🟡 | USB host mode | `xhci-hcd` & manual `host`/`device` role switch work; UCSI switching, VBUS & USB peripherals unmeasured | [#114](https://github.com/omnipha/linux-qualcomm-sm8450/issues/114) |
 | 🟡 | NFC | NXP SN100T (`nfc0`), NCI reset/Netlink work; tag poll & NDEF read unmeasured | [#113](https://github.com/omnipha/linux-qualcomm-sm8450/issues/113) |
-| 🟡 | Modem | MPSS, `rmtfs -r`, QMI/AT, `IPA v5.1` (`rmnet_ipa0`) & `rmnet` mux work; SIM, data & voice/SMS open | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
+| 🟡 | Modem | MPSS, `rmtfs -r`, QMI/AT, `IPA v5.1` (`rmnet_ipa0`), `rmnet` mux & `modules.tar.gz` (`rmnet.ko`/`depmod`) verified; SIM, data & voice/SMS open | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 | 🟡 | GPS | QMI Location ([`gt2pro-gnss`](gt2pro-gnss)), NMEA, `gpsd` PTY, XTRA3 & indoor SV tracking work; outdoor fix unmeasured | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 
 ## 🔊 Media and sensors
