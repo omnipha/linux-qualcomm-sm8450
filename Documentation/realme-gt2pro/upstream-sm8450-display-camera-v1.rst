@@ -8,6 +8,12 @@ Cover Letter: SM8450 Display (S6E3HC3) + Camera/CAMSS v1 (Upstream Prep)
 :Base: Vanilla Linux ``v7.3`` (commit ``7bce4cd95062``, kernel.org ``v7.3`` import)
 :Status: **Preparation only — NOT sent upstream**
 
+.. note::
+   Superseded for ``gc02m1`` Bayer phase by
+   ``Documentation/realme-gt2pro/upstream-sm8450-display-camera-v2.rst`` on
+   branch ``upstream/sm8450-display-camera-v2`` (follow-up patches ``8fb43b4c7``
+   and ``79d8833dd``).
+
 Scope
 =====
 
