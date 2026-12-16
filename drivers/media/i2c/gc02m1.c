@@ -69,8 +69,13 @@ struct gc02m1_variant {
 	u32 code;
 };
 
+/*
+ * Page 0 reg 0x17=0x83 (H-mirror + V-flip) with even Page 0/1 window offsets
+ * emits RGGB on Bayer GC02M1; Page 4 reg 0x17=0x80 in gc02m1_init_regs is a
+ * separate channel-offset register (0x14..0x17).
+ */
 static const struct gc02m1_variant gc02m1_bayer = {
-	.code = MEDIA_BUS_FMT_SBGGR10_1X10,
+	.code = MEDIA_BUS_FMT_SRGGB10_1X10,
 };
 
 static const struct gc02m1_variant gc02m1_mono = {
