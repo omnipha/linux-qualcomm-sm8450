@@ -127,6 +127,18 @@ def write_manifest(path: Path, debs: list[tuple[str, str, str, Path]]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def read_bundle_versions(bdir: Path) -> dict[str, tuple[str, str]]:
+    """Return {package: (version, filename)} from bundle-local VERSIONS."""
+    entries: dict[str, tuple[str, str]] = {}
+    for raw in (bdir / "VERSIONS").read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        pkg, ver, _arch, _sha, fname = line.split("\t", 4)
+        entries[pkg] = (ver, fname)
+    return entries
+
+
 def init_synth_dpkg_root(root: Path, status_text: str = "") -> None:
     """Create minimal synthetic dpkg admindir & filesystem skeleton."""
     root.mkdir(parents=True, exist_ok=True)
@@ -1042,6 +1054,11 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
         if not unshare_available():
             self.skipTest("unshare -Ur unavailable")
 
+        cam_versions = read_bundle_versions(cam_dir)
+        for pkg in ("libdng1", "libmegapixels1", "megapixels"):
+            self.assertIn(pkg, cam_versions)
+            self.assertIn("+sm8450.", cam_versions[pkg][0])
+
         stock_cam_pkgs = (
             "megapixels", "libdng1", "libmegapixels1", "imagemagick", "libimage-exiftool-perl"
         )
@@ -1105,9 +1122,8 @@ class RealBundleIsolatedChrootTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
             self.assertIn("DRY-RUN: camera-debs: install required", res.stdout)
             self.assertIn("OK: camera-debs: installed and verified (31 debs)", res.stdout)
-            self.assertIn("libdng1\t0.2.2-1+sm8450.2\tinstall ok installed", res.stdout)
-            self.assertIn("libmegapixels1\t0.2.3-1+sm8450.1\tinstall ok installed", res.stdout)
-            self.assertIn("megapixels\t2.1.0-1+sm8450.3\tinstall ok installed", res.stdout)
+            for pkg in ("libdng1", "libmegapixels1", "megapixels"):
+                self.assertIn(f"{pkg}\t{cam_versions[pkg][0]}\tinstall ok installed", res.stdout)
             self.assertIn("SKIP: camera-debs: already installed (idempotent)", res.stdout)
 
     def test_real_ssc_debs_stock_upgrade_and_migration_in_unshare_chroot(self) -> None:
@@ -2185,10 +2201,11 @@ class CameraMigrationTests(unittest.TestCase):
             stub_file.write_text("#!/bin/sh\nprintf 'EXEC_PRELOAD=%s\\n' \"${LD_PRELOAD:-}\"\n", encoding="utf-8")
             stub_file.chmod(0o755)
 
+            cam_versions = read_bundle_versions(cam_dir)
             patched_debs = [
-                cam_dir / "libdng1_0.2.2-1+sm8450.2_arm64.deb",
-                cam_dir / "libmegapixels1_0.2.3-1+sm8450.1_arm64.deb",
-                cam_dir / "megapixels_2.1.0-1+sm8450.3_arm64.deb",
+                cam_dir / cam_versions["libdng1"][1],
+                cam_dir / cam_versions["libmegapixels1"][1],
+                cam_dir / cam_versions["megapixels"][1],
             ]
             (root / "run/stage").mkdir(parents=True, exist_ok=True)
             (root / "run/bkp").mkdir(parents=True, exist_ok=True)
@@ -2241,7 +2258,7 @@ class CameraMigrationTests(unittest.TestCase):
                 # 3. Downgrade guard: dpkg -i -G with stock debs must refuse downgrade and keep patched versions.
                 chroot "$TD/root" dpkg -i -G --force-confold \
                     "/run/bkp/{stock_debs[0].name}" "/run/bkp/{stock_debs[1].name}" "/run/bkp/{stock_debs[2].name}"
-                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\n' megapixels | grep -Fxq 'megapixels	2.1.0-1+sm8450.3'
+                chroot "$TD/root" dpkg-query -W -f='${{Package}}\\t${{Version}}\\n' megapixels | grep -Fxq 'megapixels	{cam_versions["megapixels"][0]}'
 
                 # 4. Fallback .so and custom files must still exist, and camera-debs verify passes.
                 [ -f "$TD/root/usr/local/lib/gt2pro-megapixels-quit-fix.so" ]
@@ -2273,9 +2290,8 @@ class CameraMigrationTests(unittest.TestCase):
             """)
             res = subprocess.run(["unshare", "-Ur", "-m", "sh", "-c", inner], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-            self.assertIn("libdng1\t0.2.2-1+sm8450.2\tinstall ok installed", res.stdout)
-            self.assertIn("libmegapixels1\t0.2.3-1+sm8450.1\tinstall ok installed", res.stdout)
-            self.assertIn("megapixels\t2.1.0-1+sm8450.3\tinstall ok installed", res.stdout)
+            for pkg in ("libdng1", "libmegapixels1", "megapixels"):
+                self.assertIn(f"{pkg}\t{cam_versions[pkg][0]}\tinstall ok installed", res.stdout)
             self.assertIn("libdng1\t0.2.2-1\tinstall ok installed", res.stdout)
             self.assertIn("libmegapixels1\t0.2.3-1+b1\tinstall ok installed", res.stdout)
             self.assertIn("megapixels\t2.1.0-1\tinstall ok installed", res.stdout)

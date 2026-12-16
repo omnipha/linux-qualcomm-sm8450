@@ -67,19 +67,27 @@ update_dist_sha256() {
 	fi
 }
 
-record_camera_debs_sha256() {
-	local cam_dir="${CAMERA_DEBS_DIR:-${OUT_DIR}/camera-debs}"
-	[ -d "${cam_dir}" ] || return 0
+record_bundle_debs_sha256() {
+	local bundle_dir="$1"
+	[ -d "${bundle_dir}" ] || return 0
 	mkdir -p "${DIST_DIR}"
 	[ -f "${DIST_DIR}/SHA256SUMS" ] || : > "${DIST_DIR}/SHA256SUMS"
-	local f rel_f
+	local rel_dir f rel_f
+	rel_dir="$(realpath --relative-to="${DIST_DIR}" "${bundle_dir}")"
+	awk -v pfx="${rel_dir}/" 'substr($0, 65, 2) != "  " || substr($0, 67, length(pfx)) != pfx { print }' \
+		"${DIST_DIR}/SHA256SUMS" > "${DIST_DIR}/SHA256SUMS.tmp"
+	mv -f "${DIST_DIR}/SHA256SUMS.tmp" "${DIST_DIR}/SHA256SUMS"
 	shopt -s nullglob
-	for f in "${cam_dir}"/*+sm8450.*.deb "${cam_dir}"/*+sm8450.*.dsc "${cam_dir}"/*+sm8450.*.debian.tar.xz "${cam_dir}/VERSIONS" "${cam_dir}/SHA256SUMS"; do
+	for f in "${bundle_dir}"/*+sm8450.*.deb "${bundle_dir}"/*+sm8450.*.dsc "${bundle_dir}"/*+sm8450.*.debian.tar.xz "${bundle_dir}/VERSIONS" "${bundle_dir}/SHA256SUMS"; do
 		[ -f "${f}" ] || continue
 		rel_f="$(realpath --relative-to="${DIST_DIR}" "${f}")"
 		update_dist_sha256 "${rel_f}"
 	done
 	shopt -u nullglob
+}
+
+record_camera_debs_sha256() {
+	record_bundle_debs_sha256 "${CAMERA_DEBS_DIR:-${OUT_DIR}/camera-debs}"
 }
 
 if [ "${UPDATE_CAMERA_SHA256}" -eq 1 ]; then
@@ -91,18 +99,7 @@ if [ "${UPDATE_CAMERA_SHA256}" -eq 1 ]; then
 fi
 
 record_ssc_debs_sha256() {
-	local ssc_dir="${SSC_DEBS_DIR:-${OUT_DIR}/ssc-debs}"
-	[ -d "${ssc_dir}" ] || return 0
-	mkdir -p "${DIST_DIR}"
-	[ -f "${DIST_DIR}/SHA256SUMS" ] || : > "${DIST_DIR}/SHA256SUMS"
-	local f rel_f
-	shopt -s nullglob
-	for f in "${ssc_dir}"/*+sm8450.*.deb "${ssc_dir}"/*+sm8450.*.dsc "${ssc_dir}"/*+sm8450.*.debian.tar.xz "${ssc_dir}/VERSIONS" "${ssc_dir}/SHA256SUMS"; do
-		[ -f "${f}" ] || continue
-		rel_f="$(realpath --relative-to="${DIST_DIR}" "${f}")"
-		update_dist_sha256 "${rel_f}"
-	done
-	shopt -u nullglob
+	record_bundle_debs_sha256 "${SSC_DEBS_DIR:-${OUT_DIR}/ssc-debs}"
 }
 
 if [ "${UPDATE_SSC_SHA256}" -eq 1 ]; then
