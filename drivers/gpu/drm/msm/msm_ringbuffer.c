@@ -120,6 +120,12 @@ struct msm_ringbuffer *msm_ringbuffer_new(struct msm_gpu *gpu, int id,
 	snprintf(name, sizeof(name), "gpu-ring-%d", ring->id);
 
 	ring->fctx = msm_fence_context_alloc(gpu->dev, &ring->memptrs->fence, name);
+	if (IS_ERR(ring->fctx)) {
+		ret = PTR_ERR(ring->fctx);
+		ring->fctx = NULL;
+		goto fail;
+	}
+	ring->submitted_fence = ring->fctx->last_fence;
 
 	return ring;
 

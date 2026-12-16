@@ -73,6 +73,8 @@ struct msm_ringbuffer {
 
 	uint64_t iova;
 	uint32_t hangcheck_fence;
+	uint32_t submitted_fence;
+	unsigned long hangcheck_earliest;
 	struct msm_rbmemptrs *memptrs;
 	uint64_t memptrs_iova;
 	struct msm_fence_context *fctx;

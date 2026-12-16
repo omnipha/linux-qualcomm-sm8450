@@ -573,6 +573,9 @@ static void recover_worker(struct kthread_work *work)
 		if (ring == cur_ring)
 			ring->memptrs->fence = ++fence;
 
+		if (fence_after(fence, READ_ONCE(ring->submitted_fence)))
+			WRITE_ONCE(ring->submitted_fence, fence);
+
 		msm_update_fence(ring->fctx, fence);
 	}
 
@@ -611,6 +614,8 @@ static void recover_worker(struct kthread_work *work)
 			if (to_msm_vm(submit->vm)->unusable)
 				submit->nr_cmds = 0;
 			gpu->funcs->submit(gpu, submit);
+			if (fence_after(submit->seqno, READ_ONCE(ring->submitted_fence)))
+				WRITE_ONCE(ring->submitted_fence, submit->seqno);
 		}
 		spin_unlock_irqrestore(&ring->submit_lock, flags);
 	}
@@ -690,25 +695,33 @@ static void hangcheck_handler(struct timer_list *t)
 	struct drm_device *dev = gpu->dev;
 	struct msm_ringbuffer *ring = gpu->funcs->active_ring(gpu);
 	uint32_t fence = ring->memptrs->fence;
+	uint32_t submitted = READ_ONCE(ring->submitted_fence);
 	int i;
 
-	if (!fence_before(fence, ring->fctx->last_fence)) {
+	smp_rmb();
+
+	if (!fence_before(fence, submitted)) {
 		for (i = 0; i < gpu->nr_rings; i++) {
 			struct msm_ringbuffer *rb = gpu->rb[i];
+			uint32_t rb_submitted = READ_ONCE(rb->submitted_fence);
 
-			if (fence_before(rb->memptrs->fence, rb->fctx->last_fence)) {
+			smp_rmb();
+			if (fence_before(rb->memptrs->fence, rb_submitted)) {
 				ring = rb;
 				fence = rb->memptrs->fence;
+				submitted = rb_submitted;
 				break;
 			}
 		}
 	}
 
-	if (fence != ring->hangcheck_fence) {
-		/* some progress has been made.. ya! */
+	if (fence != ring->hangcheck_fence ||
+	    (fence_before(fence, submitted) &&
+	     time_before(jiffies, READ_ONCE(ring->hangcheck_earliest)))) {
+		/* some progress has been made, or ring just started work.. ya! */
 		ring->hangcheck_fence = fence;
 		ring->hangcheck_progress_retries = 0;
-	} else if (fence_before(fence, ring->fctx->last_fence) &&
+	} else if (fence_before(fence, submitted) &&
 			!made_progress(gpu, ring)) {
 		/* no progress and not done.. hung! */
 		ring->hangcheck_fence = fence;
@@ -718,7 +731,7 @@ static void hangcheck_handler(struct timer_list *t)
 		DRM_DEV_ERROR(dev->dev, "%s:     completed fence: %u\n",
 				gpu->name, fence);
 		DRM_DEV_ERROR(dev->dev, "%s:     submitted fence: %u\n",
-				gpu->name, ring->fctx->last_fence);
+				gpu->name, submitted);
 
 		kthread_queue_work(gpu->worker, &gpu->recover_work);
 	}
@@ -727,7 +740,7 @@ static void hangcheck_handler(struct timer_list *t)
 	for (i = 0; i < gpu->nr_rings; i++) {
 		struct msm_ringbuffer *rb = gpu->rb[i];
 
-		if (fence_after(rb->fctx->last_fence, rb->hangcheck_fence)) {
+		if (fence_after(READ_ONCE(rb->submitted_fence), rb->hangcheck_fence)) {
 			hangcheck_timer_reset(gpu);
 			break;
 		}
@@ -841,6 +854,7 @@ static void retire_failed_submits(struct msm_gpu *gpu, int err)
 		spin_unlock_irqrestore(&ring->submit_lock, flags);
 
 		ring->memptrs->fence = ring->fctx->last_fence;
+		WRITE_ONCE(ring->submitted_fence, ring->fctx->last_fence);
 		msm_update_fence(ring->fctx, ring->fctx->last_fence);
 	}
 
@@ -868,6 +882,7 @@ void msm_gpu_retire(struct msm_gpu *gpu)
 /* add bo's to gpu's ring, and kick gpu: */
 void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 {
+	struct msm_drm_private *priv = gpu->dev->dev_private;
 	struct msm_ringbuffer *ring = submit->ring;
 	unsigned long flags;
 	int ret;
@@ -914,6 +929,17 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 
 	gpu->funcs->submit(gpu, submit);
 	submit->ring->cur_ctx_seqno = submit->queue->ctx->seqno;
+
+	/*
+	 * Expose the submit to hangcheck only after hardware submission, and
+	 * ensure an idle-to-active ring receives a full hangcheck period even
+	 * if another ring's timer expires sooner.
+	 */
+	if (!fence_before(ring->memptrs->fence, READ_ONCE(ring->submitted_fence)))
+		WRITE_ONCE(ring->hangcheck_earliest,
+			   jiffies + msecs_to_jiffies(priv->hangcheck_period));
+	smp_wmb();
+	WRITE_ONCE(ring->submitted_fence, submit->seqno);
 
 	pm_runtime_put(&gpu->pdev->dev);
 	hangcheck_timer_reset(gpu);

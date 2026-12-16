@@ -2441,6 +2441,7 @@ static uint32_t a6xx_get_rptr(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 
 static bool a6xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 {
+	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
 	struct msm_cp_state cp_state;
 	bool progress;
 
@@ -2450,8 +2451,22 @@ static bool a6xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 	 * Lets trust the hang detection in HW and lie to the caller that
 	 * there was progress.
 	 */
-	if (to_adreno_gpu(gpu)->info->quirks & ADRENO_QUIRK_IFPC)
+	if (adreno_gpu->info->quirks & ADRENO_QUIRK_IFPC)
 		return true;
+
+	/*
+	 * If the GPU is not runtime-active or GX is collapsed (e.g. while a
+	 * submit is still resuming or after collapse), GX registers are not
+	 * readable and would falsely read back identically as stalled.
+	 */
+	if (pm_runtime_get_if_in_use(&gpu->pdev->dev) <= 0)
+		return true;
+
+	if (adreno_gpu->funcs->gx_is_on &&
+	    !adreno_gpu->funcs->gx_is_on(adreno_gpu)) {
+		pm_runtime_put_autosuspend(&gpu->pdev->dev);
+		return true;
+	}
 
 	cp_state = (struct msm_cp_state) {
 		.ib1_base = gpu_read64(gpu, REG_A6XX_CP_IB1_BASE),
@@ -2479,6 +2494,8 @@ static bool a6xx_progress(struct msm_gpu *gpu, struct msm_ringbuffer *ring)
 	progress = !!memcmp(&cp_state, &ring->last_cp_state, sizeof(cp_state));
 
 	ring->last_cp_state = cp_state;
+
+	pm_runtime_put_autosuspend(&gpu->pdev->dev);
 
 	return progress;
 }
