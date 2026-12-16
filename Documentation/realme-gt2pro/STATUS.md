@@ -39,7 +39,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-ga33e29d63d03` (`a33e29
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Wi-Fi | WCN6855 (`wlp1s0`), deterministic MAC, `regulatory.db` clean, `rfkill` + `deck` toggle  | |
-| 🟡 | Bluetooth controller | `hci0` `UP RUNNING` (`HCI 5.3`), ordered init (`0` boot errors), RFCOMM/BNEP/HIDP, `deck` toggle  | |
+| ✅ | Bluetooth controller | `hci0` `UP RUNNING` (`HCI 5.3`, `bluetooth.service` `active`), ordered init (`0` boot errors, `missing options:` empty), LE active scan (`8` devices, `a33e29d63`), RFCOMM/BNEP/HIDP, `deck` toggle  | |
 | ⚪ | Bluetooth audio / HID | Pairing, A2DP/headset audio, HID input: not measured  | [#112](https://github.com/omnipha/linux-qualcomm-sm8450/issues/112) |
 | ✅ | USB device mode | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes  | |
 | 🟡 | USB host mode | `xhci-hcd` & manual `host`/`device` role switch work; UCSI switching, VBUS & USB peripherals unmeasured | [#114](https://github.com/omnipha/linux-qualcomm-sm8450/issues/114) |
