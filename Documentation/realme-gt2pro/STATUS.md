@@ -30,7 +30,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-ga33e29d63d03` (`a33e29
 | | Area | State | Open |
 |---|---|---|---|
 | ✅ | Display | `DSI-1` `1080x2412@120`, backlight (`0..4095`), HBM, `gt2pro-screenshot`, auto-rotate  | |
-| ✅ | GPU | Adreno 730, GMU `v4.0.5`; HFI/OOB timeouts recover cleanly (`e50415c00`, 20-min stress)  | |
+| ✅ | GPU | Adreno 730, GMU `v4.0.5`; HFI/OOB timeouts recover cleanly (`e50415c00`, 20-min stress); cross-ring idle hangcheck fixed (`d17cbaba3`, `7.3.0-gfa17a4a5175f-dirty` `2026-12-16`, `test_race2` & 60-min `DSI-1 dpms=On` `0` lockups)  | |
 | ✅ | Touch, keys | Synaptics TCM (`event3`), `pmic_pwrkey`, `pmic_resin`, `gpio-keys`  | |
 | ✅ | Haptics | `qcom-hv-haptics` (`event5`)  | |
 
