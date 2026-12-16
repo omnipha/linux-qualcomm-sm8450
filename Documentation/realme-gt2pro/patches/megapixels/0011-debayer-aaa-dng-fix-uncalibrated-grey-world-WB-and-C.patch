@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Wed, 16 Dec 2026 09:45:00 +0000
+Subject: [PATCH] debayer, aaa, dng: fix uncalibrated grey-world WB and ColorMatrix1
+
+Fix six defects in the uncalibrated camera colour pipeline:
+1. data/debayer.vert: swap top_right_uv and bottom_left_uv coordinates
+   back to their true corners so GRBG (s5kjn1) does not swap R and B.
+2. src/process_pipeline.c & src/gles2_debayer.c: omit the spurious
+   sRGB_to_XYZD65 forward_matrix_1 fallback when uncalibrated (which
+   triggered an unadapted XYZD50_to_D65 blue boost in preview/AAA), and
+   apply diag(red, 1, blue) directly in gles2_debayer_set_shading().
+3. src/process_pipeline.c:on_output_changed() & update_state(): only
+   reset state_proc.red/blue to 1.0 on camera_changed, and preserve
+   active WB gains across preview/rotation/mode output updates so
+   capture-time update_state() does not wipe Rear WB back to (1, 1).
+4. src/process_pipeline.c:process_aaa(): sample the full preview frame
+   for AE/AWB (keeping center 1/3 for AF), disable AWB on monochrome
+   formats (Y10P), preserve the fixed 64/1023 black pedestal on 10-bit
+   modes, and widen gain clamping to 0.1..6.0 for warm indoor bulbs.
+5. src/process_pipeline.c:save_dng(): write AsShotNeutral as normalized
+   inverse gains (1/red, 1, 1/blue) per DNG spec instead of raw gains,
+   and emit XYZD65_to_sRGB ColorMatrix1 + LIBDNG_ILLUMINANT_D65 when no
+   .dcp calibration is loaded.
+6. data/postprocess.sh: pass -w to dcraw_emu (matching dcraw) so the
+   DNG AsShotNeutral white balance is applied when rendering JPEGs.
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/data/debayer.vert b/data/debayer.vert
+index 2d506c1..029feb1 100644
+--- a/data/debayer.vert
++++ b/data/debayer.vert
+@@ -22,8 +22,8 @@ main()
+ {
+     top_left_uv = tex_coord - pixel_size / 2.0;
+     bottom_right_uv = tex_coord + pixel_size / 2.0;
+-    top_right_uv = vec2(top_left_uv.x, bottom_right_uv.y); // FIXME: this is bottom right
+-    bottom_left_uv = vec2(bottom_right_uv.x, top_left_uv.y);
++    top_right_uv = vec2(bottom_right_uv.x, top_left_uv.y);
++    bottom_left_uv = vec2(top_left_uv.x, bottom_right_uv.y);
+ 
+     gl_Position = vec4(transform * vec3(vert, 1), 1);
+ }
+diff --git a/data/postprocess.sh b/data/postprocess.sh
+index c1ee615..55a14fd 100755
+--- a/data/postprocess.sh
++++ b/data/postprocess.sh
+@@ -49,12 +49,14 @@ TIFF_EXT="dng.tiff"
+ if command -v "dcraw_emu" > /dev/null
+ then
+ 	DCRAW=dcraw_emu
++	# -w		Use camera white balance (AsShotNeutral)
+ 	# -fbdd 1	Raw denoising with FBDD
+-	set -- -fbdd 1
++	set -- -w -fbdd 1
+ elif [ -x "/usr/lib/libraw/dcraw_emu" ]; then
+ 	DCRAW=/usr/lib/libraw/dcraw_emu
++	# -w		Use camera white balance (AsShotNeutral)
+ 	# -fbdd 1	Raw denoising with FBDD
+-	set -- -fbdd 1
++	set -- -w -fbdd 1
+ elif command -v "dcraw" > /dev/null
+ then
+ 	DCRAW=dcraw
+diff --git a/src/gles2_debayer.c b/src/gles2_debayer.c
+index 7678c14..4029da7 100644
+--- a/src/gles2_debayer.c
++++ b/src/gles2_debayer.c
+@@ -189,8 +189,15 @@ gles2_debayer_set_shading(GLES2Debayer *self,
+                 glUniformMatrix3fv(
+                         self->uniform_color_matrix, 1, GL_FALSE, YUV_to_RGB);
+         } else {
++                float wb[9] = {
++                        // clang-format off
++                        red, 0,   0,
++                        0,   1,   0,
++                        0,   0, blue,
++                        // clang-format on
++                };
+                 glUniformMatrix3fv(
+-                        self->uniform_color_matrix, 1, GL_FALSE, IDENTITY);
++                        self->uniform_color_matrix, 1, GL_FALSE, wb);
+         }
+         check_gl();
+ 
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+index 7ac3fa0..807b36d 100644
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -579,28 +579,34 @@ process_aaa()
+                 !state_proc.exposure.manual && state_proc.exposure.auto_control.id == 0;
+         bool auto_focus =
+                 !state_proc.focus.manual && state_proc.focus.auto_control.id == 0;
+-        bool auto_balance = TRUE;
++        bool auto_balance = state_proc.mode &&
++                            libmegapixels_format_cfa(state_proc.mode->format) != NULL;
+         if (!auto_exposure && !auto_focus && !auto_balance) {
+                 return;
+         }
+ 
+         int width = output_buffer_width;
+-        int height = output_buffer_height / 3;
+-        uint32_t *center = g_malloc_n(width * height * sizeof(uint32_t), 1);
+-        glReadPixels(0, height, width, height, GL_RGBA, GL_UNSIGNED_BYTE, center);
++        int full_height = output_buffer_height;
++        int third_height = output_buffer_height / 3;
++        uint32_t *frame = g_malloc_n(width * full_height * sizeof(uint32_t), 1);
++        glReadPixels(0, 0, width, full_height, GL_RGBA, GL_UNSIGNED_BYTE, frame);
+ 
+         libmegapixels_aaa_set_matrix(&state_proc.stats,
+                                      state_proc.calibration.color_matrix_1,
+                                      state_proc.calibration.color_matrix_2);
+         libmegapixels_aaa_software_statistics(
+-                &state_proc.stats, center, width, height);
++                &state_proc.stats, frame, width, full_height);
+ 
+-        state_proc.blacklevel -= (float)state_proc.stats.blacklevel * 0.001f;
+-        state_proc.blacklevel = clamp_float(state_proc.blacklevel, 0.0f, 0.07f);
++        if (!state_proc.mode ||
++            libmegapixels_format_bits_per_pixel(state_proc.mode->format) != 10) {
++                state_proc.blacklevel -= (float)state_proc.stats.blacklevel * 0.001f;
++                state_proc.blacklevel = clamp_float(state_proc.blacklevel, 0.0f, 0.07f);
++        }
+ 
+-	if (auto_focus) {
++	if (auto_focus && third_height > 0) {
+ 		struct focus_stats stats;
+-		focus_stats(&stats, center, width, height);
++		uint32_t *center = frame + (size_t)third_height * width;
++		focus_stats(&stats, center, width, third_height);
+ 		auto_focus_step(&stats);
+ 	}
+ 
+@@ -691,11 +697,11 @@ process_aaa()
+                 } else {
+                         // Calculate the new R/B gains based on the average color of
+                         // the frame
+-                        float new_r = g / clamp_float(r, 1.0f, 999.0f);
+-                        float new_b = g / clamp_float(b, 1.0f, 999.0f);
++                        float new_r = g / clamp_float(r, 0.5f, 999.0f);
++                        float new_b = g / clamp_float(b, 0.5f, 999.0f);
+ 
+-                        state_proc.red = clamp_float(new_r, 0.01f, 4.0f);
+-                        state_proc.blue = clamp_float(new_b, 0.01f, 4.0f);
++                        state_proc.red = clamp_float(new_r, 0.1f, 6.0f);
++                        state_proc.blue = clamp_float(new_b, 0.1f, 6.0f);
+                 }
+         }
+ 
+@@ -703,7 +709,7 @@ process_aaa()
+                                   state_proc.red,
+                                   state_proc.blue,
+                                   state_proc.blacklevel);
+-		g_free(center);
++		g_free(frame);
+ }
+ 
+ static uint32_t
+@@ -1182,7 +1188,16 @@ save_dng(const uint8_t *image, char *fname, int count)
+         }
+         libdng_set_orientation(&dng, orientation);
+         libdng_set_software(&dng, "Megapixels");
+-        libdng_set_neutral(&dng, state_proc.red, 1.0f, state_proc.blue);
++        {
++                float neutral_r = state_proc.red > 0.0f ? (1.0f / state_proc.red) : 1.0f;
++                float neutral_g = 1.0f;
++                float neutral_b = state_proc.blue > 0.0f ? (1.0f / state_proc.blue) : 1.0f;
++                float neutral_max = fmaxf(neutral_r, fmaxf(neutral_g, neutral_b));
++                libdng_set_neutral(&dng,
++                                   neutral_r / neutral_max,
++                                   neutral_g / neutral_max,
++                                   neutral_b / neutral_max);
++        }
+         libdng_set_analog_balance(&dng,
+                                   state_proc.balance[0],
+                                   state_proc.balance[1],
+@@ -1285,6 +1300,21 @@ save_dng(const uint8_t *image, char *fname, int count)
+                         &dng, state_proc.calibration.illuminant_1);
+                 libdng_set_calibration_illuminant_2(
+                         &dng, state_proc.calibration.illuminant_2);
++        } else {
++                libdng_set_color_matrix_1(
++                        &dng,
++                        XYZD65_to_sRGB[0],
++                        XYZD65_to_sRGB[1],
++                        XYZD65_to_sRGB[2],
++                        XYZD65_to_sRGB[3],
++                        XYZD65_to_sRGB[4],
++                        XYZD65_to_sRGB[5],
++                        XYZD65_to_sRGB[6],
++                        XYZD65_to_sRGB[7],
++                        XYZD65_to_sRGB[8]
++                );
++                libdng_set_calibration_illuminant_1(
++                        &dng, LIBDNG_ILLUMINANT_D65);
+         }
+ 
+         printf("Writing frame to %s, %d x %d\n", fname, state_proc.mode->width, state_proc.mode->height);
+@@ -1627,8 +1657,6 @@ on_output_changed(bool format_changed)
+                  libmegapixels_format_bits_per_pixel(state_proc.mode->format) == 10) ?
+                         (64.0f / 1023.0f) :
+                         0.0f;
+-        state_proc.red = 1.0f;
+-        state_proc.blue = 1.0f;
+         gles2_debayer_configure(gles2_debayer,
+                                 output_buffer_width,
+                                 output_buffer_height,
+@@ -1638,6 +1666,10 @@ on_output_changed(bool format_changed)
+                                 state_proc.mode->rotation,
+                                 state_proc.mode->mirrored,
+                                 state_proc.calibration);
++        gles2_debayer_set_shading(gles2_debayer,
++                                  state_proc.red,
++                                  state_proc.blue,
++                                  state_proc.blacklevel);
+ }
+ 
+ static int
+@@ -1727,6 +1759,8 @@ update_state(MPPipeline *pipeline, const mp_state_proc *new_state)
+ 
+         if (camera_changed) {
+                 framecounter = 0;
++                state_proc.red = 1.0f;
++                state_proc.blue = 1.0f;
+                 char cf[PATH_MAX];
+                 free_calibration(&state_proc.calibration);
+                 has_calibration = false;
+@@ -1744,7 +1778,6 @@ update_state(MPPipeline *pipeline, const mp_state_proc *new_state)
+                 }
+                 if (!has_calibration) {
+                         free_calibration(&state_proc.calibration);
+-                        memcpy(state_proc.calibration.forward_matrix_1, sRGB_to_XYZD65, 9 * sizeof(float));
+                         // The below is the same as calling libmegapixels' libmegapixels_aaa_init, but as we call
+                         // libmegapixels_aaa_set_matrix, we need it to be in the calibration
+                         memcpy(state_proc.calibration.color_matrix_1, IDENTITY, 9 * sizeof(float));
+-- 
+2.47.2

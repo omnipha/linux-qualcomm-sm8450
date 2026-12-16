@@ -417,3 +417,23 @@ Investigated dark/unusable 4-camera captures (`IMG20261216053*` and `IMG20261215
     - `Ultrawide` (`s5kjn1`): `IMG20261216090658.jpg` (`mean=0.2086`, `stddev=0.2069`), raw `mean=190.77`, `p50=137`, `ExposureTime=1/100`, `ISO=2200`.
     - `Front` (`imx615`): `IMG20261216090712.jpg` (`mean=0.4139`, `stddev=0.2282`), raw `mean=337.73`, `p50=271`, `ExposureTime=1/51`, `ISO=6400`.
     - `Macro` (`gc02m1`): `IMG20261216090732.jpg` (`mean=0.3549`, `stddev=0.2798`), raw `mean=292.03`, `p50=166`, `ExposureTime=1/54`, `ISO=195` (2x2 subpixel CFA sensitivity pattern noted for `#107` DT check; `Y10P` kept for current `gc02m1b` driver).
+
+## Uncalibrated Grey-World AWB, `AsShotNeutral`, & `ColorMatrix1` Fixes (`#124`, `2026-12-16`)
+
+Investigated strong colour casts across all three Bayer sensors (`imx766` green `0.259/0.359/0.105`, `s5kjn1` warm `0.305/0.231/0.090`, `imx615` warm `0.550/0.557/0.134`) in the uncalibrated path (no `.dcp` loaded):
+
+- **Root causes:**
+  1. `libmegapixels` `src/aaa.c` summed WB pixels over `75 < y < 200` but divided by `total` (`width * height`) instead of sample count, collapsing `avg_r/g/b` below `t = 2.0` on dim/sparse frames.
+  2. `megapixels` `data/debayer.vert` swapped `top_right_uv` and `bottom_left_uv`, swapping R and B on `GRBG` (`s5kjn1`) in the preview/AAA buffer.
+  3. `megapixels` `src/process_pipeline.c:update_state()` loaded `sRGB_to_XYZD65` into `forward_matrix_1` when uncalibrated, which `gles2_debayer_set_shading()` multiplied by `XYZD50_to_D65 * XYZD65_to_sRGB` (spurious `1.33x` blue boost and off-diagonal crosstalk); `on_output_changed()` also reset `state_proc.red`/`blue` to `1.0` on output/layout updates during `Rear` `capture()`.
+  4. `process_aaa()` sampled only the center 1/3 strip and drifted 10-bit `blacklevel` away from `64/1023`.
+  5. `save_dng()` wrote raw WB gains `(red, 1, blue)` directly to `AsShotNeutral` instead of normalized inverse gains `(1/red, 1, 1/blue)`, and left `ColorMatrix1` as `IDENTITY`; `data/postprocess.sh` omitted `-w` on `dcraw_emu`, ignoring `AsShotNeutral`.
+- **Patches added (`gt2pro-camera-debs-build` updated to `libmegapixels 0.2.3-1+sm8450.3`, `megapixels 2.1.0-1+sm8450.5`):**
+  1. [patches/libmegapixels/0004-aaa-fix-grey-world-WB-denominator-and-clipping-range.patch](patches/libmegapixels/0004-aaa-fix-grey-world-WB-denominator-and-clipping-range.patch)
+  2. [patches/megapixels/0011-debayer-aaa-dng-fix-uncalibrated-grey-world-WB-and-C.patch](patches/megapixels/0011-debayer-aaa-dng-fix-uncalibrated-grey-world-WB-and-C.patch)
+- **Isolated `.deb` build & live 4-camera verification (`mb009`, `RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `42ff3d1d-c4c5-4a21-87b4-021e60571881`, live system untouched):**
+  - `gt2pro-camera-debs-build --no-bundle`: `rc=0` (`libdng` `meson test` `4/4`, `libmegapixels` `meson test` `1/1`, zero `RPATH`/`RUNPATH`). `tools/testing/gt2pro/test_deb_bundles.py`: `20/20` `OK`.
+  - Unpacked `.deb` payload captured all 3 Bayer cameras (+ `gc02m1` macro) under the same lit room bulb (`dng_validate rc=0`, `ColorMatrix1 = XYZD65_to_sRGB`, `CalibrationIlluminant1 = D65`, `BlackLevel=64`):
+    - `Rear` (`imx766`): `IMG20261216095238.jpg` full-frame `256x256` R/G/B `0.2105/0.2083/0.2107` (max dev `0.74%`, `std=0.2472`), white-box ROI `0.3434/0.3340/0.3723` (`6.40%`), `AsShotNeutral` `0.7462 1 0.3460`.
+    - `Ultrawide` (`s5kjn1`): `IMG20261216095250.jpg` full-frame `256x256` R/G/B `0.2944/0.2954/0.2994` (max dev `1.00%`, `std=0.2349`), white-box ROI `0.8068/0.8073/0.7972` (`0.81%`), `AsShotNeutral` `0.9689 1 0.4375`.
+    - `Front` (`imx615`): `IMG20261216095305.jpg` full-frame `256x256` R/G/B `0.2803/0.2834/0.2842` (max dev `0.83%`, `std=0.1842`), center wall ROI `0.6390/0.6124/0.6147` (`2.73%`), `AsShotNeutral` `0.8795 1 0.3349`.

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Wed, 16 Dec 2026 09:45:00 +0000
+Subject: [PATCH] aaa: fix grey-world WB denominator and clipping range
+
+libmegapixels_aaa_software_statistics() summed white-balance samples
+over 75 < y < 200 but divided by total (width * height), shrinking
+avg_r/g/b below the t=2.0 dark threshold on dim or sparse midtone
+frames and pinning AWB to identity. Average over the actual wb_count
+of non-noise, non-clipped pixels (y >= 16 and r, g, b < 250).
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/src/aaa.c b/src/aaa.c
+index 0df7473..e6abbea 100644
+--- a/src/aaa.c
++++ b/src/aaa.c
+@@ -40,6 +40,7 @@ libmegapixels_aaa_software_statistics(libmegapixels_aaa_stats *stats, const unsi
+ 	unsigned int total = width * height;
+ 	unsigned long long sum_r = 0, sum_g = 0, sum_b = 0;
+ 	unsigned long long sum_y = 0;
++	unsigned int wb_count = 0;
+ 	for (ssize_t p = 0; p < width * height; p++) {
+ 		unsigned int r = (frame[p] >> 0) & 0xff;
+ 		unsigned int g = (frame[p] >> 8) & 0xff;
+@@ -58,11 +59,12 @@ libmegapixels_aaa_software_statistics(libmegapixels_aaa_stats *stats, const unsi
+ 			too_dark++;
+ 		}
+ 
+-		// Whitebalance on the midrange pixels only
+-		if (y > 75 && y < 200) {
++		// Grey-world WB over non-noise, non-clipped pixels
++		if (y >= 16 && r < 250 && g < 250 && b < 250) {
+ 			sum_r += r;
+ 			sum_g += g;
+ 			sum_b += b;
++			wb_count++;
+ 		}
+ 	}
+ 
+@@ -86,9 +88,9 @@ libmegapixels_aaa_software_statistics(libmegapixels_aaa_stats *stats, const unsi
+ 	}
+ 
+ 	// Whitebalance calculations
+-	float r = (float) sum_r / total;
+-	float g = (float) sum_g / total;
+-	float b = (float) sum_b / total;
++	float r = wb_count > 0 ? (float) sum_r / wb_count : 0.0f;
++	float g = wb_count > 0 ? (float) sum_g / wb_count : 0.0f;
++	float b = wb_count > 0 ? (float) sum_b / wb_count : 0.0f;
+ 
+ 	stats->avg_r = (r * stats->matrix1[0]) + (g * stats->matrix1[1]) + (b * stats->matrix1[2]);
+ 	stats->avg_g = (r * stats->matrix1[3]) + (g * stats->matrix1[4]) + (b * stats->matrix1[5]);
+diff --git a/tests/check_mode.c b/tests/check_mode.c
+index 21af52b..fde1e0b 100644
+--- a/tests/check_mode.c
++++ b/tests/check_mode.c
+@@ -63,12 +63,37 @@ TEST bytesused_for_y10p(void)
+ 	PASS();
+ }
+ 
++TEST aaa_wb_uses_valid_pixel_count(void)
++{
++	libmegapixels_aaa_stats stats = { 0 };
++	libmegapixels_aaa_init(&stats);
++
++	/* 100 pixels: 90 dark (y=3), 5 clipped (b=255), 5 valid warm pixels (r=80, g=100, b=40) */
++	unsigned int frame[100];
++	for (int i = 0; i < 90; i++) {
++		frame[i] = (3u << 16) | (3u << 8) | 3u;
++	}
++	for (int i = 90; i < 95; i++) {
++		frame[i] = (255u << 16) | (255u << 8) | 255u;
++	}
++	for (int i = 95; i < 100; i++) {
++		frame[i] = (40u << 16) | (100u << 8) | 80u;
++	}
++
++	libmegapixels_aaa_software_statistics(&stats, frame, 10, 10);
++	ASSERT_IN_RANGE(80.0f, stats.avg_r, 0.1f);
++	ASSERT_IN_RANGE(100.0f, stats.avg_g, 0.1f);
++	ASSERT_IN_RANGE(40.0f, stats.avg_b, 0.1f);
++	PASS();
++}
++
+ SUITE (test_suite)
+ {
+ 		RUN_TEST(bytesused_for_rggb8);
+ 		RUN_TEST(bytesused_for_rggb10);
+ 		RUN_TEST(bytesused_for_rggb10p);
+ 		RUN_TEST(bytesused_for_y10p);
++		RUN_TEST(aaa_wb_uses_valid_pixel_count);
+ }
+ 
+ GREATEST_MAIN_DEFS();
+-- 
+2.47.2
