@@ -488,3 +488,39 @@ Verified post-reboot survival and 4-camera capture on `mb009` (`RMX3300`, kernel
   - `Macro` (`gc02m1`): `IMG20261216113925.{dng,jpg}` (`2,423,416` B / `858,165` B, `1200x1600 Gray`, `Linear Raw`), `mean=0.4325`, `std=0.3361`, `ExposureTime=1/38`, `ISO=195`.
   - Post-capture health: `0` running `megapixels` processes, `white:flash`/`amber:flash` `brightness=0`/`flash_strobe=0`/`flash_fault=""`, `systemctl --failed` empty, `0` kernel/journal errors during capture, `boot_id` `eb8adc0f-ce77-4397-bb9c-390c69ce57ee` unchanged.
 - **Remaining open gates (`#115`, `#116`, `#124`, `#107` kept open):** Real `.dcp` color profiles (`#115`), physical `gc02m1` CFA check (`#107`), clean-image `ROOTFS_IMG` sync (`scripts/build-gt2pro-set.sh`), and upstream/Debian `forky/main arm64` acceptance (`#116`).
+
+
+## Macro `gc02m1` Physical CFA Measurement & Bayer `RGGB10P` Pipeline (`#124`, `2026-12-16`)
+
+Measured on `mb009` (`RMX3300`, kernel `7.3.0-g459a098911d5`, `boot_id` `eb8adc0f-ce77-4397-bb9c-390c69ce57ee`) to resolve the open physical CFA question (`#124`, retracting `#111`'s flat-bulb ambiguity):
+
+- **Test method & illuminant choice:** Directly comparing `white:flash` vs `amber:flash` yields only a `2–5%` `B/R` difference (`gc02m1` `B/R` `0.952` vs `0.927`; `imx766` `1.037` vs `0.987`), matching the inconclusive `2026-12-14` deltas. Instead, comparing the warm indoor room bulb (unsaturated bulb and ambient-only `left(440:640,40:240)`) against the cooler `white:flash` LED optical delta (`white255 - off` at the exact same unsaturated ROI, exposure, and gain, plus standalone dark-room `white:flash` after the room bulb turned off) provides a `2.2x–2.9x` `B/R` spectral separation across all three sensors (`BL=64` subtracted, `sat=0` throughout).
+- **Unsaturated 4-phase raw stats (`BL=64` subtracted, `sat=0`, `(0,0),(0,1),(1,0),(1,1)`):**
+  - `gc02m1` (`1600x1200`, `exp=16/1000`, `gain=1024/2048`):
+    - Warm bulb (`exp=16`, `max=373`): `226.43 / 237.09 / 235.63 / 86.00` -> `R/G=0.958`, `B/G=0.364`, `B/R=0.380`.
+    - Ambient warm ROI `left(440:640,40:240)` (`exp=1000`, `max=247`): `74.45 / 86.12 / 85.04 / 32.20` -> `R/G=0.870`, `B/G=0.376`, `B/R=0.433`.
+    - `white:flash` optical delta `wh-o` at `left(440:640,40:240)` (`max=352`): `62.69 / 104.71 / 105.57 / 59.68` -> `dR/dG=0.596`, `dB/dG=0.568`, `dB/dR=0.952` (`2.20x` `B/R` shift at the same pixels; dark-room standalone `white:flash` `max=200` reproduces `61.21 / 102.38 / 103.60 / 58.38`, `R/G=0.594`, `B/G=0.567`, `B/R=0.954`).
+    - `amber:flash` optical delta `am-o` at `left(440:640,40:240)` (`max=339`): `49.84 / 80.34 / 80.92 / 46.22` -> `dR/dG=0.618`, `dB/dG=0.573`, `dB/dR=0.927`.
+  - Reference `imx766` (`SRGGB10_1X10`): warm bulb (`exp=20`, `max=930`) `R/G=0.790`, `B/G=0.323`, `B/R=0.409`; ambient ROI `(1700,2200)` (`max=202`) `R/G=0.861`, `B/G=0.306`, `B/R=0.356`; `white:flash` delta (`max=300`) `dR/dG=0.550`, `dB/dG=0.570`, `dB/dR=1.037` (`2.91x` shift).
+  - Reference `s5kjn1` (`SGRBG10_1X10`): warm bulb (`exp=10`, `max=134`) `R/G=0.975`, `B/G=0.379`, `B/R=0.389`; ambient ROI `(1500,3100)` (`max=407`) `R/G=1.072`, `B/G=0.373`, `B/R=0.348`; `white:flash` delta (`max=950`) `dR/dG=0.724`, `dB/dG=0.587`, `dB/dR=0.810` (`2.33x` shift).
+  - Conclusion: `gc02m1` on `mb009` has a physical **Bayer `RGGB`** CFA (`(0,0)=R`, `(0,1)=Gr`, `(1,0)=Gb`, `(1,1)=B`, consistent with `GC02M1_FLIP=0x83` 180-deg flip of `BGGR` and `10-0052/eeprom` AWB `0.635/0.565`).
+- **Fixed-WB (`XYZD65_to_sRGB`, `BL=64`, `dcraw_emu +M -H 4 -o 1 -q 3 -T -w -fbdd 1`) ROI TIFF/JPEG RGB ratios:**
+  - `gc02m1`: `m_bulb` `R/G=1.305, B/G=0.767`; `m_off` `R/G=1.292, B/G=0.737`; `m_white` `R/G=1.118, B/G=0.906` (`m_amber` `1.147, 0.892`).
+  - `imx766`: `r_bulb` `1.221, 0.720`; `r_off` `1.361, 0.613`; `r_white` `1.134, 0.878`.
+  - `s5kjn1`: `u_bulb` `1.288, 0.680`; `u_off` `1.255, 0.757`; `u_white` `1.066, 0.947`.
+- **Smallest pipeline change (`libmegapixels1 0.2.3-1+sm8450.4` + [realme,gt2pro.conf](realme,gt2pro.conf)):**
+  - Added [patches/libmegapixels/0005-pipeline-use-final-mode-format-for-v4l2-capture.patch](patches/libmegapixels/0005-pipeline-use-final-mode-format-for-v4l2-capture.patch) so `libmegapixels_select_mode()` uses the final `Pipeline` `Mode` `Format:` (`Y10P` matching kernel `gc02m1b` / `qcom-camss` `MEDIA_BUS_FMT_Y10_1X10`) for `VIDIOC_S_FMT`, while preserving `mode->format` (`RGGB10P`) for debayering, AWB, and DNG/JPEG output. Bumped only `libmegapixels1` (`0.2.3-1+sm8450.4`); `libdng1` (`0.2.2-1+sm8450.3`) and `megapixels` (`2.1.0-1+sm8450.6`) unchanged.
+  - Updated [realme,gt2pro.conf](realme,gt2pro.conf) `Macro` mode to `Format: "RGGB10P"` with `{Type: "Mode", Entity: "gc02m1", Format: "Y10P"}` (`megapixels-configlint` `rc=0`).
+- **Build, isolated verification & live deployment (`mb009`, `boot_id` `eb8adc0f-ce77-4397-bb9c-390c69ce57ee` unchanged):**
+  - `gt2pro-camera-debs-build`: `rc=0` (zero `RPATH`/`RUNPATH`), `out/camera-debs/SHA256SUMS` `32/32 OK`, `out/dist/SHA256SUMS` `OK`, `tools/testing/gt2pro/test_deb_bundles.py` `20/20 OK`.
+  - Isolated unpacked `.deb` + updated `realme,gt2pro.conf` 4-camera verification (`app.quit rc=0`, lit room bulb, `dng_validate rc=0` all 4):
+    - `Rear` (`IMG20261216121725.jpg`): `mean=0.151`, `std=0.236`, R/G/B `0.1509/0.1511/0.1522` (`0.52%` max dev).
+    - `Ultrawide` (`IMG20261216121734.jpg`): `mean=0.234`, `std=0.243`, R/G/B `0.2335/0.2335/0.2364` (`0.83%` max dev).
+    - `Front` (`IMG20261216121744.jpg`): `mean=0.148`, `std=0.119`, R/G/B `0.1467/0.1469/0.1510` (`1.89%` max dev).
+    - `Macro` (`IMG20261216121800.jpg`): `1200x1600 sRGB`, `mean=0.210`, `std=0.276`, R/G/B `0.2090/0.2096/0.2111` (`0.61%` max dev), `CFAPattern2=0 1 1 2`, `BlackLevel=64`, `dumpdng rc=0`.
+  - Rollback & live deployment: saved private `0700` backup `/var/backups/gt2pro-camera-deploy/20261216T122502Z/` (`SHA256SUMS` `5/5 OK`, `restore.sh --root`), deployed `camera-debs` (`OK: camera-debs: installed and verified (31 debs)`, repeat `SKIP: camera-debs: already installed (idempotent)`) + `/etc/megapixels/config/realme,gt2pro.conf`; `dpkg -V` / `dpkg --audit` clean.
+  - Live `/usr/local/bin/megapixels` 4-camera capture (`PID 54064`, `preload_so=False`, `app.quit rc=0`, dark room lit via `white:flash` torch for rear cameras and `DSI-1` `4095` for front, restored to `0`/`160` after capture; `dng_validate rc=0`, `dumpdng rc=0`, `BlackLevel=64` on all 4):
+    - `Rear` (`imx766`): `IMG20261216122804.{dng,jpg}` (`3072x4096 sRGB`), `mean=0.342`, `std=0.264`, R/G/B `0.3440/0.3419/0.3411` (`0.49%`), `1/30`, `ISO 14400`.
+    - `Ultrawide` (`s5kjn1`): `IMG20261216122814.{dng,jpg}` (`3072x4080 sRGB`), `mean=0.313`, `std=0.321`, R/G/B `0.3131/0.3129/0.3123` (`0.15%`), `1/54`, `ISO 6400`.
+    - `Front` (`imx615`): `IMG20261216122825.{dng,jpg}` (`4928x6560 sRGB`), `mean=0.514`, `std=0.150`, R/G/B `0.5095/0.5156/0.5182` (`0.95%`), `1/9`, `ISO 36839`.
+    - `Macro` (`gc02m1`): `IMG20261216122845.{dng,jpg}` (`1200x1600 sRGB`), `mean=0.358`, `std=0.205`, R/G/B `0.3602/0.3571/0.3581` (`0.49%`), `CFAPattern2=0 1 1 2` (`RGGB`), `AsShotNeutral=0.6227 1 0.5541`, `1/31`, `ISO 1200`.

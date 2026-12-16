@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Wed, 16 Dec 2026 12:20:00 +0000
+Subject: [PATCH] pipeline: use final Mode format for V4L2 bridge capture
+
+When a camera mode's Pipeline Mode steps explicitly override Format (for
+example when a kernel sensor/bridge subdev exposes Y10_1X10 / Y10P while
+the physical sensor CFA is RGGB10P with identical packed bit depth), use
+the final Mode step's V4L2 pixfmt on the video capture node while keeping
+mode->format / mode->v4l_pixfmt for downstream debayering and DNG tags.
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ src/pipeline.c | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/src/pipeline.c b/src/pipeline.c
+index 8e6850e..c4a2b7f 100644
+--- a/src/pipeline.c
++++ b/src/pipeline.c
+@@ -278,6 +278,24 @@ libmegapixels_close(libmegapixels_camera *camera)
+ 	}
+ }
+ 
++static uint32_t
++select_bridge_pixfmt(const libmegapixels_mode *mode)
++{
++	int bridge_format = mode->format;
++	for (int i = 0; i < mode->num_cmds; i++) {
++		if (mode->cmds[i]->type == LIBMEGAPIXELS_CMD_MODE &&
++		    mode->cmds[i]->format > 0) {
++			bridge_format = mode->cmds[i]->format;
++		}
++	}
++	if (bridge_format != mode->format &&
++	    libmegapixels_format_bits_per_pixel(bridge_format) == libmegapixels_format_bits_per_pixel(mode->format) &&
++	    libmegapixels_mode_is_packed(bridge_format) == libmegapixels_mode_is_packed(mode->format)) {
++		return libmegapixels_format_to_v4l_pixfmt(bridge_format);
++	}
++	return mode->v4l_pixfmt;
++}
++
+ unsigned int
+ libmegapixels_select_mode(libmegapixels_camera *camera, libmegapixels_mode *mode, struct v4l2_format *format)
+ {
+@@ -438,22 +456,24 @@ libmegapixels_select_mode(libmegapixels_camera *camera, libmegapixels_mode *mode
+ 		}
+ 	}
+ 
++	uint32_t bridge_pixfmt = select_bridge_pixfmt(mode);
++
+ 	struct v4l2_capability cap;
+ 	if (xioctl(camera->video_fd, VIDIOC_QUERYCAP, &cap) == -1) {
+ 		log_error("Could not query %s: %s\n", camera->video_path, strerror(errno));
+ 		return 0;
+ 	}
+ 	if (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE_MPLANE) {
+ 		format->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ 		format->fmt.pix_mp.width = mode->width;
+ 		format->fmt.pix_mp.height = mode->height;
+-		format->fmt.pix_mp.pixelformat = mode->v4l_pixfmt;
++		format->fmt.pix_mp.pixelformat = bridge_pixfmt;
+ 		format->fmt.pix_mp.field = V4L2_FIELD_ANY;
+ 	} else {
+ 		format->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+ 		format->fmt.pix.width = mode->width;
+ 		format->fmt.pix.height = mode->height;
+-		format->fmt.pix.pixelformat = mode->v4l_pixfmt;
++		format->fmt.pix.pixelformat = bridge_pixfmt;
+ 		format->fmt.pix.field = V4L2_FIELD_ANY;
+ 	}
+ 
+@@ -471,7 +491,7 @@ libmegapixels_select_mode(libmegapixels_camera *camera, libmegapixels_mode *mode
+ 			return 0;
+ 		}
+ 		mode->stride = format->fmt.pix_mp.plane_fmt->bytesperline;
+-		if (format->fmt.pix_mp.pixelformat != mode->v4l_pixfmt) {
++		if (format->fmt.pix_mp.pixelformat != bridge_pixfmt) {
+ 			log_error("Capture driver changed pixfmt to %c%c%c%c\n",
+ 				format->fmt.pix_mp.pixelformat & 0xff,
+ 				format->fmt.pix_mp.pixelformat >> 8 & 0xff,
+@@ -485,7 +505,7 @@ libmegapixels_select_mode(libmegapixels_camera *camera, libmegapixels_mode *mode
+ 			return 0;
+ 		}
+ 		mode->stride = format->fmt.pix.bytesperline;
+-		if (format->fmt.pix.pixelformat != mode->v4l_pixfmt) {
++		if (format->fmt.pix.pixelformat != bridge_pixfmt) {
+ 			log_error("Capture driver changed pixfmt to %c%c%c%c\n",
+ 				format->fmt.pix.pixelformat & 0xff,
+ 				format->fmt.pix.pixelformat >> 8 & 0xff,
+-- 
+2.47.2
