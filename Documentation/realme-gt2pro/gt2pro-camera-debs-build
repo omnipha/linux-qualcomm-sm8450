@@ -36,7 +36,7 @@ DEFAULT_SUITE = "forky"
 SOURCES = {
     "libdng": {
         "base_version": "0.2.2-1",
-        "target_version": "0.2.2-1+sm8450.2",
+        "target_version": "0.2.2-1+sm8450.3",
         "srcdir": "libdng-0.2.2",
         "files": {
             "libdng_0.2.2-1.dsc": "468386d35de212ad52a50dfb8c72acafccb6028da0bc221efb07893814917194",
@@ -44,13 +44,17 @@ SOURCES = {
             "libdng_0.2.2-1.debian.tar.xz": "9fc2a97b8db3392efcdcaadcd7b5c437c85f14ca96512e6ceea703f37de302bc",
         },
         "orig": "libdng_0.2.2.orig.tar.bz2",
-        "runtime_deb": "libdng1_0.2.2-1+sm8450.2_arm64.deb",
+        "runtime_deb": "libdng1_0.2.2-1+sm8450.3_arm64.deb",
         "dev_debs": [
-            "libdng1_0.2.2-1+sm8450.2_arm64.deb",
-            "libdng-dev_0.2.2-1+sm8450.2_arm64.deb",
+            "libdng1_0.2.2-1+sm8450.3_arm64.deb",
+            "libdng-dev_0.2.2-1+sm8450.3_arm64.deb",
         ],
-        "pkgdir_deb": ("libdng1", "libdng1_0.2.2-1+sm8450.2_arm64.deb"),
+        "pkgdir_deb": ("libdng1", "libdng1_0.2.2-1+sm8450.3_arm64.deb"),
         "changelog": (
+            "libdng (0.2.2-1+sm8450.3) forky; urgency=medium\n\n"
+            "  * Emit and read DNGTAG_BLACKLEVEL via libdng_set_black_level()\n"
+            "    (omnipha/linux-qualcomm-sm8450#124).\n\n"
+            " -- Gregor Sprint <gregor@sprintcx.de>  Wed, 16 Dec 2026 09:05:00 +0000\n\n"
             "libdng (0.2.2-1+sm8450.2) forky; urgency=medium\n\n"
             "  * Emit/read CalibrationIlluminant1/2 and validate DCP bounds/cleanup\n"
             "    (omnipha/linux-qualcomm-sm8450#117).\n\n"
@@ -64,13 +68,14 @@ SOURCES = {
         ),
         "symbols_append": (
             "debian/libdng1.symbols",
+            " libdng_set_black_level@Base 0.2.2-1+sm8450.3\n"
             " libdng_set_calibration_illuminant_1@Base 0.2.2-1+sm8450.2\n"
             " libdng_set_calibration_illuminant_2@Base 0.2.2-1+sm8450.2\n",
         ),
     },
     "libmegapixels": {
         "base_version": "0.2.3-1",
-        "target_version": "0.2.3-1+sm8450.1",
+        "target_version": "0.2.3-1+sm8450.2",
         "srcdir": "libmegapixels-0.2.3",
         "files": {
             "libmegapixels_0.2.3-1.dsc": "0a8d73f5e611f6776b8438a1a040505cc13b5a2a3e6448a3f4038dd8646e9d6c",
@@ -78,13 +83,17 @@ SOURCES = {
             "libmegapixels_0.2.3-1.debian.tar.xz": "f2625ca4a093ea787a1cc6d2fc98f1a69cff02218c09147d2cb282401205517c",
         },
         "orig": "libmegapixels_0.2.3.orig.tar.bz2",
-        "runtime_deb": "libmegapixels1_0.2.3-1+sm8450.1_arm64.deb",
+        "runtime_deb": "libmegapixels1_0.2.3-1+sm8450.2_arm64.deb",
         "dev_debs": [
-            "libmegapixels1_0.2.3-1+sm8450.1_arm64.deb",
-            "libmegapixels-dev_0.2.3-1+sm8450.1_arm64.deb",
+            "libmegapixels1_0.2.3-1+sm8450.2_arm64.deb",
+            "libmegapixels-dev_0.2.3-1+sm8450.2_arm64.deb",
         ],
-        "pkgdir_deb": ("libmegapixels1", "libmegapixels1_0.2.3-1+sm8450.1_arm64.deb"),
+        "pkgdir_deb": ("libmegapixels1", "libmegapixels1_0.2.3-1+sm8450.2_arm64.deb"),
         "changelog": (
+            "libmegapixels (0.2.3-1+sm8450.2) forky; urgency=medium\n\n"
+            "  * Fix backlit and low-light mean-luma AE metering in aaa.c\n"
+            "    (omnipha/linux-qualcomm-sm8450#124).\n\n"
+            " -- Gregor Sprint <gregor@sprintcx.de>  Wed, 16 Dec 2026 09:05:30 +0000\n\n"
             "libmegapixels (0.2.3-1+sm8450.1) forky; urgency=medium\n\n"
             "  * Isolated SM8450 camera patch series (omnipha/linux-qualcomm-sm8450#116):\n"
             "    - 0001: add monochrome Y10P (MEDIA_BUS_FMT_Y10_1X10) format.\n"
@@ -117,7 +126,7 @@ SOURCES = {
     },
     "megapixels": {
         "base_version": "2.1.0-1",
-        "target_version": "2.1.0-1+sm8450.3",
+        "target_version": "2.1.0-1+sm8450.4",
         "srcdir": "megapixels-2.1.0",
         "files": {
             "megapixels_2.1.0-1.dsc": "18245ac634557087b144a83b0daf7212d8f52e4051b435f1c67f523305a399f2",
@@ -125,10 +134,14 @@ SOURCES = {
             "megapixels_2.1.0-1.debian.tar.xz": "9e0847934ce4d2259ec9a01fb10daa49377f145a8a0a7559f74983a045e0e369",
         },
         "orig": "megapixels_2.1.0.orig.tar.gz",
-        "runtime_deb": "megapixels_2.1.0-1+sm8450.3_arm64.deb",
+        "runtime_deb": "megapixels_2.1.0-1+sm8450.4_arm64.deb",
         "dev_debs": [],
         "pkgdir_deb": None,
         "changelog": (
+            "megapixels (2.1.0-1+sm8450.4) forky; urgency=medium\n\n"
+            "  * Fix AE control sync, mode exposure scaling, BlackLevel=64, and EXIF\n"
+            "    ExposureTime/ISO tags (omnipha/linux-qualcomm-sm8450#124).\n\n"
+            " -- Gregor Sprint <gregor@sprintcx.de>  Wed, 16 Dec 2026 09:06:00 +0000\n\n"
             "megapixels (2.1.0-1+sm8450.3) forky; urgency=medium\n\n"
             "  * Propagate CalibrationIlluminant1/2 into DNG output, reject corrupt .dcp\n"
             "    calibrations, and free tone_curve across camera switches\n"

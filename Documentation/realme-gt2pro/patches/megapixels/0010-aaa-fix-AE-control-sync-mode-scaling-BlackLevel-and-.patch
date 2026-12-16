@@ -1,0 +1,783 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Wed, 16 Dec 2026 09:05:00 +0000
+Subject: [PATCH] aaa: fix AE control sync, mode scaling, BlackLevel, and EXIF tags
+
+Remove the conflicting duplicate do_aaa() loop in io_pipeline.c and
+preserve value_req/exposure.min across main/io/process state transfers
+so small-range gains (such as s5kjn1 1..64) are not reset or stuck.
+Skip AE updates during capture bursts, clamp L/Expose - at
+exposure_limit to prevent oscillation, compute real sec_per_line from
+V4L2 HBLANK and PIXEL_RATE, scale exposure when switching between
+binned preview and full-res capture modes (imx615), and emit
+BlackLevel=64, ExposureTime, and ISO in save_dng().
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/src/camera.c b/src/camera.c
+--- a/src/camera.c
++++ b/src/camera.c
+@@ -779,6 +779,24 @@
+         return v;
+ }
+ 
++int64_t
++mp_camera_control_get_int64(MPControl *control)
++{
++        struct v4l2_ext_control ctrl = {};
++        ctrl.id = control->id;
++
++        struct v4l2_ext_controls ctrls = {
++                .ctrl_class = 0,
++                .which = V4L2_CTRL_WHICH_CUR_VAL,
++                .count = 1,
++                .controls = &ctrl,
++        };
++        if (xioctl(control->fd, VIDIOC_G_EXT_CTRLS, &ctrls) == -1) {
++                return 0;
++        }
++        return ctrl.value64;
++}
++
+ bool
+ mp_camera_control_try_boolean(MPControl *control, bool *v)
+ {
+diff --git a/src/camera.h b/src/camera.h
+--- a/src/camera.h
++++ b/src/camera.h
+@@ -65,6 +65,7 @@
+ bool mp_camera_control_try_int32(MPControl *control, int32_t *v);
+ bool mp_camera_control_set_int32(MPControl *control, int32_t v);
+ int32_t mp_camera_control_get_int32(MPControl *control);
++int64_t mp_camera_control_get_int64(MPControl *control);
+ // set the value in the background, discards result
+ pid_t mp_camera_control_set_int32_bg(MPCamera *camera, MPControl *control, int32_t v);
+ 
+diff --git a/src/io_pipeline.c b/src/io_pipeline.c
+--- a/src/io_pipeline.c
++++ b/src/io_pipeline.c
+@@ -25,12 +25,54 @@
+ static bool pipeline_changed = true;
+ 
+ typedef struct invoke_set_control {
+-        MPControl *control;
++        MPControl control;
+         int32_t int_value;
+         bool bool_value;
+ } invoke_set_control;
+ 
+ static void
++query_timing_and_exposure_bounds(const libmegapixels_mode *mode)
++{
++        if (!state_io.camera || state_io.camera->sensor_fd <= 0 || !mode) {
++                state_io.sec_per_line = 0.0;
++                return;
++        }
++
++        MPControl exp_ctrl = { 0 };
++        if (mp_camera_query_control(
++                    state_io.camera->sensor_fd, V4L2_CID_EXPOSURE, &exp_ctrl)) {
++                state_io.exposure.control = exp_ctrl;
++                state_io.exposure.min = exp_ctrl.min;
++                state_io.exposure.max = exp_ctrl.max;
++                state_io.exposure.value =
++                        mp_camera_control_get_int32(&state_io.exposure.control);
++                if (!state_io.exposure.manual) {
++                        state_io.exposure.value_req = state_io.exposure.value;
++                }
++        }
++
++        double line_time = 0.0;
++        MPControl hblank_ctrl = { 0 };
++        MPControl prate_ctrl = { 0 };
++        if (mp_camera_query_control(
++                    state_io.camera->sensor_fd, V4L2_CID_HBLANK, &hblank_ctrl) &&
++            mp_camera_query_control(
++                    state_io.camera->sensor_fd, V4L2_CID_PIXEL_RATE, &prate_ctrl)) {
++                int32_t hblank = mp_camera_control_get_int32(&hblank_ctrl);
++                int64_t pixel_rate = mp_camera_control_get_int64(&prate_ctrl);
++                if (pixel_rate > 0 && mode->width + hblank > 0) {
++                        line_time = (double)(mode->width + hblank) /
++                                    (double)pixel_rate;
++                }
++        }
++        if (line_time <= 0.0 && mode->height > 0) {
++                int rate = mode->rate > 0 ? mode->rate : 30;
++                line_time = 1.0 / ((double)mode->height * (double)rate);
++        }
++        state_io.sec_per_line = line_time;
++}
++
++static void
+ setup(MPPipeline *pipeline, const void *data)
+ {
+         prctl(PR_SET_NAME, "megapixels-io", NULL, NULL, NULL);
+@@ -108,16 +150,25 @@
+         if (!state_io.gain.manual && state_io.gain.control.id) {
+                 state_io.gain.value =
+                         mp_camera_control_get_int32(&state_io.gain.control);
++                state_io.gain.value_req = state_io.gain.value;
++        }
++
++        if (!state_io.dgain.manual && state_io.dgain.control.id) {
++                state_io.dgain.value =
++                        mp_camera_control_get_int32(&state_io.dgain.control);
++                state_io.dgain.value_req = state_io.dgain.value;
+         }
+ 
+         if (!state_io.exposure.manual && state_io.exposure.control.id) {
+                 state_io.exposure.value =
+                         mp_camera_control_get_int32(&state_io.exposure.control);
++                state_io.exposure.value_req = state_io.exposure.value;
+         }
+ 
+         if (!state_io.focus.manual && state_io.focus.control.id) {
+                 state_io.focus.value =
+                         mp_camera_control_get_int32(&state_io.focus.control);
++                state_io.focus.value_req = state_io.focus.value;
+         }
+ 
+         float balance_red = 1.0f;
+@@ -142,6 +193,7 @@
+                 .gain.control = state_io.gain.control,
+                 .gain.auto_control = state_io.gain.auto_control,
+                 .gain.value = state_io.gain.value,
++                .gain.value_req = state_io.gain.value_req,
+                 .gain.max = state_io.gain.max,
+                 .gain.min = state_io.gain.min,
+                 .gain.manual = state_io.gain.manual,
+@@ -149,6 +201,7 @@
+                 .dgain.control = state_io.dgain.control,
+                 .dgain.auto_control = state_io.dgain.auto_control,
+                 .dgain.value = state_io.dgain.value,
++                .dgain.value_req = state_io.dgain.value_req,
+                 .dgain.max = state_io.dgain.max,
+                 .dgain.min = state_io.dgain.min,
+                 .dgain.manual = state_io.dgain.manual,
+@@ -156,9 +209,13 @@
+                 .exposure.control = state_io.exposure.control,
+                 .exposure.auto_control = state_io.exposure.auto_control,
+                 .exposure.value = state_io.exposure.value,
++                .exposure.value_req = state_io.exposure.value_req,
++                .exposure.min = state_io.exposure.min,
+                 .exposure.max = state_io.exposure.max,
+                 .exposure.manual = state_io.exposure.manual,
+ 
++                .sec_per_line = state_io.sec_per_line,
++
+                 .focus.control = state_io.focus.control,
+                 .focus.auto_control = state_io.focus.auto_control,
+                 .focus.value = state_io.focus.value,
+@@ -192,17 +249,38 @@
+ }
+ 
+ static void
++sync_control_state(controlstate *cs, uint32_t id, int32_t value)
++{
++        if (cs->control.id == id) {
++                cs->value = value;
++                cs->value_req = value;
++        }
++}
++
++static void
+ set_control_int32(MPPipeline *pipeline, const void *data)
+ {
+         const invoke_set_control *control_data = (const invoke_set_control *)data;
+-        mp_camera_control_set_int32(control_data->control, control_data->int_value);
++        if (!control_data->control.id || control_data->control.fd <= 0) {
++                return;
++        }
++        MPControl ctrl = control_data->control;
++        mp_camera_control_set_int32(&ctrl, control_data->int_value);
++        int32_t actual = mp_camera_control_get_int32(&ctrl);
++        sync_control_state(&state_io.gain, ctrl.id, actual);
++        sync_control_state(&state_io.dgain, ctrl.id, actual);
++        sync_control_state(&state_io.exposure, ctrl.id, actual);
++        sync_control_state(&state_io.focus, ctrl.id, actual);
+ }
+ 
+ void
+-mp_io_pipeline_set_control_int32(MPControl *control, uint32_t value)
++mp_io_pipeline_set_control_int32(const MPControl *control, int32_t value)
+ {
++        if (!control || !control->id) {
++                return;
++        }
+         invoke_set_control data = { 0 };
+-        data.control = control;
++        data.control = *control;
+         data.int_value = value;
+ 
+         mp_pipeline_invoke(
+@@ -230,11 +308,43 @@
+         state_io.burst_length = MAX(1, state_io.burst_length);
+         state_io.captures_remaining = state_io.burst_length;
+ 
++        double prev_line_s = state_io.sec_per_line;
++        state_io.saved_preview_exposure =
++                state_io.exposure.control.id ?
++                        mp_camera_control_get_int32(&state_io.exposure.control) :
++                        state_io.exposure.value;
++
+         // Change camera mode for capturing
+         mp_process_pipeline_sync();
+         mp_camera_stop_capture(mpcamera);
+         struct v4l2_format format = { 0 };
+         libmegapixels_select_mode(state_io.camera, state_io.mode_capture, &format);
++        query_timing_and_exposure_bounds(state_io.mode_capture);
++
++        if (state_io.mode_capture && state_io.mode_preview &&
++            state_io.mode_capture != state_io.mode_preview &&
++            state_io.exposure.control.id && !state_io.exposure.manual &&
++            prev_line_s > 0.0 && state_io.sec_per_line > 0.0 &&
++            state_io.mode_preview->width > 0 && state_io.mode_preview->height > 0) {
++                double area_ratio =
++                        ((double)state_io.mode_capture->width *
++                         (double)state_io.mode_capture->height) /
++                        ((double)state_io.mode_preview->width *
++                         (double)state_io.mode_preview->height);
++                double target_time =
++                        (double)state_io.saved_preview_exposure * prev_line_s *
++                        area_ratio;
++                int32_t scaled_exp =
++                        (int32_t)llround(target_time / state_io.sec_per_line);
++                if (scaled_exp < state_io.exposure.min)
++                        scaled_exp = state_io.exposure.min;
++                if (scaled_exp > state_io.exposure.max)
++                        scaled_exp = state_io.exposure.max;
++                mp_camera_control_set_int32(&state_io.exposure.control, scaled_exp);
++                state_io.exposure.value =
++                        mp_camera_control_get_int32(&state_io.exposure.control);
++                state_io.exposure.value_req = state_io.exposure.value;
++        }
+         state_io.flush_pipeline = true;
+ 
+         mp_camera_start_capture(mpcamera);
+@@ -373,51 +483,6 @@
+ }
+ 
+ static void
+-do_aaa()
+-{
+-        bool auto_exposure =
+-                !state_io.exposure.manual && state_io.exposure.auto_control.id == 0;
+-
+-        if (auto_exposure) {
+-                int direction = state_io.stats.exposure;
+-                int step = 0;
+-                if (direction > 0) {
+-                        // Preview is too dark
+-
+-                        // Try raising the exposure time first
+-                        if (state_io.exposure.value < state_io.exposure.max) {
+-                                step = state_io.exposure.value / 16;
+-                                state_io.exposure.value_req =
+-                                        state_io.exposure.value + (step * direction);
+-                                printf("Expose + %d\n", state_io.exposure.value_req);
+-                        } else {
+-                                // Raise sensor gain if exposure limit is hit
+-                                step = state_io.gain.value / 16;
+-                                state_io.gain.value_req =
+-                                        state_io.gain.value + (step * direction);
+-                                printf("Gain + %d\n", state_io.gain.value_req);
+-                        }
+-                } else if (direction < 0) {
+-                        // Preview is too bright
+-
+-                        // Lower the sensor gain first to have less noise
+-                        if (state_io.gain.value > 0) {
+-                                step = state_io.gain.value / 16;
+-                                state_io.gain.value_req =
+-                                        state_io.gain.value + (step * direction);
+-                                printf("Gain - %d\n", state_io.gain.value_req);
+-                        } else {
+-                                // Shorten the exposure time to go even darker
+-                                step = state_io.exposure.value / 16;
+-                                state_io.exposure.value_req =
+-                                        state_io.exposure.value + (step * direction);
+-                                printf("Expose - %d\n", state_io.exposure.value_req);
+-                        }
+-                }
+-        }
+-}
+-
+-static void
+ on_frame(MPBuffer buffer, void *_data)
+ {
+         // Don't process frame when the window is not active, unless we're capturing
+@@ -430,8 +495,7 @@
+ 
+         pipeline_changed = true;
+ 
+-        // Only update controls right after a frame was captured
+-        do_aaa();
++        // Only update manual controls right after a frame was captured
+         update_controls();
+ 
+         // When the mode is switched while capturing we get a couple blank frames,
+@@ -493,6 +557,25 @@
+                         struct v4l2_format format = { 0 };
+                         libmegapixels_select_mode(
+                                 state_io.camera, state_io.mode_preview, &format);
++                        query_timing_and_exposure_bounds(state_io.mode_preview);
++                        if (state_io.mode_capture && state_io.mode_preview &&
++                            state_io.mode_capture != state_io.mode_preview &&
++                            state_io.exposure.control.id &&
++                            !state_io.exposure.manual &&
++                            state_io.saved_preview_exposure > 0) {
++                                int32_t rest_exp = state_io.saved_preview_exposure;
++                                if (rest_exp < state_io.exposure.min)
++                                        rest_exp = state_io.exposure.min;
++                                if (rest_exp > state_io.exposure.max)
++                                        rest_exp = state_io.exposure.max;
++                                mp_camera_control_set_int32(
++                                        &state_io.exposure.control, rest_exp);
++                                state_io.exposure.value =
++                                        mp_camera_control_get_int32(
++                                                &state_io.exposure.control);
++                                state_io.exposure.value_req =
++                                        state_io.exposure.value;
++                        }
+                         state_io.flush_pipeline = true;
+ 
+                         mp_camera_start_capture(mpcamera);
+@@ -555,8 +638,10 @@
+         if (state_io.gain.control.id) {
+                 state_io.gain.value =
+                         mp_camera_control_get_int32(&state_io.gain.control);
++                state_io.gain.value_req = state_io.gain.value;
+         } else {
+                 state_io.gain.value = 0;
++                state_io.gain.value_req = 0;
+         }
+ 
+         MPControl auto_gain_control;
+@@ -583,8 +668,10 @@
+         if (state_io.dgain.control.id) {
+                 state_io.dgain.value =
+                         mp_camera_control_get_int32(&state_io.dgain.control);
++                state_io.dgain.value_req = state_io.dgain.value;
+         } else {
+                 state_io.dgain.value = 0;
++                state_io.dgain.value_req = 0;
+         }
+ 
+         MPControl exposure_control;
+@@ -592,11 +679,17 @@
+                                     V4L2_CID_EXPOSURE,
+                                     &exposure_control)) {
+                 state_io.exposure.control = exposure_control;
++                state_io.exposure.min = exposure_control.min;
+                 state_io.exposure.max = exposure_control.max;
+                 state_io.exposure.value =
+                         mp_camera_control_get_int32(&exposure_control);
++                state_io.exposure.value_req = state_io.exposure.value;
+         } else {
+                 state_io.exposure.control.id = 0;
++                state_io.exposure.min = 0;
++                state_io.exposure.max = 0;
++                state_io.exposure.value = 0;
++                state_io.exposure.value_req = 0;
+         }
+ 
+         MPControl auto_exposure_control;
+@@ -631,6 +724,8 @@
+                 state_io.blue.control.id = 0;
+         }
+ 
++        state_io.stats.exposure = 0;
++        query_timing_and_exposure_bounds(state_io.mode_preview);
+         pipeline_changed = true;
+ }
+ 
+@@ -740,53 +835,61 @@
+         state_io.device_accel_rotation = new_state->device_accel_rotation;
+         state_io.device_accel_rotation_good = new_state->device_accel_rotation_good;
+ 
+-        if (state_io.camera) {
+-                state_io.gain.value = new_state->gain.value;
+-                state_io.gain.value_req = new_state->gain.value_req;
++        if (state_io.camera && !camera_changed) {
+                 state_io.gain.manual = new_state->gain.manual;
+                 state_io.gain.manual_req = new_state->gain.manual_req;
++                if (state_io.gain.manual_req) {
++                        state_io.gain.value = new_state->gain.value;
++                        state_io.gain.value_req = new_state->gain.value_req;
++                }
+ 
+-                state_io.dgain.value = new_state->dgain.value;
+-                state_io.dgain.value_req = new_state->dgain.value_req;
+                 state_io.dgain.manual = new_state->dgain.manual;
+                 state_io.dgain.manual_req = new_state->dgain.manual_req;
++                if (state_io.dgain.manual_req) {
++                        state_io.dgain.value = new_state->dgain.value;
++                        state_io.dgain.value_req = new_state->dgain.value_req;
++                }
+ 
+-                state_io.exposure.value = new_state->exposure.value;
+-                state_io.exposure.value_req = new_state->exposure.value_req;
+                 state_io.exposure.manual = new_state->exposure.manual;
+                 state_io.exposure.manual_req = new_state->exposure.manual_req;
++                if (state_io.exposure.manual_req) {
++                        state_io.exposure.value = new_state->exposure.value;
++                        state_io.exposure.value_req = new_state->exposure.value_req;
++                }
+ 
+-                state_io.focus.value = new_state->focus.value;
+-                state_io.focus.value_req = new_state->focus.value_req;
+                 state_io.focus.manual = new_state->focus.manual;
+                 state_io.focus.manual_req = new_state->focus.manual_req;
++                if (state_io.focus.manual_req) {
++                        state_io.focus.value = new_state->focus.value;
++                        state_io.focus.value_req = new_state->focus.value_req;
++                }
+ 
+                 state_io.flash_enabled = new_state->flash_enabled;
+-                if (!camera_changed) {
+-                        if (state_io.torch_supported &&
+-                            state_io.torch_enabled != new_state->torch_enabled) {
+-                                if (libmegapixels_torch_set(
+-                                            state_io.camera,
+-                                            new_state->torch_enabled) == 0) {
+-                                        state_io.torch_enabled =
+-                                                new_state->torch_enabled;
+-                                }
+-                        }
+-                        if (state_io.flash_led_count > 1 &&
+-                            state_io.flash_single != new_state->flash_single) {
+-                                state_io.flash_single = new_state->flash_single;
+-                                libmegapixels_flash_set_mode(
+-                                        state_io.camera,
+-                                        state_io.flash_single ?
+-                                                LIBMEGAPIXELS_FLASH_MODE_SINGLE :
+-                                                LIBMEGAPIXELS_FLASH_MODE_ALL);
++                if (state_io.torch_supported &&
++                    state_io.torch_enabled != new_state->torch_enabled) {
++                        if (libmegapixels_torch_set(
++                                    state_io.camera,
++                                    new_state->torch_enabled) == 0) {
++                                state_io.torch_enabled =
++                                        new_state->torch_enabled;
+                         }
+                 }
++                if (state_io.flash_led_count > 1 &&
++                    state_io.flash_single != new_state->flash_single) {
++                        state_io.flash_single = new_state->flash_single;
++                        libmegapixels_flash_set_mode(
++                                state_io.camera,
++                                state_io.flash_single ?
++                                        LIBMEGAPIXELS_FLASH_MODE_SINGLE :
++                                        LIBMEGAPIXELS_FLASH_MODE_ALL);
++                }
+ 
+                 state_io.stats.exposure = new_state->stats.exposure;
+                 state_io.stats.temp = new_state->stats.temp;
+                 state_io.stats.tint = new_state->stats.tint;
+                 state_io.stats.focus = new_state->stats.focus;
++        } else if (state_io.camera && camera_changed) {
++                state_io.flash_enabled = new_state->flash_enabled;
+         }
+ 
+         update_process_pipeline();
+diff --git a/src/io_pipeline.h b/src/io_pipeline.h
+--- a/src/io_pipeline.h
++++ b/src/io_pipeline.h
+@@ -10,7 +10,7 @@
+ 
+ void mp_io_pipeline_focus();
+ void mp_io_pipeline_capture();
+-void mp_io_pipeline_set_control_int32(MPControl *control, uint32_t value);
++void mp_io_pipeline_set_control_int32(const MPControl *control, int32_t value);
+ 
+ void mp_io_pipeline_release_buffer(uint32_t buffer_index);
+ 
+diff --git a/src/main.c b/src/main.c
+--- a/src/main.c
++++ b/src/main.c
+@@ -211,6 +211,7 @@
+         state.gain.control = new_state->gain.control;
+         state.gain.auto_control = new_state->gain.auto_control;
+         state.gain.value = new_state->gain.value;
++        state.gain.value_req = new_state->gain.value_req;
+         state.gain.max = new_state->gain.max;
+         state.gain.min = new_state->gain.min;
+         state.gain.manual = new_state->gain.manual;
+@@ -218,6 +219,7 @@
+         state.dgain.control = new_state->dgain.control;
+         state.dgain.auto_control = new_state->dgain.auto_control;
+         state.dgain.value = new_state->dgain.value;
++        state.dgain.value_req = new_state->dgain.value_req;
+         state.dgain.max = new_state->dgain.max;
+         state.dgain.min = new_state->dgain.min;
+         state.dgain.manual = new_state->dgain.manual;
+@@ -225,12 +227,15 @@
+         state.exposure.control = new_state->exposure.control;
+         state.exposure.auto_control = new_state->exposure.auto_control;
+         state.exposure.value = new_state->exposure.value;
++        state.exposure.value_req = new_state->exposure.value_req;
++        state.exposure.min = new_state->exposure.min;
+         state.exposure.max = new_state->exposure.max;
+         state.exposure.manual = new_state->exposure.manual;
+ 
+         state.focus.control = new_state->focus.control;
+         state.focus.auto_control = new_state->focus.auto_control;
+         state.focus.value = new_state->focus.value;
++        state.focus.value_req = new_state->focus.value_req;
+         state.focus.max = new_state->focus.max;
+         state.focus.manual = new_state->focus.manual;
+ 
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -517,7 +517,7 @@
+ update_exp(controlstate *control, int direction)
+ {
+ 	int step = 0;
+-	int min_step = 4;
++	int min_step = (control->value < 16) ? 1 : 4;
+ 
+ 	step = control->value / 4;
+ 	step = step < min_step ? min_step : step;
+@@ -528,6 +528,9 @@
+ 
+ static double sec_per_line()
+ {
++	if (state_proc.sec_per_line > 0.0) {
++		return state_proc.sec_per_line;
++	}
+   	/* FIXME: may be approximate -- width/height should include blank areas */
+ 	double PCK = state_proc.mode->width * state_proc.mode->height * 30;
+ 	return state_proc.mode->width / PCK;
+@@ -608,9 +611,14 @@
+                         // Try raising the exposure time first
+                         if (state_proc.exposure.value < exposure_limit) {
+ 				update_exp(&state_proc.exposure, direction);
++				if (state_proc.exposure.value_req > exposure_limit &&
++				    exposure_limit >= state_proc.exposure.min) {
++					state_proc.exposure.value_req = exposure_limit;
++				}
+                                 printf("Expose + %d\n",
+                                        state_proc.exposure.value_req);
+-                        } else if (state_proc.gain.value < state_proc.gain.max) {
++                        } else if (state_proc.gain.control.id &&
++                                   state_proc.gain.value < state_proc.gain.max) {
+                                 // Raise sensor gain if exposure limit is hit
+ 				update_exp(&state_proc.gain, direction);
+                                 printf("Gain + %d\n", state_proc.gain.value_req);
+@@ -618,7 +626,8 @@
+ 				update_exp(&state_proc.exposure, direction);
+                                 printf("L/Expose + %d\n",
+                                        state_proc.exposure.value_req);
+-                        } else if (state_proc.dgain.value < state_proc.dgain.max) {
++                        } else if (state_proc.dgain.control.id &&
++                                   state_proc.dgain.value < state_proc.dgain.max) {
+                                 // Raise sensor dgain if out of ananlog gain
+ 				update_exp(&state_proc.dgain, direction);
+                                 printf("D/Gain + %d\n", state_proc.dgain.value_req);
+@@ -628,14 +637,20 @@
+                 } else if (direction < 0) {
+                         // Preview is too bright
+                         // Lower the sensor gain first to have less noise
+-                        if (state_proc.dgain.value > state_proc.dgain.min) {
++                        if (state_proc.dgain.control.id &&
++                            state_proc.dgain.value > state_proc.dgain.min) {
+ 				update_exp(&state_proc.dgain, direction);
+-                                printf("D/Gain - %d\n", state_proc.gain.value_req);
++                                printf("D/Gain - %d\n", state_proc.dgain.value_req);
+ 			} else if (state_proc.exposure.value > exposure_limit) {
+ 				update_exp(&state_proc.exposure, direction);
++				if (state_proc.exposure.value_req < exposure_limit &&
++				    exposure_limit >= state_proc.exposure.min) {
++					state_proc.exposure.value_req = exposure_limit;
++				}
+                                 printf("L/Expose - %d\n",
+                                        state_proc.exposure.value_req);
+-			} else if (state_proc.gain.value > state_proc.gain.min) {
++			} else if (state_proc.gain.control.id &&
++			           state_proc.gain.value > state_proc.gain.min) {
+ 				update_exp(&state_proc.gain, direction);
+                                 printf("Gain - %d\n", state_proc.gain.value_req);
+                         } else {
+@@ -646,9 +661,18 @@
+                         }
+                 }
+ 
+-                update_control(&state_proc.gain);
+-                update_control(&state_proc.dgain);
+-                update_control(&state_proc.exposure);
++                if (state_proc.gain.control.id &&
++                    state_proc.gain.value_req != state_proc.gain.value) {
++                        update_control(&state_proc.gain);
++                }
++                if (state_proc.dgain.control.id &&
++                    state_proc.dgain.value_req != state_proc.dgain.value) {
++                        update_control(&state_proc.dgain);
++                }
++                if (state_proc.exposure.control.id &&
++                    state_proc.exposure.value_req != state_proc.exposure.value) {
++                        update_control(&state_proc.exposure);
++                }
+ 		//summarize();
+         }
+ 
+@@ -780,7 +804,7 @@
+         mp_process_pipeline_buffer_ref(output_buffer);
+         mp_main_set_preview(output_buffer);
+ 
+-        if (framecounter++ == 2) {
++        if (state_proc.captures_remaining == 0 && framecounter++ == 2) {
+                 framecounter = 0;
+                 process_aaa();
+         }
+@@ -1170,6 +1194,40 @@
+                 libdng_set_exposure_program(&dng, LIBDNG_EXPOSUREPROGRAM_MANUAL);
+         }
+ 
++        if (dng.whitelevel == 1023) {
++                libdng_set_black_level(&dng, 64.0f);
++        }
++        if (state_proc.exposure.value > 0) {
++                double exp_s = (double)state_proc.exposure.value * sec_per_line();
++                if (exp_s > 0.0) {
++                        libdng_set_exposure_time(&dng, (float)exp_s);
++                }
++        }
++        {
++                float again_mul = 1.0f;
++                float dgain_mul = 1.0f;
++                if (state_proc.gain.control.id) {
++                        if (state_proc.gain.min == 0 &&
++                            state_proc.gain.max < 1024 &&
++                            state_proc.gain.value < 1024) {
++                                again_mul = 1024.0f /
++                                            (1024.0f - (float)state_proc.gain.value);
++                        } else if (state_proc.gain.min > 0) {
++                                again_mul = (float)state_proc.gain.value /
++                                            (float)state_proc.gain.min;
++                        }
++                }
++                if (state_proc.dgain.control.id && state_proc.dgain.min > 0) {
++                        dgain_mul = (float)state_proc.dgain.value /
++                                    (float)state_proc.dgain.min;
++                }
++                uint32_t iso = (uint32_t)(100.0f * again_mul * dgain_mul + 0.5f);
++                if (iso < 100) {
++                        iso = 100;
++                }
++                libdng_set_iso(&dng, iso);
++        }
++
+         if (has_calibration) {
+                 libdng_set_color_matrix_1(
+                         &dng,
+@@ -1564,7 +1622,11 @@
+                 gles2_debayer_use(gles2_debayer);
+         }
+ 
+-        state_proc.blacklevel = 0.0f;
++        state_proc.blacklevel =
++                (state_proc.mode &&
++                 libmegapixels_format_bits_per_pixel(state_proc.mode->format) == 10) ?
++                        (64.0f / 1023.0f) :
++                        0.0f;
+         state_proc.red = 1.0f;
+         state_proc.blue = 1.0f;
+         gles2_debayer_configure(gles2_debayer,
+@@ -1595,6 +1657,7 @@
+         state_proc.gain.control = new_state->gain.control;
+         state_proc.gain.auto_control = new_state->gain.auto_control;
+         state_proc.gain.value = new_state->gain.value;
++        state_proc.gain.value_req = new_state->gain.value;
+         state_proc.gain.max = new_state->gain.max;
+         state_proc.gain.min = new_state->gain.min;
+         state_proc.gain.manual = new_state->gain.manual;
+@@ -1602,6 +1665,7 @@
+         state_proc.dgain.control = new_state->dgain.control;
+         state_proc.dgain.auto_control = new_state->dgain.auto_control;
+         state_proc.dgain.value = new_state->dgain.value;
++        state_proc.dgain.value_req = new_state->dgain.value;
+         state_proc.dgain.max = new_state->dgain.max;
+         state_proc.dgain.min = new_state->dgain.min;
+         state_proc.dgain.manual = new_state->dgain.manual;
+@@ -1609,15 +1673,20 @@
+         state_proc.exposure.control = new_state->exposure.control;
+         state_proc.exposure.auto_control = new_state->exposure.auto_control;
+         state_proc.exposure.value = new_state->exposure.value;
++        state_proc.exposure.value_req = new_state->exposure.value;
++        state_proc.exposure.min = new_state->exposure.min;
+         state_proc.exposure.max = new_state->exposure.max;
+         state_proc.exposure.manual = new_state->exposure.manual;
+ 
+         state_proc.focus.control = new_state->focus.control;
+         state_proc.focus.auto_control = new_state->focus.auto_control;
+         state_proc.focus.value = new_state->focus.value;
++        state_proc.focus.value_req = new_state->focus.value;
+         state_proc.focus.max = new_state->focus.max;
+         state_proc.focus.manual = new_state->focus.manual;
+ 
++        state_proc.sec_per_line = new_state->sec_per_line;
++
+         state_proc.has_auto_focus_start = new_state->has_auto_focus_start;
+ 
+         const bool output_changed =
+@@ -1657,6 +1726,7 @@
+         state_proc.torch_enabled = new_state->torch_enabled;
+ 
+         if (camera_changed) {
++                framecounter = 0;
+                 char cf[PATH_MAX];
+                 free_calibration(&state_proc.calibration);
+                 has_calibration = false;
+@@ -1693,6 +1763,12 @@
+         }
+ 
+ 	exposure_limit = 0.01 / sec_per_line();
++	if (state_proc.exposure.max > 0 && exposure_limit > state_proc.exposure.max) {
++		exposure_limit = state_proc.exposure.max;
++	}
++	if (exposure_limit < state_proc.exposure.min) {
++		exposure_limit = state_proc.exposure.min;
++	}
+ 	printf("Exposure limit: %d\n", exposure_limit);
+ 
+         mp_state_main new_main = {
+@@ -1722,6 +1798,7 @@
+                 .exposure.auto_control = state_proc.exposure.auto_control,
+                 .exposure.value = state_proc.exposure.value,
+                 .exposure.value_req = state_proc.exposure.value_req,
++                .exposure.min = state_proc.exposure.min,
+                 .exposure.max = state_proc.exposure.max,
+                 .exposure.manual = state_proc.exposure.manual,
+ 
+diff --git a/src/state.h b/src/state.h
+--- a/src/state.h
++++ b/src/state.h
+@@ -66,6 +66,7 @@
+         controlstate dgain;
+         controlstate exposure;
+         controlstate focus;
++        double sec_per_line;
+         controlstate red;
+         controlstate blue;
+         bool can_af_trigger;
+@@ -77,6 +78,7 @@
+         bool torch_enabled;
+ 
+         // State passed through to the process pipeline
++        int32_t saved_preview_exposure;
+         int preview_width;
+         int preview_height;
+         int device_rotation;
+@@ -113,6 +115,7 @@
+         bool is_capturing;
+ 
+         float balance[3];
++        double sec_per_line;
+         controlstate gain;
+         controlstate dgain;
+         controlstate exposure;
+-- 
+2.47.2

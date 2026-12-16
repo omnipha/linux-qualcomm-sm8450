@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Wed, 16 Dec 2026 09:05:00 +0000
+Subject: [PATCH] libdng: emit and read DNGTAG_BLACKLEVEL
+
+Add libdng_set_black_level() and blacklevel field to libdng_info,
+write DNGTAG_BLACKLEVEL in the raw SubIFD when blacklevel > 0, and
+read it back in libdng_read().
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/include/libdng.h b/include/libdng.h
+--- a/include/libdng.h
++++ b/include/libdng.h
+@@ -29,6 +29,7 @@
+ 		float analogbalance[3];
+ 		uint8_t cfapattern[4];
+ 		uint32_t whitelevel;
++		float blacklevel;
+ 
+ 		// Calibration data
+ 		float color_matrix_1[9];
+@@ -185,6 +186,9 @@
+ libdng_set_stride(libdng_info *dng, unsigned int stride);
+ 
+ EXPORT int
++libdng_set_black_level(libdng_info *dng, float blacklevel);
++
++EXPORT int
+ libdng_write(libdng_info *dng, const char *path, unsigned int width, unsigned int height, const uint8_t *data,
+ 	size_t length);
+ 
+diff --git a/src/libdng.c b/src/libdng.c
+--- a/src/libdng.c
++++ b/src/libdng.c
+@@ -81,6 +81,7 @@
+ 	dng->crop_factor = 1.0f;
+ 	dng->focal_length = 0.0f;
+ 	dng->frame_rate = 0.0f;
++	dng->blacklevel = 0.0f;
+ 
+ 	dng->distortion_a = 0.0f;
+ 	dng->distortion_b = 0.0f;
+@@ -445,6 +446,16 @@
+ }
+ 
+ int
++libdng_set_black_level(libdng_info *dng, float blacklevel)
++{
++	if (dng == NULL)
++		return 0;
++
++	dng->blacklevel = blacklevel;
++	return 1;
++}
++
++int
+ libdng_write(libdng_info *dng, const char *path, unsigned int width, unsigned int height, const uint8_t *data,
+ 	size_t length)
+ {
+@@ -602,6 +613,9 @@
+ 		TIFFSetField(tif, DNGTAG_CFAPATTERN, 4, dng->cfapattern);
+ 	}
+ 	TIFFSetField(tif, DNGTAG_WHITELEVEL, 1, &dng->whitelevel);
++	if (dng->blacklevel > 0.0f) {
++		TIFFSetField(tif, DNGTAG_BLACKLEVEL, 1, &dng->blacklevel);
++	}
+ 
+ 	size_t row_stride = (dng->needs_repack || dng->stride == 0) ? packed_stride : dng->stride;
+ 	for (uint32_t row = 0; row < height; row++) {
+@@ -777,6 +791,9 @@
+ 	} else {
+ 		dng->whitelevel = (1 << dng->bit_depth) - 1;
+ 	}
++	if (TIFFGetField(tif, DNGTAG_BLACKLEVEL, &count, &fvalues) == 1 && count > 0) {
++		dng->blacklevel = fvalues[0];
++	}
+ 	uint16_t photometric = 0;
+ 	if (TIFFGetField(tif, TIFFTAG_PHOTOMETRIC, &photometric) == 1 &&
+ 	    photometric == PHOTOMETRIC_LINEARRAW) {
+-- 
+2.47.2
