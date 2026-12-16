@@ -79,6 +79,31 @@ def build_synthetic_boot_v4(
     return bytes(hdr) + (b"\x00" * (k_aligned + r_aligned))
 
 
+def build_synthetic_vendor_boot_v4(vramdisk_size: int = 16, dtb_size: int = 16) -> bytes:
+    """Build a minimal synthetic Android Vendor Boot Image v4 payload in memory."""
+    v4 = struct.Struct("<8s5I2048sI16sIIQ4I")
+    hdr = bytearray(4096)
+    v4.pack_into(
+        hdr,
+        0,
+        b"VNDRBOOT",
+        4,             # header_version
+        4096,          # page_size
+        0, 0,          # kernel_addr, ramdisk_addr
+        vramdisk_size,
+        b"",           # cmdline
+        0,             # tags_addr
+        b"",           # name
+        v4.size,       # header_size
+        dtb_size,
+        0,             # dtb_addr
+        0, 0, 0, 0,    # vendor_ramdisk_table_size, entry_num, entry_size, bootconfig_size
+    )
+    vr_aligned = ((vramdisk_size + 4095) // 4096) * 4096
+    dtb_aligned = ((dtb_size + 4095) // 4096) * 4096
+    return bytes(hdr) + (b"\x00" * (vr_aligned + dtb_aligned))
+
+
 class KernelUpdatePanicGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -695,11 +720,15 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         root: Path,
         extra_args: list[str] | None = None,
         expect_no_flash: bool = False,
+        include_modules: bool = False,
     ) -> tuple[int, str, str]:
         work_dir = self.tmp / f"ota-work-{len(list(self.tmp.iterdir()))}"
         boot_dir = self.tmp / f"ota-boot-{len(list(self.tmp.iterdir()))}"
         backup_dir = self.tmp / f"ota-bkp-{len(list(self.tmp.iterdir()))}"
+        modules_dir = self.tmp / f"ota-mod-{len(list(self.tmp.iterdir()))}"
         boot_dir.mkdir(parents=True, exist_ok=True)
+        if include_modules:
+            modules_dir.mkdir(parents=True, exist_ok=True)
 
         argv = [
             "gt2pro-kernel-update",
@@ -707,16 +736,17 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             "--slot", "a",
             "--boot", str(boot_img),
             "--sha256sums", str(dist_dir / "SHA256SUMS"),
-            "--no-modules",
+            *([] if include_modules else ["--no-modules"]),
             "--work-dir", str(work_dir),
             "--boot-dir", str(boot_dir),
             "--backup-dir", str(backup_dir),
-            "--modules-dir", str(self.tmp / "unused-modules"),
+            "--modules-dir", str(modules_dir),
             *(extra_args or []),
         ]
 
         real_run = subprocess.run
         real_access = os.access
+        subproc_calls: list[list[str]] = []
 
         def wrapped_access(path: str | bytes | os.PathLike[str], mode: int, *args, **kwargs) -> bool:
             if os.fspath(path) == "/etc/systemd/system":
@@ -724,6 +754,7 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             return real_access(path, mode, *args, **kwargs)
 
         def wrapped_run(cmd, *args, **kwargs):
+            subproc_calls.append(list(cmd) if isinstance(cmd, list) else [str(cmd)])
             if isinstance(cmd, list) and len(cmd) >= 3 and cmd[1:3] == ["--root", "/"]:
                 if not str(cmd[0]).startswith(str(work_dir)):
                     raise AssertionError(f"unexpected sync binary outside work_dir: {cmd[0]}")
@@ -731,19 +762,36 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
             return real_run(cmd, *args, **kwargs)
 
         with mock.patch.object(self.mod, "resolve_partition", return_value=("/dev/null", 100 * 1024 * 1024)), \
-             mock.patch.object(self.mod, "backup_partition", return_value="0" * 64), \
+             mock.patch.object(self.mod, "backup_partition", return_value="0" * 64) as backup_mock, \
              mock.patch.object(self.mod, "flash_partition_verified", return_value=None) as flash_mock, \
+             mock.patch.object(self.mod, "install_modules", wraps=self.mod.install_modules) as modules_mock, \
+             mock.patch.object(self.mod, "extract_boot_v4_parts", wraps=self.mod.extract_boot_v4_parts) as ext_boot_mock, \
+             mock.patch.object(self.mod, "extract_vendor_boot_v4_dtb", wraps=self.mod.extract_vendor_boot_v4_dtb) as ext_vboot_mock, \
              mock.patch.object(self.mod.os, "geteuid", return_value=0), \
-             mock.patch.object(self.mod.os, "sync", return_value=None), \
+             mock.patch.object(self.mod.os, "sync", return_value=None) as sync_mock, \
              mock.patch.object(self.mod.os, "access", side_effect=wrapped_access), \
              mock.patch.object(self.mod.subprocess, "run", side_effect=wrapped_run), \
+             mock.patch.object(self.mod.subprocess, "Popen", wraps=subprocess.Popen) as popen_mock, \
              mock.patch.object(sys, "argv", argv):
             out = io.StringIO()
             err = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = self.mod.main()
         if expect_no_flash:
+            backup_mock.assert_not_called()
             flash_mock.assert_not_called()
+            modules_mock.assert_not_called()
+            ext_boot_mock.assert_not_called()
+            ext_vboot_mock.assert_not_called()
+            sync_mock.assert_not_called()
+            popen_mock.assert_not_called()
+            self.assertEqual(subproc_calls, [])
+            self.assertEqual(list(boot_dir.iterdir()), [])
+            self.assertFalse(backup_dir.exists())
+            if include_modules:
+                self.assertEqual(list(modules_dir.iterdir()), [])
+            else:
+                self.assertFalse(modules_dir.exists())
         return rc, out.getvalue(), err.getvalue()
 
     def test_version_ordered_install_keeps_newer_and_upgrades_older(self) -> None:
@@ -1185,6 +1233,100 @@ class RootfsSyncKernelUpdateRegressionTests(unittest.TestCase):
         ext_sym.symlink_to("gt2pro-rootfs-sync")
         with self.assertRaisesRegex(ValueError, "missing or not a regular file"):
             self.mod.validate_extracted_rootfs_sync(str(ext_sym), None)
+
+        # F. Full multi-artifact OTA (boot + vendor_boot + modules + stale rootfs-sync):
+        #    prove zero backup/flash/boot-dir/module/sync writes happen before refusal.
+        dist_full = self.tmp / "full-stale-dist"
+        dist_full.mkdir()
+        full_boot = dist_full / "boot.img"
+        full_boot.write_bytes(build_synthetic_boot_v4("console=tty0 panic=120 reboot=cold"))
+        full_vboot = dist_full / "vendor_boot.img"
+        full_vboot.write_bytes(build_synthetic_vendor_boot_v4())
+        full_mod_sha = make_rootfs_sync_tar_gz(
+            dist_full / "modules.tar.gz",
+            {"7.3.0-test/modules.dep": (b"", 0o644)},
+        )
+        full_sync_sha = make_rootfs_sync_tar_gz(
+            dist_full / "rootfs-sync.tar.gz",
+            {
+                "gt2pro-kernel-update": (self._synthetic_updater(7, "stale"), 0o755),
+                "gt2pro-rootfs-sync": (b"#!/bin/sh\nexit 0\n", 0o755),
+            },
+        )
+        (dist_full / "SHA256SUMS").write_text(
+            f"{sha256_file(full_boot)}  boot.img\n"
+            f"{sha256_file(full_vboot)}  vendor_boot.img\n"
+            f"{full_mod_sha}  modules.tar.gz\n"
+            f"{full_sync_sha}  rootfs-sync.tar.gz\n",
+            encoding="utf-8",
+        )
+        root_full_refuse = self._prepare_root("root-full-stale-refuse")
+        (root_full_refuse / "usr/local/sbin/gt2pro-kernel-update").write_bytes(self.current_bytes)
+        rc, _out, err = self._run_ota_against_synthetic_root(
+            dist_dir=dist_full,
+            boot_img=full_boot,
+            root=root_full_refuse,
+            extra_args=["--vendor-boot", str(full_vboot)],
+            expect_no_flash=True,
+            include_modules=True,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("lacks '# gt2pro-rootfs-sync-version: <N>'", err)
+
+        # G. Real CLI subprocess execution of SCRIPT (--dry-run refusal, --no-rootfs-sync, --allow-old-rootfs-sync).
+        cli_runner = (
+            "import importlib.machinery, importlib.util, sys\n"
+            "from unittest import mock\n"
+            "loader = importlib.machinery.SourceFileLoader('gt2pro_kernel_update', sys.argv[1])\n"
+            "spec = importlib.util.spec_from_loader('gt2pro_kernel_update', loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "sys.argv = [sys.argv[1], *sys.argv[2:]]\n"
+            "with mock.patch.object(mod, 'resolve_partition', return_value=('/dev/null', 100 * 1024 * 1024)):\n"
+            "    raise SystemExit(mod.main())\n"
+        )
+        for cli_extra, exp_rc, exp_out_sub, exp_err_sub in (
+            ([], 1, "", "--allow-old-rootfs-sync"),
+            (["--no-rootfs-sync"], 0, "OTA_DRY_RUN_OK", ""),
+            (["--allow-old-rootfs-sync"], 0, "OTA_DRY_RUN_OK", ""),
+        ):
+            with self.subTest(cli_dry_run=cli_extra or ["default"]):
+                cli_res = subprocess.run(
+                    [
+                        sys.executable, "-c", cli_runner, str(SCRIPT),
+                        "--dry-run", "--slot", "a",
+                        "--boot", str(full_boot),
+                        "--vendor-boot", str(full_vboot),
+                        "--sha256sums", str(dist_full / "SHA256SUMS"),
+                        "--work-dir", str(self.tmp / f"cli-work-{len(cli_extra)}"),
+                        *cli_extra,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cli_res.returncode, exp_rc, cli_res.stderr)
+                if exp_out_sub:
+                    self.assertIn(exp_out_sub, cli_res.stdout)
+                if exp_err_sub:
+                    self.assertIn(exp_err_sub, cli_res.stderr)
+
+        if Path("/dev/disk/by-partlabel/boot_a").exists() and Path("/dev/disk/by-partlabel/vendor_boot_a").exists():
+            direct_res = subprocess.run(
+                [
+                    str(SCRIPT),
+                    "--dry-run", "--slot", "a",
+                    "--boot", str(full_boot),
+                    "--vendor-boot", str(full_vboot),
+                    "--sha256sums", str(dist_full / "SHA256SUMS"),
+                    "--work-dir", str(self.tmp / "cli-direct-refuse"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(direct_res.returncode, 1)
+            self.assertIn("--allow-old-rootfs-sync", direct_res.stderr)
 
     def test_update_rootfs_sync_refreshes_bundle_and_checksums(self) -> None:
         out_dir = self.tmp / "out"

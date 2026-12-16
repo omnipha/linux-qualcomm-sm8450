@@ -82,7 +82,11 @@ def _tar_member_relpath(name: str) -> str:
 
 
 def parse_rootfs_sync_version(payload: bytes, source: str) -> tuple[int, str]:
-    """Validate bundled gt2pro-rootfs-sync freshness via version header or known SHA-256."""
+    """Validate bundled gt2pro-rootfs-sync compatibility/freshness via version header or known SHA-256.
+
+    The version header is a writable compatibility/freshness signal (not cryptographic authenticity)
+    accepting any integer N >= MIN_ROOTFS_SYNC_VERSION for forward compatibility with future bundles.
+    """
     try:
         text = payload.decode("utf-8")
     except UnicodeDecodeError as exc:
