@@ -2,6 +2,8 @@
 
 Upstream tracking document and patch series for [issue #116](https://github.com/omnipha/linux-qualcomm-sm8450/issues/116) on `mb009` (`RMX3300`, SM8450).
 
+> **Current live state (`mb009`, `2026-12-17`):** Live packages are `megapixels 2.1.0-1+sm8450.7`, `libmegapixels1 0.2.3-1+sm8450.4`, and `libdng1 0.2.2-1+sm8450.3` (`dpkg -V` clean, `LD_PRELOAD` unset via the version-gated wrapper). Since `#111` (`a33e29d63`, `gt2pro_gc02m1` boot overlay without changing `vendor_boot_a`), live `gc02m1 10-0037` reports `SRGGB10_1X10`/`1600x1200` (`galaxycore,gc02m1`) and `IMG20261217071841` writes Bayer `RGGB` (`CFAPattern2=0 1 1 2`, `dng_validate rc=0`). Earlier `2026-12-14`..`2026-12-16` grayscale/`Y10P`/`PHOTOMETRIC_LINEARRAW` macro sections below are historical; the generic `Y10P`/`LinearRaw` patches remain valid upstream features for other monochrome sensors, not the live GT 2 Pro macro path.
+
 ## Measured Package Baseline (`mb009`, `2026-12-14`)
 
 - **Kernel:** `7.3.0-g152c42579f3e` (commit `89630982c`)
@@ -341,7 +343,7 @@ Keep all five `/usr/local/lib/gt2pro-megapixels-*.so` libraries and `/usr/local/
 
 1. `megapixels` exits cleanly (`0` SIGSEGV in `libgallium`/`libLLVM` across repeated launches/quits) without `gt2pro-megapixels-quit-fix.so`.
 2. `imx615` (`3280x2464`, `6560x4928`) and `s5kjn1` (`4080x3072`) preview, DNG, and JPEG output are unskewed without `gt2pro-megapixels-stride-fix.so`.
-3. `gc02m1` (`1600x1200` `Y10P`) previews in grayscale and writes `PHOTOMETRIC_LINEARRAW` (`34892`) DNGs without `gt2pro-megapixels-mono-fix.so`.
+3. `gc02m1` (`10-0037`, live DT compatible `galaxycore,gc02m1` via `#111` `a33e29d63` / `gt2pro_gc02m1` boot overlay) runs on the live GT 2 Pro macro Bayer `RGGB` path (`SRGGB10_1X10`, `1600x1200`, `CFAPattern2=0 1 1 2`, `dng_validate rc=0`) without `gt2pro-megapixels-mono-fix.so`; the generic `Y10P`/`PHOTOMETRIC_LINEARRAW` patches (`libdng` `0002`, `libmegapixels` `0001`, `megapixels` `0003`) are retained for other monochrome sensors upstream, not as the acceptance test for this camera.
 4. `white:flash` + `amber:flash` dual (`2x`) / single (`1x`) strobe and torch (`brightness`) work and deterministically reset `flash_strobe=0` before hardware timeout without `gt2pro-megapixels-flash-fix.so`.
 5. `.dcp` calibration discovery searches `/proc/device-tree/compatible` entries across standard config directories without `gt2pro-megapixels-dcp-fix.so`.
 
