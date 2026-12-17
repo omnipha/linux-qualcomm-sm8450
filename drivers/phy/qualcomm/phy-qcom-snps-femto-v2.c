@@ -226,12 +226,47 @@ static int __maybe_unused qcom_snps_hsphy_runtime_resume(struct device *dev)
 	return qcom_snps_hsphy_resume(hsphy);
 }
 
+static void qcom_snps_hsphy_release_utmi_override(struct qcom_snps_hsphy *hsphy,
+						  const char *reason)
+{
+	u32 cfg0 = readl_relaxed(hsphy->base + USB2_PHY_USB_PHY_CFG0);
+	u32 ctrl2 = readl_relaxed(hsphy->base + USB2_PHY_USB_PHY_HS_PHY_CTRL2);
+
+	if (reason &&
+	    ((cfg0 & (UTMI_PHY_CMN_CTRL_OVERRIDE_EN |
+		      UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN)) ||
+	     (ctrl2 & USB2_SUSPEND_N_SEL)))
+		dev_info(hsphy->dev,
+			 "clearing latched UTMI override on %s (cfg0=%#x ctrl2=%#x)\n",
+			 reason, cfg0, ctrl2);
+
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_HS_PHY_CTRL2,
+				   USB2_SUSPEND_N_SEL, 0);
+
+	/*
+	 * Release both common and datapath UTMI overrides so DWC3 controls
+	 * opmode/termination/pulldowns instead of reset-latched UTMI_CTRL0..4.
+	 */
+	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
+				   UTMI_PHY_CMN_CTRL_OVERRIDE_EN |
+				   UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN, 0);
+}
+
 static int qcom_snps_hsphy_set_mode(struct phy *phy, enum phy_mode mode,
 				    int submode)
 {
 	struct qcom_snps_hsphy *hsphy = phy_get_drvdata(phy);
 
 	hsphy->mode = mode;
+
+	/*
+	 * DWC3 calls phy_init() only once at probe, while firmware/sink APSD
+	 * or detach cycles can re-latch UTMI overrides. Clear them on every
+	 * role transition once the PHY is initialized.
+	 */
+	if (hsphy->phy_initialized)
+		qcom_snps_hsphy_release_utmi_override(hsphy, "set_mode");
+
 	return 0;
 }
 
@@ -458,16 +493,7 @@ static int qcom_snps_hsphy_init(struct phy *phy)
 	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_UTMI_CTRL5,
 					POR, 0);
 
-	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_HS_PHY_CTRL2,
-					USB2_SUSPEND_N_SEL, 0);
-
-	/*
-	 * Release both common and datapath UTMI overrides so DWC3 controls
-	 * opmode/termination/pulldowns instead of reset-latched UTMI_CTRL0..4.
-	 */
-	qcom_snps_hsphy_write_mask(hsphy->base, USB2_PHY_USB_PHY_CFG0,
-					UTMI_PHY_CMN_CTRL_OVERRIDE_EN |
-					UTMI_PHY_DATAPATH_CTRL_OVERRIDE_EN, 0);
+	qcom_snps_hsphy_release_utmi_override(hsphy, NULL);
 
 	hsphy->phy_initialized = true;
 
