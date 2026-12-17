@@ -9,6 +9,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -16,6 +17,8 @@
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/thermal.h>
 #include <linux/math.h>
 #include <linux/units.h>
@@ -105,6 +108,9 @@ enum qcom_battmgr_variant {
 #define USB_ADAP_TYPE			7
 #define USB_MOISTURE_DET_EN		8
 #define USB_MOISTURE_DET_STS		9
+#define USB_OPLUS_AP_OTG_ENABLE		14
+#define USB_OPLUS_OTG_SWITCH		15
+#define USB_OPLUS_OTG_VBUS_ENABLE	21
 
 #define BATTMGR_WLS_PROPERTY_GET	0x34
 #define BATTMGR_WLS_PROPERTY_SET	0x35
@@ -357,7 +363,13 @@ struct qcom_battmgr {
 	struct qcom_battmgr_wireless wireless;
 
 	struct work_struct enable_work;
+	struct work_struct otg_vbus_work;
 	struct delayed_work fallback_log_work;
+
+	struct notifier_block psy_nb;
+	spinlock_t otg_lock;
+	char ucsi_psy_name[64];
+	bool otg_vbus_enabled;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -1729,6 +1741,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		}
 		break;
 	case BATTMGR_BAT_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_SET:
 		property = le32_to_cpu(resp->intval.property);
 		if (payload_len != sizeof(resp->intval)) {
 			dev_warn(battmgr->dev,
@@ -1919,6 +1932,98 @@ static void qcom_battmgr_unregister_thermal(void *data)
 }
 #endif
 
+static struct power_supply *qcom_battmgr_find_ucsi_psy(struct qcom_battmgr *battmgr)
+{
+	char name[64];
+	unsigned long flags;
+
+	spin_lock_irqsave(&battmgr->otg_lock, flags);
+	strscpy(name, battmgr->ucsi_psy_name[0] ?
+		battmgr->ucsi_psy_name : "ucsi-source-psy-pmic_glink.ucsi.01",
+		sizeof(name));
+	spin_unlock_irqrestore(&battmgr->otg_lock, flags);
+
+	return power_supply_get_by_name(name);
+}
+
+static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr =
+		container_of(work, struct qcom_battmgr, otg_vbus_work);
+	struct power_supply *psy;
+	union power_supply_propval val;
+	bool want_vbus = false;
+	int ret;
+
+	if (!battmgr->service_up || !battmgr->has_oplus_chg_ctl)
+		return;
+
+	psy = qcom_battmgr_find_ucsi_psy(battmgr);
+	if (psy) {
+		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS,
+						&val);
+		power_supply_put(psy);
+		if (!ret)
+			want_vbus = (val.intval == POWER_SUPPLY_STATUS_DISCHARGING);
+	}
+
+	mutex_lock(&battmgr->lock);
+	if (battmgr->service_up && want_vbus != battmgr->otg_vbus_enabled) {
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_SET,
+						    USB_OPLUS_OTG_VBUS_ENABLE,
+						    want_vbus ? 1 : 0);
+		if (ret)
+			dev_warn(battmgr->dev,
+				 "failed to set Oplus OTG VBUS (%d): %d\n",
+				 want_vbus, ret);
+		else
+			battmgr->otg_vbus_enabled = want_vbus;
+	}
+	mutex_unlock(&battmgr->lock);
+}
+
+static int qcom_battmgr_psy_notifier(struct notifier_block *nb,
+				     unsigned long event, void *data)
+{
+	struct qcom_battmgr *battmgr =
+		container_of(nb, struct qcom_battmgr, psy_nb);
+	struct power_supply *psy = data;
+	unsigned long flags;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+	    !psy->desc->name)
+		return NOTIFY_OK;
+
+	if (strncmp(psy->desc->name, "ucsi-source-psy-", 16))
+		return NOTIFY_OK;
+
+	spin_lock_irqsave(&battmgr->otg_lock, flags);
+	strscpy(battmgr->ucsi_psy_name, psy->desc->name,
+		sizeof(battmgr->ucsi_psy_name));
+	spin_unlock_irqrestore(&battmgr->otg_lock, flags);
+
+	schedule_work(&battmgr->otg_vbus_work);
+	return NOTIFY_OK;
+}
+
+static void qcom_battmgr_unreg_otg_vbus(void *data)
+{
+	struct qcom_battmgr *battmgr = data;
+
+	power_supply_unreg_notifier(&battmgr->psy_nb);
+	cancel_work_sync(&battmgr->otg_vbus_work);
+
+	mutex_lock(&battmgr->lock);
+	if (battmgr->service_up && battmgr->has_oplus_chg_ctl &&
+	    battmgr->otg_vbus_enabled) {
+		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+					      USB_OPLUS_OTG_VBUS_ENABLE, 0);
+		battmgr->otg_vbus_enabled = false;
+	}
+	mutex_unlock(&battmgr->lock);
+}
+
 static void qcom_battmgr_enable_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
@@ -1933,6 +2038,7 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
 	if (!ret && battmgr->has_oplus_chg_ctl) {
 		int fcc_ret;
+		int otg_ret;
 
 		/*
 		 * Stock Oplus SM8450 ADSP firmware boots with oplus_chg_ctl FCC
@@ -1945,12 +2051,39 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 		if (fcc_ret)
 			dev_warn(battmgr->dev, "failed to set default FCC: %d\n",
 				 fcc_ret);
+
+		/*
+		 * Stock Oplus SM8450 ADSP firmware boots in Type-C sink_only
+		 * mode. USB_OPLUS_OTG_SWITCH returns early when a plug/CID is
+		 * already present at boot, so also set USB_OPLUS_AP_OTG_ENABLE
+		 * to keep DRP enabled and enable OTG VBUS only while UCSI
+		 * reports sourcing power.
+		 */
+		otg_ret = qcom_battmgr_request_property(battmgr,
+							BATTMGR_USB_PROPERTY_SET,
+							USB_OPLUS_AP_OTG_ENABLE,
+							1);
+		if (otg_ret)
+			dev_warn(battmgr->dev,
+				 "failed to enable AP OTG state: %d\n", otg_ret);
+
+		otg_ret = qcom_battmgr_request_property(battmgr,
+							BATTMGR_USB_PROPERTY_SET,
+							USB_OPLUS_OTG_SWITCH,
+							1);
+		if (otg_ret)
+			dev_warn(battmgr->dev,
+				 "failed to enable Oplus OTG switch: %d\n",
+				 otg_ret);
 	}
 	mutex_unlock(&battmgr->lock);
 	if (ret) {
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 		return;
 	}
+
+	if (battmgr->has_oplus_chg_ctl)
+		schedule_work(&battmgr->otg_vbus_work);
 
 	qcom_battmgr_register_thermal(battmgr);
 	power_supply_changed(battmgr->bat_psy);
@@ -1970,6 +2103,7 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 		schedule_work(&battmgr->enable_work);
 	} else {
 		battmgr->service_up = false;
+		battmgr->otg_vbus_enabled = false;
 	}
 }
 
@@ -2029,7 +2163,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	psy_cfg_supply.num_supplicants = 1;
 
 	mutex_init(&battmgr->lock);
+	spin_lock_init(&battmgr->otg_lock);
 	init_completion(&battmgr->ack);
+	INIT_WORK(&battmgr->otg_vbus_work, qcom_battmgr_otg_vbus_worker);
+	battmgr->psy_nb.notifier_call = qcom_battmgr_psy_notifier;
 
 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
 	if (match)
@@ -2126,6 +2263,17 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 						       battmgr);
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
+
+	if (battmgr->has_oplus_chg_ctl) {
+		ret = power_supply_reg_notifier(&battmgr->psy_nb);
+		if (ret)
+			return ret;
+
+		ret = devm_add_action_or_reset(dev, qcom_battmgr_unreg_otg_vbus,
+					       battmgr);
+		if (ret)
+			return ret;
+	}
 
 	pmic_glink_client_register(battmgr->client);
 

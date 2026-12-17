@@ -1520,6 +1520,15 @@ def patch_add_mainline_nodes(dts: str) -> str:
 \t\t\tvdda-pll-supply = <0x577>;
 \t\t\tvdda18-supply = <0x57a>;
 \t\t\tvdda33-supply = <0x578>;
+\t\t\tqcom,squelch-detector-bp = <0xfffff7d6>;
+\t\t\tqcom,hs-disconnect-bp = <0x86c>;
+\t\t\tqcom,hs-amplitude-bp = <0xa6e>;
+\t\t\tqcom,pre-emphasis-duration-bp = <0x4e20>;
+\t\t\tqcom,pre-emphasis-amplitude-bp = <0x9c40>;
+\t\t\tqcom,hs-rise-fall-time-bp = <0xffffeffc>;
+\t\t\tqcom,hs-crossover-voltage-microvolt = <0xffff86e8>;
+\t\t\tqcom,hs-output-impedance-micro-ohms = <0x27ac40>;
+\t\t\tqcom,ls-fs-output-impedance-bp = <0x00>;
 \t\t\tphandle = <0x57b>;
 \t\t};
 
