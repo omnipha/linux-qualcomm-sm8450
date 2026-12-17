@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Thu, 17 Dec 2026 07:05:00 +0000
+Subject: [PATCH] postprocess: use -H 0 and gentler contrast to preserve chroma
+
+With non-unity AsShotNeutral WB multipliers (B_gain ~2.8-4.1 under warm
+indoor lighting) and clipped bright areas (e.g. lamps/windows at
+WhiteLevel=1023), `dcraw_emu -H 4` scales down linear exposure by
+max(pre_mul)/min(pre_mul) (~3-4x), halving CIE L* (45-61 -> 24-31) and
+cutting Lab C* by ~45-52%. Applying `-sigmoidal-contrast 6,50%` on top
+crushes shadow/midtone objects far below 50% further toward black (L* 3.2
+on a red pen, 7.2 on a red mug), dropping ROI Lab C* by 2.5x-4.1x
+relative to the decoded DNG.
+
+Switch dcraw_emu/dcraw highlight handling to `-H 0` (clip highlights,
+avoiding the WB-gain exposure drop) and soften `-sigmoidal-contrast` to
+`3,50%` so delivered JPEGs preserve DNG luminance and chroma.
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+ data/postprocess.sh | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/data/postprocess.sh b/data/postprocess.sh
+index 4a7b9f2..7c8d1e0 100755
+--- a/data/postprocess.sh	2026-12-17 07:05:38.736481163 +0000
++++ b/data/postprocess.sh	2026-12-17 07:05:38.749700675 +0000
+@@ -92,17 +92,17 @@
+ 
+ if [ -n "$DCRAW" ]; then
+ 	# +M		use embedded color matrix
+-	# -H 4		Recover highlights by rebuilding them
++	# -H 0		Clip highlights (avoid WB-gain exposure scaling drop)
+ 	# -o 1		Output in sRGB colorspace
+ 	# -q 3		Debayer with AHD algorithm
+ 	# -T		Output TIFF
+-	$DCRAW +M -H 4 -o 1 -q 3 -T "$@" "$MAIN_PICTURE.dng"
++	$DCRAW +M -H 0 -o 1 -q 3 -T "$@" "$MAIN_PICTURE.dng"
+ 
+ 	# If imagemagick is available, convert the tiff to jpeg and apply slight sharpening
+ 	if [ -n "$CONVERT" ];
+ 	then
+ 		if [ "$CONVERT" = "convert" ]; then
+-			convert "$MAIN_PICTURE.$TIFF_EXT" -sharpen 0x1.0 -sigmoidal-contrast 6,50% "$TARGET_NAME.jpg"
++			convert "$MAIN_PICTURE.$TIFF_EXT" -sharpen 0x1.0 -sigmoidal-contrast 3,50% "$TARGET_NAME.jpg"
+ 		else
+ 			# sadly sigmoidal contrast is not available in imagemagick
+ 			gm convert "$MAIN_PICTURE.$TIFF_EXT" -sharpen 0x1.0 "$TARGET_NAME.jpg"
+-- 
+2.47.2

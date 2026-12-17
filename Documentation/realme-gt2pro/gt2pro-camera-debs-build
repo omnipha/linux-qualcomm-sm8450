@@ -134,7 +134,7 @@ SOURCES = {
     },
     "megapixels": {
         "base_version": "2.1.0-1",
-        "target_version": "2.1.0-1+sm8450.6",
+        "target_version": "2.1.0-1+sm8450.7",
         "srcdir": "megapixels-2.1.0",
         "files": {
             "megapixels_2.1.0-1.dsc": "18245ac634557087b144a83b0daf7212d8f52e4051b435f1c67f523305a399f2",
@@ -142,10 +142,15 @@ SOURCES = {
             "megapixels_2.1.0-1.debian.tar.xz": "9e0847934ce4d2259ec9a01fb10daa49377f145a8a0a7559f74983a045e0e369",
         },
         "orig": "megapixels_2.1.0.orig.tar.gz",
-        "runtime_deb": "megapixels_2.1.0-1+sm8450.6_arm64.deb",
+        "runtime_deb": "megapixels_2.1.0-1+sm8450.7_arm64.deb",
         "dev_debs": [],
         "pkgdir_deb": None,
         "changelog": (
+            "megapixels (2.1.0-1+sm8450.7) forky; urgency=medium\n\n"
+            "  * Use dcraw_emu -H 0 and softer -sigmoidal-contrast 3,50% in\n"
+            "    postprocess.sh to preserve scene luminance and chroma\n"
+            "    (omnipha/linux-qualcomm-sm8450#124).\n\n"
+            " -- Gregor Sprint <gregor@sprintcx.de>  Thu, 17 Dec 2026 07:05:00 +0000\n\n"
             "megapixels (2.1.0-1+sm8450.6) forky; urgency=medium\n\n"
             "  * Skip -w camera white balance in postprocess.sh on monochrome\n"
             "    LinearRaw DNGs (omnipha/linux-qualcomm-sm8450#124).\n\n"
