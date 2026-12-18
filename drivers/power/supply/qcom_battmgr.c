@@ -104,6 +104,9 @@ enum qcom_battmgr_variant {
 #define BATT_OPLUS_AICL_9V_UV		7600000
 #define BATT_OPLUS_COOL_TEMP_TENTHS_C	50
 #define BATT_OPLUS_WARM_TEMP_TENTHS_C	450
+#define BATT_OPLUS_PD_CURR_MIN_UA	500000
+#define BATT_OPLUS_PD_SETTLE_DELAY	msecs_to_jiffies(1000)
+#define BATT_OPLUS_PD_SETTLE_RETRIES	30
 
 #define BATTMGR_USB_PROPERTY_GET	0x32
 #define BATTMGR_USB_PROPERTY_SET	0x33
@@ -373,6 +376,7 @@ struct qcom_battmgr {
 
 	struct work_struct enable_work;
 	struct work_struct otg_vbus_work;
+	struct delayed_work pd_retry_work;
 	struct delayed_work fallback_log_work;
 
 	struct notifier_block psy_nb;
@@ -380,7 +384,9 @@ struct qcom_battmgr {
 	char ucsi_psy_name[64];
 	bool otg_vbus_enabled;
 	bool pd_9v_confirmed;
+	bool pd_9v_wait_curr;
 	u8 pd_9v_attempts;
+	u8 pd_9v_curr_retries;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -2025,21 +2031,48 @@ static int qcom_battmgr_oplus_set_pd_icl(struct qcom_battmgr *battmgr,
 	return 0;
 }
 
+static void qcom_battmgr_oplus_defer_pd_curr(struct qcom_battmgr *battmgr,
+					     int ret)
+{
+	if (battmgr->pd_9v_curr_retries >= BATT_OPLUS_PD_SETTLE_RETRIES) {
+		battmgr->pd_9v_wait_curr = false;
+		battmgr->pd_9v_attempts = 2;
+		dev_info(battmgr->dev,
+			 "Oplus PD current_max unavailable (%u uA, ret=%d); keeping default FCC/ICL\n",
+			 battmgr->usb.current_max, ret);
+		return;
+	}
+
+	if (!battmgr->pd_9v_curr_retries)
+		dev_info(battmgr->dev,
+			 "Oplus PD current_max settling (%u uA); retrying 9V setup\n",
+			 battmgr->usb.current_max);
+
+	battmgr->pd_9v_wait_curr = true;
+	battmgr->pd_9v_curr_retries++;
+	schedule_delayed_work(&battmgr->pd_retry_work,
+			      BATT_OPLUS_PD_SETTLE_DELAY);
+}
+
 static void qcom_battmgr_oplus_configure_pd(struct qcom_battmgr *battmgr,
 					    bool is_pd)
 {
 	u32 target_icl_ua = BATT_OPLUS_PD_ICL_UA;
 	u32 fcc_ma = BATT_OPLUS_PD_FCC_MA;
+	bool was_waiting = false;
 	int attempt;
 	int ret;
 
 	if (!is_pd) {
+		cancel_delayed_work(&battmgr->pd_retry_work);
 		if (battmgr->pd_9v_confirmed)
 			qcom_battmgr_request_property(battmgr,
 						      BATTMGR_BAT_PROPERTY_SET,
 						      BATT_OPLUS_FCC,
 						      BATT_OPLUS_DEFAULT_FCC_MA);
 		battmgr->pd_9v_attempts = 0;
+		battmgr->pd_9v_curr_retries = 0;
+		battmgr->pd_9v_wait_curr = false;
 		battmgr->pd_9v_confirmed = false;
 		return;
 	}
@@ -2063,8 +2096,24 @@ static void qcom_battmgr_oplus_configure_pd(struct qcom_battmgr *battmgr,
 		battmgr->pd_9v_confirmed = false;
 		if (!battmgr->service_up || battmgr->pd_9v_attempts >= 3)
 			return;
-	} else if (battmgr->pd_9v_attempts >= 2) {
-		return;
+	} else {
+		was_waiting = battmgr->pd_9v_wait_curr;
+		if (was_waiting) {
+			ret = qcom_battmgr_request_property(battmgr,
+							    BATTMGR_USB_PROPERTY_GET,
+							    USB_CURR_MAX, 0);
+			if (!ret &&
+			    battmgr->usb.current_max < BATT_OPLUS_PD_CURR_MIN_UA) {
+				if (!delayed_work_pending(&battmgr->pd_retry_work))
+					qcom_battmgr_oplus_defer_pd_curr(battmgr,
+									 ret);
+				return;
+			}
+			battmgr->pd_9v_wait_curr = false;
+			cancel_delayed_work(&battmgr->pd_retry_work);
+		}
+		if (battmgr->pd_9v_attempts >= (was_waiting ? 3 : 2))
+			return;
 	}
 
 	battmgr->pd_9v_attempts++;
@@ -2103,7 +2152,13 @@ static void qcom_battmgr_oplus_configure_pd(struct qcom_battmgr *battmgr,
 
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
 					    USB_CURR_MAX, 0);
-	if (ret || battmgr->usb.current_max < 500000) {
+	if (!ret && battmgr->usb.current_max < BATT_OPLUS_PD_CURR_MIN_UA) {
+		if (battmgr->pd_9v_attempts)
+			battmgr->pd_9v_attempts--;
+		qcom_battmgr_oplus_defer_pd_curr(battmgr, ret);
+		return;
+	}
+	if (ret) {
 		dev_info(battmgr->dev,
 			 "Oplus PD current_max unavailable (%u uA, ret=%d); keeping default FCC/ICL\n",
 			 battmgr->usb.current_max, ret);
@@ -2132,6 +2187,8 @@ static void qcom_battmgr_oplus_configure_pd(struct qcom_battmgr *battmgr,
 		return;
 	}
 	battmgr->pd_9v_confirmed = true;
+	battmgr->pd_9v_curr_retries = 0;
+	battmgr->pd_9v_wait_curr = false;
 
 	ret = qcom_battmgr_oplus_set_pd_icl(battmgr, target_icl_ua,
 					    BATT_OPLUS_AICL_9V_UV);
@@ -2232,11 +2289,23 @@ static int qcom_battmgr_psy_notifier(struct notifier_block *nb,
 	return NOTIFY_OK;
 }
 
+static void qcom_battmgr_pd_retry_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr =
+		container_of(work, struct qcom_battmgr, pd_retry_work.work);
+
+	if (!battmgr->service_up || !battmgr->has_oplus_chg_ctl)
+		return;
+
+	schedule_work(&battmgr->otg_vbus_work);
+}
+
 static void qcom_battmgr_unreg_otg_vbus(void *data)
 {
 	struct qcom_battmgr *battmgr = data;
 
 	power_supply_unreg_notifier(&battmgr->psy_nb);
+	cancel_delayed_work_sync(&battmgr->pd_retry_work);
 	cancel_work_sync(&battmgr->otg_vbus_work);
 
 	mutex_lock(&battmgr->lock);
@@ -2246,7 +2315,11 @@ static void qcom_battmgr_unreg_otg_vbus(void *data)
 					      USB_OPLUS_OTG_VBUS_ENABLE, 0);
 		battmgr->otg_vbus_enabled = false;
 	}
+	battmgr->service_up = false;
 	mutex_unlock(&battmgr->lock);
+
+	cancel_delayed_work_sync(&battmgr->pd_retry_work);
+	cancel_work_sync(&battmgr->otg_vbus_work);
 }
 
 static void qcom_battmgr_enable_worker(struct work_struct *work)
@@ -2330,7 +2403,10 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 		battmgr->service_up = false;
 		battmgr->otg_vbus_enabled = false;
 		battmgr->pd_9v_attempts = 0;
+		battmgr->pd_9v_curr_retries = 0;
+		battmgr->pd_9v_wait_curr = false;
 		battmgr->pd_9v_confirmed = false;
+		cancel_delayed_work(&battmgr->pd_retry_work);
 	}
 }
 
@@ -2393,6 +2469,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	spin_lock_init(&battmgr->otg_lock);
 	init_completion(&battmgr->ack);
 	INIT_WORK(&battmgr->otg_vbus_work, qcom_battmgr_otg_vbus_worker);
+	INIT_DELAYED_WORK(&battmgr->pd_retry_work, qcom_battmgr_pd_retry_worker);
 	battmgr->psy_nb.notifier_call = qcom_battmgr_psy_notifier;
 
 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
