@@ -2104,6 +2104,9 @@ static int ucsi_init(struct ucsi *ucsi)
 	if (ret < 0)
 		goto err_reset;
 
+	if (ucsi->quirks & UCSI_FORCE_PDO_DETAILS)
+		ucsi->cap.features |= UCSI_CAP_PDO_DETAILS;
+
 	if (!ucsi->cap.num_connectors) {
 		ret = -ENODEV;
 		goto err_reset;

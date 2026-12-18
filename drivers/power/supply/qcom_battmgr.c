@@ -5,6 +5,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 #include <linux/auxiliary_bus.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/module.h>
@@ -93,8 +94,16 @@ enum qcom_battmgr_variant {
 #define BATT_CHG_CTRL_EN		24
 #define BATT_CHG_CTRL_START_THR		25
 #define BATT_CHG_CTRL_END_THR		26
+#define BATT_OPLUS_SET_PDO		25
+#define BATT_OPLUS_PDO_9V_MV		9000
 #define BATT_OPLUS_FCC			33
 #define BATT_OPLUS_DEFAULT_FCC_MA	1000
+#define BATT_OPLUS_PD_FCC_MA		2000
+#define BATT_OPLUS_PD_WARM_FCC_MA	700
+#define BATT_OPLUS_PD_ICL_UA		2000000
+#define BATT_OPLUS_AICL_9V_UV		7600000
+#define BATT_OPLUS_COOL_TEMP_TENTHS_C	50
+#define BATT_OPLUS_WARM_TEMP_TENTHS_C	450
 
 #define BATTMGR_USB_PROPERTY_GET	0x32
 #define BATTMGR_USB_PROPERTY_SET	0x33
@@ -370,6 +379,8 @@ struct qcom_battmgr {
 	spinlock_t otg_lock;
 	char ucsi_psy_name[64];
 	bool otg_vbus_enabled;
+	bool pd_9v_confirmed;
+	u8 pd_9v_attempts;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -1231,6 +1242,8 @@ static int qcom_battmgr_usb_sm8350_update(struct qcom_battmgr *battmgr,
 		return -EINVAL;
 
 	prop = sm8350_usb_prop_map[psp];
+	if (battmgr->has_oplus_chg_ctl && psp == POWER_SUPPLY_PROP_USB_TYPE)
+		prop = USB_ADAP_TYPE;
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, prop, 0);
@@ -1460,6 +1473,8 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	case NOTIF_OPLUS_USB_OTG_ENABLE:
 	case NOTIF_OPLUS_USB_OTG_DISABLE:
 	case NOTIF_OPLUS_CC_STATE:
+		if (battmgr->has_oplus_chg_ctl)
+			schedule_work(&battmgr->otg_vbus_work);
 		power_supply_changed(battmgr->usb_psy);
 		break;
 	case NOTIF_WLS_PROPERTY:
@@ -1789,6 +1804,21 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		case USB_TYPE:
 			battmgr->usb.usb_type = le32_to_cpu(resp->intval.value);
 			break;
+		case USB_ADAP_TYPE: {
+			u32 adap_type = le32_to_cpu(resp->intval.value);
+
+			if (adap_type <= POWER_SUPPLY_USB_TYPE_PD_PPS)
+				battmgr->usb.usb_type = adap_type;
+			else if (adap_type == 9)
+				battmgr->usb.usb_type = POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+			else if (adap_type >= 10 && adap_type <= 12)
+				battmgr->usb.usb_type = POWER_SUPPLY_USB_TYPE_DCP;
+			else if (adap_type == 13)
+				battmgr->usb.usb_type = POWER_SUPPLY_USB_TYPE_SDP;
+			else
+				battmgr->usb.usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+			break;
+		}
 		default:
 			dev_warn(battmgr->dev, "unknown property %#x\n", property);
 			break;
@@ -1946,6 +1976,174 @@ static struct power_supply *qcom_battmgr_find_ucsi_psy(struct qcom_battmgr *batt
 	return power_supply_get_by_name(name);
 }
 
+static int qcom_battmgr_oplus_set_pd_icl(struct qcom_battmgr *battmgr,
+				       u32 target_icl_ua, u32 aicl_uv)
+{
+	static const u32 icl_steps_ua[] = {
+		500000, 900000, 1200000, 1350000, 1500000, 1750000, 2000000,
+	};
+	u32 prev_ua = 0;
+	int ret = 0;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(icl_steps_ua); i++) {
+		u32 step_ua = icl_steps_ua[i];
+
+		if (step_ua > target_icl_ua)
+			break;
+
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_SET,
+						    USB_INPUT_CURR_LIMIT,
+						    step_ua);
+		if (ret)
+			return ret;
+
+		mutex_unlock(&battmgr->lock);
+		usleep_range(50000, 55000);
+		mutex_lock(&battmgr->lock);
+		if (!battmgr->service_up)
+			return -ENODEV;
+
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_GET,
+						    USB_VOLT_NOW, 0);
+		if (ret)
+			return ret;
+
+		if (battmgr->usb.voltage_now < aicl_uv) {
+			if (prev_ua)
+				qcom_battmgr_request_property(battmgr,
+							      BATTMGR_USB_PROPERTY_SET,
+							      USB_INPUT_CURR_LIMIT,
+							      prev_ua);
+			break;
+		}
+		prev_ua = step_ua;
+	}
+
+	return 0;
+}
+
+static void qcom_battmgr_oplus_configure_pd(struct qcom_battmgr *battmgr,
+					    bool is_pd)
+{
+	u32 target_icl_ua = BATT_OPLUS_PD_ICL_UA;
+	u32 fcc_ma = BATT_OPLUS_PD_FCC_MA;
+	int attempt;
+	int ret;
+
+	if (!is_pd) {
+		if (battmgr->pd_9v_confirmed)
+			qcom_battmgr_request_property(battmgr,
+						      BATTMGR_BAT_PROPERTY_SET,
+						      BATT_OPLUS_FCC,
+						      BATT_OPLUS_DEFAULT_FCC_MA);
+		battmgr->pd_9v_attempts = 0;
+		battmgr->pd_9v_confirmed = false;
+		return;
+	}
+
+	if (battmgr->pd_9v_confirmed) {
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_GET,
+						    USB_VOLT_NOW, 0);
+		if (!ret && battmgr->usb.voltage_now >= BATT_OPLUS_AICL_9V_UV)
+			return;
+
+		dev_info(battmgr->dev,
+			 "Oplus PD 9V lost (vbus=%u uV, ret=%d); restoring default FCC/ICL\n",
+			 battmgr->usb.voltage_now, ret);
+		qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					      BATT_OPLUS_FCC,
+					      BATT_OPLUS_DEFAULT_FCC_MA);
+		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+					      USB_INPUT_CURR_LIMIT,
+					      BATT_OPLUS_DEFAULT_FCC_MA * 1000);
+		battmgr->pd_9v_confirmed = false;
+		if (!battmgr->service_up || battmgr->pd_9v_attempts >= 3)
+			return;
+	} else if (battmgr->pd_9v_attempts >= 2) {
+		return;
+	}
+
+	battmgr->pd_9v_attempts++;
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_OPLUS_SET_PDO,
+					    BATT_OPLUS_PDO_9V_MV);
+	if (ret) {
+		dev_warn(battmgr->dev, "failed to request Oplus PD 9V: %d\n",
+			 ret);
+		return;
+	}
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    USB_VOLT_NOW, 0);
+	for (attempt = 0; attempt < 2; attempt++) {
+		if (!ret && battmgr->usb.voltage_now >= BATT_OPLUS_AICL_9V_UV)
+			break;
+
+		mutex_unlock(&battmgr->lock);
+		msleep(300);
+		mutex_lock(&battmgr->lock);
+		if (!battmgr->service_up)
+			return;
+
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_GET,
+						    USB_VOLT_NOW, 0);
+	}
+
+	if (ret || battmgr->usb.voltage_now < BATT_OPLUS_AICL_9V_UV) {
+		dev_info(battmgr->dev,
+			 "Oplus PD 9V contract not confirmed (vbus=%u uV, ret=%d); keeping default FCC/ICL\n",
+			 battmgr->usb.voltage_now, ret);
+		return;
+	}
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+					    USB_CURR_MAX, 0);
+	if (ret || battmgr->usb.current_max < 500000) {
+		dev_info(battmgr->dev,
+			 "Oplus PD current_max unavailable (%u uA, ret=%d); keeping default FCC/ICL\n",
+			 battmgr->usb.current_max, ret);
+		return;
+	}
+	target_icl_ua = min_t(u32, target_icl_ua, battmgr->usb.current_max);
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_TEMP, 0);
+	if (ret) {
+		dev_warn(battmgr->dev,
+			 "failed to read battery temp (%d); keeping default FCC/ICL\n",
+			 ret);
+		return;
+	}
+	if (battmgr->status.temperature >= BATT_OPLUS_WARM_TEMP_TENTHS_C)
+		fcc_ma = BATT_OPLUS_PD_WARM_FCC_MA;
+	else if (battmgr->status.temperature < BATT_OPLUS_COOL_TEMP_TENTHS_C)
+		fcc_ma = BATT_OPLUS_DEFAULT_FCC_MA;
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+					    BATT_OPLUS_FCC, fcc_ma);
+	if (ret) {
+		dev_warn(battmgr->dev, "failed to set Oplus PD FCC (%u mA): %d\n",
+			 fcc_ma, ret);
+		return;
+	}
+	battmgr->pd_9v_confirmed = true;
+
+	ret = qcom_battmgr_oplus_set_pd_icl(battmgr, target_icl_ua,
+					    BATT_OPLUS_AICL_9V_UV);
+	if (ret)
+		dev_warn(battmgr->dev, "failed to set Oplus PD ICL (%u uA): %d\n",
+			 target_icl_ua, ret);
+	else
+		dev_info(battmgr->dev,
+			 "Oplus PD 9V confirmed (vbus=%u uV, fcc=%u mA, icl=%u uA)\n",
+			 battmgr->usb.voltage_now, fcc_ma, target_icl_ua);
+}
+
 static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr =
@@ -1953,6 +2151,8 @@ static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
 	struct power_supply *psy;
 	union power_supply_propval val;
 	bool want_vbus = false;
+	bool is_pd = false;
+	bool changed = false;
 	int ret;
 
 	if (!battmgr->service_up || !battmgr->has_oplus_chg_ctl)
@@ -1980,7 +2180,32 @@ static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
 		else
 			battmgr->otg_vbus_enabled = want_vbus;
 	}
+	if (battmgr->service_up && !want_vbus) {
+		ret = qcom_battmgr_request_property(battmgr,
+						    BATTMGR_USB_PROPERTY_GET,
+						    USB_ONLINE, 0);
+		if (!ret && battmgr->usb.online) {
+			ret = qcom_battmgr_request_property(battmgr,
+							    BATTMGR_USB_PROPERTY_GET,
+							    USB_ADAP_TYPE, 0);
+			if (!ret)
+				is_pd = battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_PD ||
+					battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_PD_DRP ||
+					battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS;
+		}
+	}
+	if (battmgr->service_up) {
+		bool was_confirmed = battmgr->pd_9v_confirmed;
+
+		qcom_battmgr_oplus_configure_pd(battmgr, is_pd);
+		changed = (was_confirmed != battmgr->pd_9v_confirmed);
+	}
 	mutex_unlock(&battmgr->lock);
+
+	if (changed) {
+		power_supply_changed(battmgr->usb_psy);
+		power_supply_changed(battmgr->bat_psy);
+	}
 }
 
 static int qcom_battmgr_psy_notifier(struct notifier_block *nb,
@@ -2104,6 +2329,8 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 	} else {
 		battmgr->service_up = false;
 		battmgr->otg_vbus_enabled = false;
+		battmgr->pd_9v_attempts = 0;
+		battmgr->pd_9v_confirmed = false;
 	}
 }
 
