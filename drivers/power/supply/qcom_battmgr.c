@@ -2208,6 +2208,7 @@ static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
 	struct power_supply *psy;
 	union power_supply_propval val;
 	bool want_vbus = false;
+	bool ucsi_pd = false;
 	bool is_pd = false;
 	bool changed = false;
 	int ret;
@@ -2219,9 +2220,18 @@ static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
 	if (psy) {
 		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS,
 						&val);
-		power_supply_put(psy);
 		if (!ret)
 			want_vbus = (val.intval == POWER_SUPPLY_STATUS_DISCHARGING);
+		if (!want_vbus) {
+			ret = power_supply_get_property(psy,
+							POWER_SUPPLY_PROP_USB_TYPE,
+							&val);
+			if (!ret)
+				ucsi_pd = val.intval == POWER_SUPPLY_USB_TYPE_PD ||
+					  val.intval == POWER_SUPPLY_USB_TYPE_PD_DRP ||
+					  val.intval == POWER_SUPPLY_USB_TYPE_PD_PPS;
+		}
+		power_supply_put(psy);
 	}
 
 	mutex_lock(&battmgr->lock);
@@ -2249,6 +2259,14 @@ static void qcom_battmgr_otg_vbus_worker(struct work_struct *work)
 				is_pd = battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_PD ||
 					battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_PD_DRP ||
 					battmgr->usb.usb_type == POWER_SUPPLY_USB_TYPE_PD_PPS;
+			if (!is_pd && ucsi_pd) {
+				if (!battmgr->pd_9v_confirmed &&
+				    battmgr->pd_9v_attempts < 2)
+					dev_info(battmgr->dev,
+						 "Oplus usb_type=%u while UCSI reports PD\n",
+						 battmgr->usb.usb_type);
+				is_pd = true;
+			}
 		}
 	}
 	if (battmgr->service_up) {

@@ -1684,6 +1684,10 @@ static int ucsi_role_cmd(struct ucsi_connector *con, u64 command)
 	int ret;
 
 	ret = ucsi_send_command(con->ucsi, command, NULL, 0);
+	if (ret < 0)
+		dev_warn(con->ucsi->dev, "con%d: command 0x%llx failed (%d)\n",
+			 con->num, command, ret);
+
 	if (ret == -ETIMEDOUT) {
 		u64 c;
 
@@ -1774,8 +1778,14 @@ static int ucsi_pr_swap(struct typec_port *port, enum typec_role role)
 	mutex_unlock(&con->lock);
 
 	if (!wait_for_completion_timeout(&con->complete,
-					 msecs_to_jiffies(UCSI_SWAP_TIMEOUT_MS)))
+					 msecs_to_jiffies(UCSI_SWAP_TIMEOUT_MS))) {
+		dev_warn(con->ucsi->dev,
+			 "con%d: command 0x%llx not confirmed in %d ms, power role still %s\n",
+			 con->num, command, UCSI_SWAP_TIMEOUT_MS,
+			 UCSI_CONSTAT(con, PWR_DIR) == TYPEC_SOURCE ? "source" :
+			 "sink");
 		return -ETIMEDOUT;
+	}
 
 	mutex_lock(&con->lock);
 

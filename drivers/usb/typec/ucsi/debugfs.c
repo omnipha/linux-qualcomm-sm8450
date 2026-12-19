@@ -23,6 +23,7 @@ static struct dentry *ucsi_debugfs_root;
 static int ucsi_cmd(void *data, u64 val)
 {
 	struct ucsi *ucsi = data;
+	size_t size;
 	int ret;
 
 	memset(&ucsi->debugfs->response, 0, sizeof(ucsi->debugfs->response));
@@ -58,9 +59,15 @@ static int ucsi_cmd(void *data, u64 val)
 	case UCSI_GET_ATTENTION_VDO:
 	case UCSI_GET_CAM_CS:
 	case UCSI_GET_LPM_PPM_INFO:
-		ret = ucsi_send_command(ucsi, val,
-					&ucsi->debugfs->response,
-					sizeof(ucsi->debugfs->response));
+		/*
+		 * UCSI 1.x PPMs only accept a 16 byte MESSAGE_IN payload, and
+		 * rejecting a longer one is the only outcome the debugfs
+		 * interface can produce for them.
+		 */
+		size = min(sizeof(ucsi->debugfs->response),
+			   UCSI_MAX_DATA_LENGTH(ucsi));
+		ret = ucsi_send_command(ucsi, val, &ucsi->debugfs->response,
+					size);
 		break;
 	default:
 		ret = -EOPNOTSUPP;
