@@ -4,4 +4,4 @@
 # calibration tables from Qualcomm CCI camera module AT24 EEPROMs at runtime.
 # Strictly read-only (0440 root:video).
 
-ACTION=="add|change", SUBSYSTEM=="i2c", DRIVER=="at24", DRIVERS=="i2c-qcom-cci", TEST=="eeprom", RUN+="/bin/chgrp video /sys%p/eeprom", RUN+="/bin/chmod 0440 /sys%p/eeprom"
+ACTION=="add|change|bind", SUBSYSTEM=="i2c", DRIVER=="at24", DRIVERS=="i2c-qcom-cci", TEST=="eeprom", RUN+="/bin/chgrp video /sys%p/eeprom", RUN+="/bin/chmod 0440 /sys%p/eeprom"
