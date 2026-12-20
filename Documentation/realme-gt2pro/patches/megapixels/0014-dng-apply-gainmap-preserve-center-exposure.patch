@@ -18,7 +18,7 @@ Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
 diff --git a/src/dng_apply_gainmap.c b/src/dng_apply_gainmap.c
 --- a/src/dng_apply_gainmap.c
 +++ b/src/dng_apply_gainmap.c
-@@ -463,19 +463,13 @@
+@@ -463,18 +463,11 @@
  	}
  	TIFFClose(in);
  
