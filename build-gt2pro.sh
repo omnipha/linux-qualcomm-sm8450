@@ -1218,6 +1218,7 @@ if [ -n "${ROOTFS_IMG}" ]; then
 	sudo make -j"${JOBS}" -C "${REPO_ROOT}" O="${OUT_DIR}" ARCH=arm64 LLVM=1 \
 		INSTALL_MOD_PATH="${rootfs_mnt}" INSTALL_MOD_STRIP=1 modules_install
 	sudo depmod -a -b "${rootfs_mnt}" "${krel}"
+	sudo chmod 0755 "${rootfs_mnt}/lib/modules"
 	sudo chmod -R a+rX "${rootfs_mnt}/lib/modules/${krel}"
 	sync
 	sudo umount "${rootfs_mnt}"
