@@ -507,6 +507,76 @@ static const u8 sm8350_bat_prop_map[] = {
 	[POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD] = BATT_CHG_CTRL_END_THR,
 };
 
+static unsigned int qcom_battmgr_oplus_resolve_status(unsigned int raw_status,
+						      int current_now,
+						      bool any_online,
+						      bool all_offline)
+{
+	if (any_online && current_now > 0) {
+		if (raw_status == POWER_SUPPLY_STATUS_FULL)
+			return raw_status;
+		return POWER_SUPPLY_STATUS_CHARGING;
+	}
+
+	if (all_offline && current_now < 0 &&
+	    raw_status == POWER_SUPPLY_STATUS_CHARGING)
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+
+	return raw_status;
+}
+
+static int qcom_battmgr_oplus_update_status(struct qcom_battmgr *battmgr)
+{
+	unsigned int raw_status;
+	unsigned int resolved;
+	bool usb_ok, wls_ok;
+	bool any_online, all_offline;
+	int ret;
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					    BATT_STATUS, 0);
+	if (ret)
+		return ret;
+
+	raw_status = battmgr->status.status;
+
+	/*
+	 * Oplus SM8450 ADSP firmware can report stale or contradictory
+	 * BATT_STATUS (e.g. Discharging with positive charging current while
+	 * USB/wireless is online, or Charging while offline and draining).
+	 * Reconcile against live current_now and supply online state.
+	 */
+	if (qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+					  BATT_CURR_NOW, 0))
+		return 0;
+
+	usb_ok = !qcom_battmgr_request_property(battmgr,
+						BATTMGR_USB_PROPERTY_GET,
+						USB_ONLINE, 0);
+	wls_ok = !qcom_battmgr_request_property(battmgr,
+						BATTMGR_WLS_PROPERTY_GET,
+						WLS_ONLINE, 0);
+	any_online = (usb_ok && battmgr->usb.online) ||
+		     (wls_ok && battmgr->wireless.online);
+	all_offline = usb_ok && wls_ok &&
+		      !battmgr->usb.online && !battmgr->wireless.online;
+
+	resolved = qcom_battmgr_oplus_resolve_status(raw_status,
+						     battmgr->status.current_now,
+						     any_online, all_offline);
+	if (resolved != raw_status) {
+		dev_info_once(battmgr->dev,
+			      "Oplus ADSP BATT_STATUS=%u contradicts current_now=%d uA (usb=%d wls=%d); reporting %u\n",
+			      raw_status, battmgr->status.current_now,
+			      usb_ok ? battmgr->usb.online : -1,
+			      wls_ok ? battmgr->wireless.online : -1,
+			      resolved);
+		battmgr->status.status = resolved;
+	}
+
+	return 0;
+}
+
 static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 					  enum power_supply_property psp)
 {
@@ -533,6 +603,8 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 			battmgr->status.power_now = div_s64((s64)battmgr->status.voltage_now *
 							    battmgr->status.current_now,
 							    MICRO);
+	} else if (psp == POWER_SUPPLY_PROP_STATUS && battmgr->has_oplus_chg_ctl) {
+		ret = qcom_battmgr_oplus_update_status(battmgr);
 	} else {
 		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
 	}
