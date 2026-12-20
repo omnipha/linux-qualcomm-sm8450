@@ -2460,36 +2460,54 @@ static bool qcom_battmgr_has_oplus_chg_ctl(void)
 }
 
 static unsigned int qcom_battmgr_oplus_cell_count(bool has_oplus_chg_ctl,
-						  bool is_realme_gt2pro,
+						  bool has_dt_cell_count,
+						  u32 dt_cell_count,
 						  u32 dt_vbatt_num)
 {
+	u32 cells;
+
 	if (!has_oplus_chg_ctl)
 		return 1;
 
-	/* Scale only explicit confirmed 2S Oplus packs; 1S stays unchanged. */
-	if (dt_vbatt_num == 2 || is_realme_gt2pro)
+	/*
+	 * Prefer explicit qcom,battery-cell-count on the pmic-glink DT node;
+	 * fall back to stock/hybrid qcom,battery_charger qcom,vbatt_num only
+	 * when the standard node property is absent.
+	 */
+	cells = has_dt_cell_count ? dt_cell_count : dt_vbatt_num;
+	if (cells == 2)
 		return 2;
 
 	return 1;
 }
 
-static unsigned int qcom_battmgr_get_cell_count(bool has_oplus_chg_ctl)
+static unsigned int qcom_battmgr_get_cell_count(struct device *dev,
+						bool has_oplus_chg_ctl)
 {
 	struct device_node *np;
+	bool has_dt_cell_count = false;
+	u32 dt_cell_count = 0;
 	u32 vbatt_num = 0;
 
 	if (!has_oplus_chg_ctl)
 		return 1;
 
-	np = of_find_node_by_name(NULL, "qcom,battery_charger");
-	if (np) {
-		if (of_property_read_u32(np, "qcom,vbatt_num", &vbatt_num))
-			vbatt_num = 0;
-		of_node_put(np);
+	if (dev->parent && dev->parent->of_node &&
+	    !of_property_read_u32(dev->parent->of_node,
+				  "qcom,battery-cell-count", &dt_cell_count)) {
+		has_dt_cell_count = true;
+	} else {
+		np = of_find_node_by_name(NULL, "qcom,battery_charger");
+		if (np) {
+			if (of_property_read_u32(np, "qcom,vbatt_num", &vbatt_num))
+				vbatt_num = 0;
+			of_node_put(np);
+		}
 	}
 
 	return qcom_battmgr_oplus_cell_count(has_oplus_chg_ctl,
-					     of_machine_is_compatible("realme,gt2pro"),
+					     has_dt_cell_count,
+					     dt_cell_count,
 					     vbatt_num);
 }
 
@@ -2535,7 +2553,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	battmgr->has_oplus_chg_ctl = qcom_battmgr_has_oplus_chg_ctl();
 	battmgr->batt_cell_count =
-		qcom_battmgr_get_cell_count(battmgr->has_oplus_chg_ctl);
+		qcom_battmgr_get_cell_count(dev, battmgr->has_oplus_chg_ctl);
 	if (battmgr->batt_cell_count > 1)
 		dev_info(dev,
 			 "Oplus %uS battery pack: scaling voltage_now/voltage_ocv by %u\n",

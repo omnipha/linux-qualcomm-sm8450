@@ -79,6 +79,15 @@ properties:
       - const: charge_limit_end
       - const: charge_limit_delta
 
+  qcom,battery-cell-count:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [1, 2]
+    default: 1
+    description:
+      Number of battery cells connected in series when the PMIC GLINK firmware
+      reports single-cell battery voltage while charging a multi-cell pack
+      (e.g. Oplus/realme 2S designs). Defaults to 1 when omitted.
+
 patternProperties:
   '^connector@\d$':
     $ref: /schemas/connector/usb-connector.yaml#

@@ -113,6 +113,7 @@
 		compatible = "qcom,sm8450-pmic-glink", "qcom,pmic-glink";
 		#address-cells = <1>;
 		#size-cells = <0>;
+		qcom,battery-cell-count = <2>;
 
 		connector@0 {
 			compatible = "usb-c-connector";
