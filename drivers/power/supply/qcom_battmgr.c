@@ -364,6 +364,7 @@ struct qcom_battmgr {
 
 	bool service_up;
 	bool has_oplus_chg_ctl;
+	unsigned int batt_cell_count;
 
 	struct iio_channel *vbat_chan;
 	struct iio_channel *usbin_v_chan;
@@ -1699,10 +1700,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->status.soh_percent = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_VOLT_OCV:
-			battmgr->status.voltage_ocv = le32_to_cpu(resp->intval.value);
+			battmgr->status.voltage_ocv =
+				le32_to_cpu(resp->intval.value) * battmgr->batt_cell_count;
 			break;
 		case BATT_VOLT_NOW:
-			battmgr->status.voltage_now = le32_to_cpu(resp->intval.value);
+			battmgr->status.voltage_now =
+				le32_to_cpu(resp->intval.value) * battmgr->batt_cell_count;
 			break;
 		case BATT_VOLT_MAX:
 			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
@@ -2456,6 +2459,40 @@ static bool qcom_battmgr_has_oplus_chg_ctl(void)
 	return found;
 }
 
+static unsigned int qcom_battmgr_oplus_cell_count(bool has_oplus_chg_ctl,
+						  bool is_realme_gt2pro,
+						  u32 dt_vbatt_num)
+{
+	if (!has_oplus_chg_ctl)
+		return 1;
+
+	/* Scale only explicit confirmed 2S Oplus packs; 1S stays unchanged. */
+	if (dt_vbatt_num == 2 || is_realme_gt2pro)
+		return 2;
+
+	return 1;
+}
+
+static unsigned int qcom_battmgr_get_cell_count(bool has_oplus_chg_ctl)
+{
+	struct device_node *np;
+	u32 vbatt_num = 0;
+
+	if (!has_oplus_chg_ctl)
+		return 1;
+
+	np = of_find_node_by_name(NULL, "qcom,battery_charger");
+	if (np) {
+		if (of_property_read_u32(np, "qcom,vbatt_num", &vbatt_num))
+			vbatt_num = 0;
+		of_node_put(np);
+	}
+
+	return qcom_battmgr_oplus_cell_count(has_oplus_chg_ctl,
+					     of_machine_is_compatible("realme,gt2pro"),
+					     vbatt_num);
+}
+
 static char *qcom_battmgr_battery[] = { "battery" };
 
 static int qcom_battmgr_probe(struct auxiliary_device *adev,
@@ -2497,6 +2534,12 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
 	battmgr->has_oplus_chg_ctl = qcom_battmgr_has_oplus_chg_ctl();
+	battmgr->batt_cell_count =
+		qcom_battmgr_get_cell_count(battmgr->has_oplus_chg_ctl);
+	if (battmgr->batt_cell_count > 1)
+		dev_info(dev,
+			 "Oplus %uS battery pack: scaling voltage_now/voltage_ocv by %u\n",
+			 battmgr->batt_cell_count, battmgr->batt_cell_count);
 
 	ret = devm_delayed_work_autocancel(dev, &battmgr->fallback_log_work,
 					   qcom_battmgr_fallback_log_worker);
