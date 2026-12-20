@@ -13,7 +13,7 @@
 
 ✅ works · 🟡 partial · ⚪ not measured · 🔴 blocked
 
-Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-ga33e29d63d03` (`a33e29d63`, `2026-12-16`). Results do not transfer to other units or models.
+Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-g66ff82582676-dirty` (`boot_id 3322096c`, `2026-12-20`). Results do not transfer to other units or models.
 
 ## 🧱 Core
 
@@ -45,7 +45,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-ga33e29d63d03` (`a33e29
 | ✅ | USB device mode | Composite gadget (`usb0` SSH, `ttyGS0`), non-blocking detached writes  | |
 | 🟡 | USB host mode | Cold-boot `boot_a` (`7.3.0-g59937f0c8529-dirty`, `8f0f32b4`, `2026-12-17`): UCSI + `qcom_battmgr` (`prop 14/15/21`, `5.50 V` OTG boost when `[source]`, `ecb45d295`) + `phy-qcom-snps-femto-v2` (`set_mode` UTMI-override release) + `dwc3` (`phy_set_mode` pre-`dwc3_host_init`) enumerate `05e3:0756` HS (`480 Mbps`, `7.05s`) & `sdh` (`119.4 GiB`); `4/4` `host -> device -> host` `usb_role` cycles (`CFG0=0x0`, `source [sink]` PD splitter `4.72–4.80 V`) re-enumerate `1-1`/`sdh` (`1.88–1.92s`, `0` `-71` errors), `sdh2`/`sdh4` reads & `device` (`usb0` `172.16.42.1/24`, SSH, `ttyGS0`) verified; `boot_id 3322096c` (`7.3.0-g66ff82582676-dirty`, `2026-12-20`): `CONFIG_USB_STORAGE=y`, `CONFIG_USB_UAS=m`, `CONFIG_ISO9660_FS=m`, `CONFIG_JOLIET=y` active (`isofs.ko`/`uas.ko` in `modules.dep`), read-only probe sees only charge-only PD partner (`pd1` rev `3.0`, `usb_communication_capable=0`, `dual_role_data=0`, `9 V` charging intact) & internal `sda`–`sdf` (no removable storage attached); ISO9660/UAS reads, physical unplug, USB mouse, SuperSpeed & external `usb0` peer open | [#114](https://github.com/omnipha/linux-qualcomm-sm8450/issues/114) |
 | 🟡 | NFC | NXP SN100T (`nfc0`), NCI reset/Netlink work; tag poll & NDEF read unmeasured | [#113](https://github.com/omnipha/linux-qualcomm-sm8450/issues/113) |
-| 🟡 | Modem | MPSS, `rmtfs -r`, QMI/AT, `IPA v5.1` (`rmnet_ipa0`), `rmnet` mux & `modules.tar.gz` (`rmnet.ko`/`depmod`) verified; QMI UIM (`7.3.0-gfa17a4a5175f-dirty`): no SIM detected (`Slot 1/2` `no-atr-received (3)`, `absent`, `0` apps, no ICCID); SIM, data & voice/SMS open | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
+| 🟡 | Modem | MPSS, `rmtfs -r`, QMI/AT, `IPA v5.1` (`rmnet_ipa0`), `rmnet` mux & `modules.tar.gz` (`rmnet.ko`/`depmod`) verified; QMI UIM (`7.3.0-gfa17a4a5175f-dirty`): no SIM detected (`Slot 1/2` `no-atr-received (3)`, `absent`, `0` apps, no ICCID; HW/DT cause unproven); SIM, data & voice/SMS open | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 | 🟡 | GPS | QMI Location ([`gt2pro-gnss`](gt2pro-gnss)), NMEA, `gpsd` PTY, XTRA3 & indoor SV tracking work; outdoor fix unmeasured | [#106](https://github.com/omnipha/linux-qualcomm-sm8450/issues/106) |
 
 ## 🔊 Media and sensors
