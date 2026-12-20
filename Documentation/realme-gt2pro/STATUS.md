@@ -22,7 +22,7 @@ Measured on one unit (`mb009`, `RMX3300`), kernel `7.3.0-ga33e29d63d03` (`a33e29
 | ✅ | Boot, storage, reboot | UFS (`sda15`), OTA (`gt2pro-kernel-update`), hostless `ttyGS0` boot/shutdown, cold mode  | |
 | 🔴 | Recovery, pstore | Failed boots need fastboot; `ramoops` ECC unrecoverable (parked); runtime `/proc/sys/kernel/panic=120` bounded (`42ff3d1d`, `/proc/cmdline` `panic=600` then `120`)  | [#87](https://github.com/omnipha/linux-qualcomm-sm8450/issues/87), [#91](https://github.com/omnipha/linux-qualcomm-sm8450/issues/91), [#121](https://github.com/omnipha/linux-qualcomm-sm8450/issues/121) |
 | ✅ | CPU frequency | 3 clusters (`1.79` / `2.50` / `2.84` GHz), `schedutil`, load scaling  | |
-| 🟡 | Persistent rootfs | Debian `forky`, `deck`/`keel`/`rudder`, live `gt2pro-deb-bundle` `verify` (`38`/`38`) & `--dry-run` (`42ff3d1d`, `SKIP` absent `/opt/*-debs`, `dpkg -V` clean); `ROOTFS_IMG` sync & cold-boot test open | [#119](https://github.com/omnipha/linux-qualcomm-sm8450/issues/119) |
+| 🟡 | Persistent rootfs | Debian `forky`, `deck`/`keel`/`rudder`, `ui`/`modem`/`gps-debs` (`22`/`8`/`8`, `38`/`38` verified, temp-root `dpkg -V` clean, `0` failed units, `boot_id 3322096c`, `2026-12-20`, `#119` closed); live `/opt/{ui,modem,gps}-debs` & `ROOTFS_IMG` absent, fresh-image cold-boot unmeasured | |
 | ✅ | Build, containers | On-device LLVM 21 aligned (`PAHOLE=0`); Docker/OCI netfilter & cgroup modules  | |
 
 ## 🖥️ Display and input
