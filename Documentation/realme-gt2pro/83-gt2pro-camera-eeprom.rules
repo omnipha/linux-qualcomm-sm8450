@@ -1,0 +1,7 @@
+# Omnipha realme GT 2 Pro (SM8450) camera EEPROM read-only permissions (#124)
+#
+# Allows unprivileged camera users in group `video` to read factory lens-shading
+# calibration tables from Qualcomm CCI camera module AT24 EEPROMs at runtime.
+# Strictly read-only (0440 root:video).
+
+ACTION=="add|change", SUBSYSTEM=="i2c", DRIVER=="at24", DRIVERS=="i2c-qcom-cci", TEST=="eeprom", RUN+="/bin/chgrp video /sys%p/eeprom", RUN+="/bin/chmod 0440 /sys%p/eeprom"

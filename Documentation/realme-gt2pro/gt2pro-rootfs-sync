@@ -405,6 +405,9 @@ if [ -n "${SRC}" ] && [ -d "${SRC}" ]; then
 	if [ -f "${SRC}/82-gt2pro-camera-flash.rules" ]; then
 		install_if_present "${SRC}" "82-gt2pro-camera-flash.rules" "${ROOT}/etc/udev/rules.d" 0644
 	fi
+	if [ -f "${SRC}/83-gt2pro-camera-eeprom.rules" ]; then
+		install_if_present "${SRC}" "83-gt2pro-camera-eeprom.rules" "${ROOT}/etc/udev/rules.d" 0644
+	fi
 	for preload_name in gt2pro-megapixels-quit-fix gt2pro-megapixels-stride-fix gt2pro-megapixels-mono-fix gt2pro-megapixels-flash-fix gt2pro-megapixels-dcp-fix; do
 		dst_cam_c="${ROOT}/usr/local/src/${preload_name}.c"
 		if { [ ! -e "${dst_cam_c}" ] && [ ! -L "${dst_cam_c}" ]; } || \

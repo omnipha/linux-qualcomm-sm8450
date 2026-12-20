@@ -36,7 +36,7 @@ DEFAULT_SUITE = "forky"
 SOURCES = {
     "libdng": {
         "base_version": "0.2.2-1",
-        "target_version": "0.2.2-1+sm8450.3",
+        "target_version": "0.2.2-1+sm8450.4",
         "srcdir": "libdng-0.2.2",
         "files": {
             "libdng_0.2.2-1.dsc": "468386d35de212ad52a50dfb8c72acafccb6028da0bc221efb07893814917194",
@@ -44,13 +44,17 @@ SOURCES = {
             "libdng_0.2.2-1.debian.tar.xz": "9fc2a97b8db3392efcdcaadcd7b5c437c85f14ca96512e6ceea703f37de302bc",
         },
         "orig": "libdng_0.2.2.orig.tar.bz2",
-        "runtime_deb": "libdng1_0.2.2-1+sm8450.3_arm64.deb",
+        "runtime_deb": "libdng1_0.2.2-1+sm8450.4_arm64.deb",
         "dev_debs": [
-            "libdng1_0.2.2-1+sm8450.3_arm64.deb",
-            "libdng-dev_0.2.2-1+sm8450.3_arm64.deb",
+            "libdng1_0.2.2-1+sm8450.4_arm64.deb",
+            "libdng-dev_0.2.2-1+sm8450.4_arm64.deb",
         ],
-        "pkgdir_deb": ("libdng1", "libdng1_0.2.2-1+sm8450.3_arm64.deb"),
+        "pkgdir_deb": ("libdng1", "libdng1_0.2.2-1+sm8450.4_arm64.deb"),
         "changelog": (
+            "libdng (0.2.2-1+sm8450.4) forky; urgency=medium\n\n"
+            "  * Emit and read DNGTAG_OPCODELIST2 (GainMap) via\n"
+            "    libdng_set_opcode_list_2() (omnipha/linux-qualcomm-sm8450#124).\n\n"
+            " -- Gregor Sprint <gregor@sprintcx.de>  Sun, 20 Dec 2026 10:28:00 +0000\n\n"
             "libdng (0.2.2-1+sm8450.3) forky; urgency=medium\n\n"
             "  * Emit and read DNGTAG_BLACKLEVEL via libdng_set_black_level()\n"
             "    (omnipha/linux-qualcomm-sm8450#124).\n\n"
@@ -70,7 +74,8 @@ SOURCES = {
             "debian/libdng1.symbols",
             " libdng_set_black_level@Base 0.2.2-1+sm8450.3\n"
             " libdng_set_calibration_illuminant_1@Base 0.2.2-1+sm8450.2\n"
-            " libdng_set_calibration_illuminant_2@Base 0.2.2-1+sm8450.2\n",
+            " libdng_set_calibration_illuminant_2@Base 0.2.2-1+sm8450.2\n"
+            " libdng_set_opcode_list_2@Base 0.2.2-1+sm8450.4\n",
         ),
     },
     "libmegapixels": {
@@ -134,7 +139,7 @@ SOURCES = {
     },
     "megapixels": {
         "base_version": "2.1.0-1",
-        "target_version": "2.1.0-1+sm8450.7",
+        "target_version": "2.1.0-1+sm8450.8",
         "srcdir": "megapixels-2.1.0",
         "files": {
             "megapixels_2.1.0-1.dsc": "18245ac634557087b144a83b0daf7212d8f52e4051b435f1c67f523305a399f2",
@@ -142,10 +147,16 @@ SOURCES = {
             "megapixels_2.1.0-1.debian.tar.xz": "9e0847934ce4d2259ec9a01fb10daa49377f145a8a0a7559f74983a045e0e369",
         },
         "orig": "megapixels_2.1.0.orig.tar.gz",
-        "runtime_deb": "megapixels_2.1.0-1+sm8450.7_arm64.deb",
+        "runtime_deb": "megapixels_2.1.0-1+sm8450.8_arm64.deb",
         "dev_debs": [],
         "pkgdir_deb": None,
         "changelog": (
+            "megapixels (2.1.0-1+sm8450.8) forky; urgency=medium\n\n"
+            "  * Load checksum-verified camera EEPROM LSC tables at runtime, emit\n"
+            "    DNG 1.3 OpcodeList2 GainMap opcodes, and consume them via\n"
+            "    dng-apply-gainmap in postprocess.sh\n"
+            "    (omnipha/linux-qualcomm-sm8450#124).\n\n"
+            " -- Gregor Sprint <gregor@sprintcx.de>  Sun, 20 Dec 2026 10:28:00 +0000\n\n"
             "megapixels (2.1.0-1+sm8450.7) forky; urgency=medium\n\n"
             "  * Use dcraw_emu -H 0 and softer -sigmoidal-contrast 3,50% in\n"
             "    postprocess.sh to preserve scene luminance and chroma\n"

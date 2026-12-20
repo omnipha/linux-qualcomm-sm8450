@@ -1,0 +1,1068 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Sun, 20 Dec 2026 10:28:00 +0000
+Subject: [PATCH] lsc: emit DNG OpcodeList2 GainMap from camera EEPROM and consume in postprocess
+
+Load checksum-verified factory lens-shading tables at runtime from the
+camera module AT24 EEPROM on the same I2C bus as the active sensor
+(15x15x4 Q13 for s5kjn1/gc02m1/imx615 and 17x13x2 Q8 for imx766; no
+per-unit data embedded in source). Emit standard DNG 1.3 OpcodeList2
+(51009) GainMap opcodes (ID 9, 4 Bayer planes) while keeping raw pixels
+untouched.
+
+Because Debian libraw25 (dcraw_emu) ignores DNG opcodes, add
+dng-apply-gainmap installed to libexecdir/megapixels/ and invoke it from
+data/postprocess.sh. It parses OpcodeList2 directly from the saved DNG,
+evaluates the bilinear GainMap into a headroom-scaled 16-bit temporary
+DNG without OpcodeList2, preserves EXIF/color tags, and leaves the
+saved raw DNG (with OpcodeList2 intact) untouched.
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -80,6 +80,13 @@
+   install_dir: get_option('libexecdir') / 'megapixels/',
+ )
+ 
++executable('dng-apply-gainmap',
++  'src/dng_apply_gainmap.c',
++  dependencies: [ dependency('libtiff-4'), libm ],
++  install: true,
++  install_dir: get_option('libexecdir') / 'megapixels/',
++)
++
+ install_data(
+   [
+     'mpegize.py'
+diff --git a/data/postprocess.sh b/data/postprocess.sh
+--- a/data/postprocess.sh
++++ b/data/postprocess.sh
+@@ -90,36 +90,50 @@
+ fi
+ 
+ 
++GM_BIN=""
++if [ -x "/usr/libexec/megapixels/dng-apply-gainmap" ]; then
++	GM_BIN="/usr/libexec/megapixels/dng-apply-gainmap"
++elif command -v "dng-apply-gainmap" > /dev/null; then
++	GM_BIN="dng-apply-gainmap"
++fi
++
+ if [ -n "$DCRAW" ]; then
++	SRC_DNG="$MAIN_PICTURE.dng"
++	SRC_TIFF="$MAIN_PICTURE.$TIFF_EXT"
++	if [ -n "$GM_BIN" ] && "$GM_BIN" "$MAIN_PICTURE.dng" "$MAIN_PICTURE.gm.dng" 2>/dev/null; then
++		SRC_DNG="$MAIN_PICTURE.gm.dng"
++		SRC_TIFF="$MAIN_PICTURE.gm.$TIFF_EXT"
++	fi
++
+ 	# +M		use embedded color matrix
+ 	# -H 0		Clip highlights (avoid WB-gain exposure scaling drop)
+ 	# -o 1		Output in sRGB colorspace
+ 	# -q 3		Debayer with AHD algorithm
+ 	# -T		Output TIFF
+-	$DCRAW +M -H 0 -o 1 -q 3 -T "$@" "$MAIN_PICTURE.dng"
++	$DCRAW +M -H 0 -o 1 -q 3 -T "$@" "$SRC_DNG"
+ 
+ 	# If imagemagick is available, convert the tiff to jpeg and apply slight sharpening
+ 	if [ -n "$CONVERT" ];
+ 	then
+ 		if [ "$CONVERT" = "convert" ]; then
+-			convert "$MAIN_PICTURE.$TIFF_EXT" -sharpen 0x1.0 -sigmoidal-contrast 3,50% "$TARGET_NAME.jpg"
++			convert "$SRC_TIFF" -sharpen 0x1.0 -sigmoidal-contrast 3,50% "$TARGET_NAME.jpg"
+ 		else
+ 			# sadly sigmoidal contrast is not available in imagemagick
+-			gm convert "$MAIN_PICTURE.$TIFF_EXT" -sharpen 0x1.0 "$TARGET_NAME.jpg"
++			gm convert "$SRC_TIFF" -sharpen 0x1.0 "$TARGET_NAME.jpg"
+ 		fi
+ 
+ 		# If exiftool is installed copy the exif data over from the tiff to the jpeg
+ 		# since imagemagick is stupid
+ 		if command -v exiftool > /dev/null
+ 		then
+-			exiftool -tagsFromfile "$MAIN_PICTURE.$TIFF_EXT" \
++			exiftool -tagsFromfile "$SRC_TIFF" \
+ 				 -software="Megapixels" \
+ 				 -overwrite_original "$TARGET_NAME.jpg"
+ 		fi
+ 
+ 		echo "$TARGET_NAME.jpg"
+ 	else
+-		cp "$MAIN_PICTURE.$TIFF_EXT" "$TARGET_NAME.tiff"
++		cp "$SRC_TIFF" "$TARGET_NAME.tiff"
+ 
+ 		echo "$TARGET_NAME.tiff"
+ 	fi
+diff --git a/src/dng_apply_gainmap.c b/src/dng_apply_gainmap.c
+--- /dev/null
++++ b/src/dng_apply_gainmap.c
+@@ -0,0 +1,618 @@
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <tiffio.h>
++
++#ifndef DNGTAG_OPCODELIST2
++#define DNGTAG_OPCODELIST2 51009
++#endif
++#ifndef DNGTAG_CFAREPEATPATTERNDIM
++#define DNGTAG_CFAREPEATPATTERNDIM 33421
++#endif
++#ifndef DNGTAG_CFAPATTERN
++#define DNGTAG_CFAPATTERN 33422
++#endif
++#ifndef DNGTAG_BLACKLEVEL
++#define DNGTAG_BLACKLEVEL 50714
++#endif
++#ifndef DNGTAG_WHITELEVEL
++#define DNGTAG_WHITELEVEL 50717
++#endif
++#ifndef DNGTAG_COLORMATRIX1
++#define DNGTAG_COLORMATRIX1 50721
++#endif
++#ifndef DNGTAG_COLORMATRIX2
++#define DNGTAG_COLORMATRIX2 50722
++#endif
++#ifndef DNGTAG_ASSHOTNEUTRAL
++#define DNGTAG_ASSHOTNEUTRAL 50728
++#endif
++#ifndef DNGTAG_CALIBRATIONILLUMINANT1
++#define DNGTAG_CALIBRATIONILLUMINANT1 50778
++#endif
++#ifndef DNGTAG_CALIBRATIONILLUMINANT2
++#define DNGTAG_CALIBRATIONILLUMINANT2 50779
++#endif
++#ifndef DNGTAG_FORWARDMATRIX1
++#define DNGTAG_FORWARDMATRIX1 50964
++#endif
++#ifndef DNGTAG_FORWARDMATRIX2
++#define DNGTAG_FORWARDMATRIX2 50965
++#endif
++#ifndef DNGTAG_DNGVERSION
++#define DNGTAG_DNGVERSION 50706
++#endif
++#ifndef DNGTAG_DNGBACKWARDVERSION
++#define DNGTAG_DNGBACKWARDVERSION 50707
++#endif
++#ifndef DNGTAG_UNIQUECAMERAMODEL
++#define DNGTAG_UNIQUECAMERAMODEL 50708
++#endif
++
++#define DNG_OPCODE_GAINMAP 9u
++#define DNG_MAX_GAINMAPS 8
++
++static const TIFFFieldInfo gainmap_dng_fields[] = {
++	{DNGTAG_OPCODELIST2,         -1, -1, TIFF_UNDEFINED, FIELD_CUSTOM, 1, 1, "OpcodeList2"},
++	{DNGTAG_CFAREPEATPATTERNDIM, -1, -1, TIFF_SHORT,     FIELD_CUSTOM, 1, 1, "CFARepeatPatternDim"},
++	{DNGTAG_CFAPATTERN,          -1, -1, TIFF_BYTE,      FIELD_CUSTOM, 1, 1, "CFAPattern"},
++	{DNGTAG_FORWARDMATRIX1,      -1, -1, TIFF_SRATIONAL, FIELD_CUSTOM, 1, 1, "ForwardMatrix1"},
++	{DNGTAG_FORWARDMATRIX2,      -1, -1, TIFF_SRATIONAL, FIELD_CUSTOM, 1, 1, "ForwardMatrix2"},
++};
++
++static void
++register_dng_tags(TIFF *tif)
++{
++	TIFFMergeFieldInfo(tif,
++			   gainmap_dng_fields,
++			   sizeof(gainmap_dng_fields) / sizeof(gainmap_dng_fields[0]));
++}
++
++static uint32_t
++get_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) |
++	       ((uint32_t)p[1] << 16) |
++	       ((uint32_t)p[2] << 8) |
++	       (uint32_t)p[3];
++}
++
++static double
++get_be64_double(const uint8_t *p)
++{
++	uint64_t u = ((uint64_t)get_be32(p) << 32) | (uint64_t)get_be32(p + 4);
++	double d;
++	memcpy(&d, &u, sizeof(d));
++	return d;
++}
++
++static float
++get_be32_float(const uint8_t *p)
++{
++	uint32_t u = get_be32(p);
++	float f;
++	memcpy(&f, &u, sizeof(f));
++	return f;
++}
++
++typedef struct {
++	uint32_t top, left, bottom, right;
++	uint32_t plane, planes, row_pitch, col_pitch;
++	uint32_t pts_v, pts_h, map_planes;
++	double sp_v, sp_h, orig_v, orig_h;
++	float *gains;
++} gainmap_op;
++
++static void
++free_gainmaps(gainmap_op *ops, int n)
++{
++	for (int i = 0; i < n; i++) {
++		free(ops[i].gains);
++		ops[i].gains = NULL;
++	}
++}
++
++static int
++parse_opcode_list_2_gainmaps(const uint8_t *buf, size_t len, gainmap_op *ops, int max_ops)
++{
++	if (buf == NULL || len < 4)
++		return 0;
++
++	uint32_t count = get_be32(buf);
++	const uint8_t *p = buf + 4;
++	const uint8_t *end = buf + len;
++	int n_gm = 0;
++
++	for (uint32_t i = 0; i < count && (size_t)(end - p) >= 16; i++) {
++		uint32_t id = get_be32(p);
++		uint32_t plen = get_be32(p + 12);
++		p += 16;
++		if ((size_t)(end - p) < plen)
++			break;
++		if (id == DNG_OPCODE_GAINMAP && plen >= 76 && n_gm < max_ops) {
++			gainmap_op *g = &ops[n_gm];
++			g->top = get_be32(p + 0);
++			g->left = get_be32(p + 4);
++			g->bottom = get_be32(p + 8);
++			g->right = get_be32(p + 12);
++			g->plane = get_be32(p + 16);
++			g->planes = get_be32(p + 20);
++			g->row_pitch = get_be32(p + 24);
++			g->col_pitch = get_be32(p + 28);
++			g->pts_v = get_be32(p + 32);
++			g->pts_h = get_be32(p + 36);
++			g->sp_v = get_be64_double(p + 40);
++			g->sp_h = get_be64_double(p + 48);
++			g->orig_v = get_be64_double(p + 56);
++			g->orig_h = get_be64_double(p + 64);
++			g->map_planes = get_be32(p + 72);
++
++			if (g->pts_v < 2 || g->pts_h < 2 || g->pts_v > 256 || g->pts_h > 256 ||
++			    g->map_planes != 1 || g->planes != 1 || g->plane != 0 ||
++			    g->row_pitch == 0 || g->col_pitch == 0 ||
++			    g->bottom <= g->top || g->right <= g->left ||
++			    !isfinite(g->sp_v) || !isfinite(g->sp_h) ||
++			    g->sp_v <= 0.0 || g->sp_h <= 0.0 ||
++			    !isfinite(g->orig_v) || !isfinite(g->orig_h)) {
++				p += plen;
++				continue;
++			}
++
++			size_t nvals = (size_t)g->pts_v * (size_t)g->pts_h;
++			if (plen != 76 + nvals * 4) {
++				p += plen;
++				continue;
++			}
++
++			float *vals = malloc(nvals * sizeof(float));
++			if (vals == NULL) {
++				free_gainmaps(ops, n_gm);
++				return -1;
++			}
++			int valid = 1;
++			for (size_t k = 0; k < nvals; k++) {
++				float v = get_be32_float(p + 76 + k * 4);
++				if (!isfinite(v) || v <= 0.0f || v > 64.0f) {
++					valid = 0;
++					break;
++				}
++				vals[k] = v;
++			}
++			if (valid) {
++				g->gains = vals;
++				n_gm++;
++			} else {
++				free(vals);
++			}
++		}
++		p += plen;
++	}
++	return n_gm;
++}
++
++static inline float
++eval_gainmap(const gainmap_op *g, uint32_t y, uint32_t x)
++{
++	double rv = ((double)(y - g->top) / (double)(g->bottom - g->top) - g->orig_v) / g->sp_v;
++	double rh = ((double)(x - g->left) / (double)(g->right - g->left) - g->orig_h) / g->sp_h;
++	if (rv < 0.0)
++		rv = 0.0;
++	if (rh < 0.0)
++		rh = 0.0;
++	if (rv > (double)(g->pts_v - 1))
++		rv = (double)(g->pts_v - 1);
++	if (rh > (double)(g->pts_h - 1))
++		rh = (double)(g->pts_h - 1);
++
++	uint32_t y0 = (uint32_t)rv;
++	uint32_t x0 = (uint32_t)rh;
++	uint32_t y1 = (y0 + 1 < g->pts_v) ? (y0 + 1) : y0;
++	uint32_t x1 = (x0 + 1 < g->pts_h) ? (x0 + 1) : x0;
++	float dy = (float)(rv - (double)y0);
++	float dx = (float)(rh - (double)x0);
++	float v00 = g->gains[(size_t)y0 * g->pts_h + x0];
++	float v01 = g->gains[(size_t)y0 * g->pts_h + x1];
++	float v10 = g->gains[(size_t)y1 * g->pts_h + x0];
++	float v11 = g->gains[(size_t)y1 * g->pts_h + x1];
++	return v00 * (1.0f - dx) * (1.0f - dy) +
++	       v01 * dx * (1.0f - dy) +
++	       v10 * (1.0f - dx) * dy +
++	       v11 * dx * dy;
++}
++
++static void
++unpack10_row(const uint8_t *src, uint16_t *dst, uint32_t w)
++{
++	uint32_t x = 0;
++	for (; x + 3 < w; x += 4) {
++		uint8_t b0 = src[0], b1 = src[1], b2 = src[2], b3 = src[3], b4 = src[4];
++		dst[x + 0] = (uint16_t)(((uint16_t)b0 << 2) | (b1 >> 6));
++		dst[x + 1] = (uint16_t)(((uint16_t)(b1 & 0x3f) << 4) | (b2 >> 4));
++		dst[x + 2] = (uint16_t)(((uint16_t)(b2 & 0x0f) << 6) | (b3 >> 2));
++		dst[x + 3] = (uint16_t)(((uint16_t)(b3 & 0x03) << 8) | b4);
++		src += 5;
++	}
++	if (x < w) {
++		uint8_t rem[5] = {0};
++		uint32_t left = w - x;
++		size_t need = (left * 10 + 7) / 8;
++		memcpy(rem, src, need);
++		uint16_t tmp[4];
++		tmp[0] = (uint16_t)(((uint16_t)rem[0] << 2) | (rem[1] >> 6));
++		tmp[1] = (uint16_t)(((uint16_t)(rem[1] & 0x3f) << 4) | (rem[2] >> 4));
++		tmp[2] = (uint16_t)(((uint16_t)(rem[2] & 0x0f) << 6) | (rem[3] >> 2));
++		tmp[3] = (uint16_t)(((uint16_t)(rem[3] & 0x03) << 8) | rem[4]);
++		for (uint32_t k = 0; k < left; k++)
++			dst[x + k] = tmp[k];
++	}
++}
++
++static char *
++dup_tif_str(TIFF *tif, ttag_t tag)
++{
++	char *s = NULL;
++	if (TIFFGetField(tif, tag, &s) == 1 && s != NULL)
++		return strdup(s);
++	return NULL;
++}
++
++int
++main(int argc, char **argv)
++{
++	if (argc != 3) {
++		fprintf(stderr, "Usage: %s <input.dng> <output.dng>\n", argv[0]);
++		return 1;
++	}
++
++	TIFFSetTagExtender(register_dng_tags);
++
++	TIFF *in = TIFFOpen(argv[1], "r");
++	if (in == NULL) {
++		return 1;
++	}
++
++	uint16_t nsub = 0;
++	uint64_t *suboffs = NULL;
++	if (TIFFGetField(in, TIFFTAG_SUBIFD, &nsub, &suboffs) != 1 || nsub < 1) {
++		TIFFClose(in);
++		return 2;
++	}
++	uint64_t suboff0 = suboffs[0];
++
++	uint32_t tw = 0, th = 0;
++	uint16_t tbps = 8, tspp = 3, tpc = PLANARCONFIG_CONTIG, tphoto = PHOTOMETRIC_RGB;
++	uint16_t orient = 1;
++	TIFFGetField(in, TIFFTAG_IMAGEWIDTH, &tw);
++	TIFFGetField(in, TIFFTAG_IMAGELENGTH, &th);
++	TIFFGetField(in, TIFFTAG_BITSPERSAMPLE, &tbps);
++	TIFFGetField(in, TIFFTAG_SAMPLESPERPIXEL, &tspp);
++	TIFFGetField(in, TIFFTAG_PLANARCONFIG, &tpc);
++	TIFFGetField(in, TIFFTAG_PHOTOMETRIC, &tphoto);
++	TIFFGetField(in, TIFFTAG_ORIENTATION, &orient);
++
++	float cm1[9] = {0}, cm2[9] = {0}, fm1[9] = {0}, fm2[9] = {0};
++	float asn[3] = {1.0f, 1.0f, 1.0f}, ab[3] = {1.0f, 1.0f, 1.0f};
++	int has_cm1 = 0, has_cm2 = 0, has_fm1 = 0, has_fm2 = 0, has_asn = 0, has_ab = 0;
++	int has_ci1 = 0, has_ci2 = 0;
++	uint16_t ci1 = 0, ci2 = 0;
++	uint32_t fcount = 0;
++	float *fptr = NULL;
++	if (TIFFGetField(in, DNGTAG_COLORMATRIX1, &fcount, &fptr) == 1 && fcount == 9) {
++		memcpy(cm1, fptr, sizeof(cm1));
++		has_cm1 = 1;
++	}
++	if (TIFFGetField(in, DNGTAG_COLORMATRIX2, &fcount, &fptr) == 1 && fcount == 9) {
++		memcpy(cm2, fptr, sizeof(cm2));
++		has_cm2 = 1;
++	}
++	if (TIFFGetField(in, DNGTAG_FORWARDMATRIX1, &fcount, &fptr) == 1 && fcount == 9) {
++		memcpy(fm1, fptr, sizeof(fm1));
++		has_fm1 = 1;
++	}
++	if (TIFFGetField(in, DNGTAG_FORWARDMATRIX2, &fcount, &fptr) == 1 && fcount == 9) {
++		memcpy(fm2, fptr, sizeof(fm2));
++		has_fm2 = 1;
++	}
++	if (TIFFGetField(in, DNGTAG_ASSHOTNEUTRAL, &fcount, &fptr) == 1 && fcount == 3) {
++		memcpy(asn, fptr, sizeof(asn));
++		has_asn = 1;
++	}
++	if (TIFFGetField(in, TIFFTAG_ANALOGBALANCE, &fcount, &fptr) == 1 && fcount == 3) {
++		memcpy(ab, fptr, sizeof(ab));
++		has_ab = 1;
++	}
++	if (TIFFGetField(in, DNGTAG_CALIBRATIONILLUMINANT1, &ci1) == 1)
++		has_ci1 = 1;
++	if (TIFFGetField(in, DNGTAG_CALIBRATIONILLUMINANT2, &ci2) == 1)
++		has_ci2 = 1;
++
++	char *make = dup_tif_str(in, TIFFTAG_MAKE);
++	char *model = dup_tif_str(in, TIFFTAG_MODEL);
++	char *sw = dup_tif_str(in, TIFFTAG_SOFTWARE);
++	char *dt = dup_tif_str(in, TIFFTAG_DATETIME);
++	char *ucm = dup_tif_str(in, DNGTAG_UNIQUECAMERAMODEL);
++
++	tsize_t tstride = TIFFScanlineSize(in);
++	uint8_t *thumb = NULL;
++	if (tw > 0 && th > 0 && tstride > 0) {
++		thumb = malloc((size_t)tstride * (size_t)th);
++		if (thumb != NULL) {
++			for (uint32_t r = 0; r < th; r++) {
++				if (TIFFReadScanline(in, thumb + (size_t)r * (size_t)tstride, r, 0) < 0) {
++					free(thumb);
++					thumb = NULL;
++					break;
++				}
++			}
++		}
++	}
++
++	uint64_t exif_off = 0;
++	int has_exif = 0, has_exp = 0, has_fnum = 0, has_fl = 0, has_iso = 0, has_eprog = 0;
++	float exp_time = 0.0f, fnum = 0.0f, fl = 0.0f;
++	uint16_t iso = 0, exp_prog = 0;
++	if (TIFFGetField(in, TIFFTAG_EXIFIFD, &exif_off) == 1 && exif_off != 0) {
++		if (TIFFReadEXIFDirectory(in, exif_off) == 1) {
++			has_exif = 1;
++			has_exp = (TIFFGetField(in, EXIFTAG_EXPOSURETIME, &exp_time) == 1);
++			has_fnum = (TIFFGetField(in, EXIFTAG_FNUMBER, &fnum) == 1);
++			has_fl = (TIFFGetField(in, EXIFTAG_FOCALLENGTH, &fl) == 1);
++			has_eprog = (TIFFGetField(in, EXIFTAG_EXPOSUREPROGRAM, &exp_prog) == 1);
++			uint16_t isoc = 0;
++			uint16_t *isov = NULL;
++			if (TIFFGetField(in, EXIFTAG_ISOSPEEDRATINGS, &isoc, &isov) == 1 &&
++			    isoc >= 1 && isov != NULL) {
++				iso = isov[0];
++				has_iso = 1;
++			}
++		}
++		TIFFSetDirectory(in, 0);
++	}
++
++	if (TIFFSetSubDirectory(in, suboff0) != 1) {
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		TIFFClose(in);
++		return 1;
++	}
++
++	uint32_t op_len = 0;
++	uint8_t *op_buf = NULL;
++	if (TIFFGetField(in, DNGTAG_OPCODELIST2, &op_len, &op_buf) != 1 ||
++	    op_buf == NULL || op_len == 0) {
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		TIFFClose(in);
++		return 2;
++	}
++
++	gainmap_op ops[DNG_MAX_GAINMAPS];
++	memset(ops, 0, sizeof(ops));
++	int n_gm = parse_opcode_list_2_gainmaps(op_buf, op_len, ops, DNG_MAX_GAINMAPS);
++	if (n_gm <= 0) {
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		TIFFClose(in);
++		return (n_gm < 0) ? 1 : 2;
++	}
++
++	uint32_t w = 0, h = 0;
++	uint16_t bps = 0, photo = 0;
++	TIFFGetField(in, TIFFTAG_IMAGEWIDTH, &w);
++	TIFFGetField(in, TIFFTAG_IMAGELENGTH, &h);
++	TIFFGetField(in, TIFFTAG_BITSPERSAMPLE, &bps);
++	TIFFGetField(in, TIFFTAG_PHOTOMETRIC, &photo);
++	if (w == 0 || h == 0 || (bps != 10 && bps != 16) || photo != PHOTOMETRIC_CFA) {
++		free_gainmaps(ops, n_gm);
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		TIFFClose(in);
++		return 2;
++	}
++
++	uint32_t wl = (1u << bps) - 1u;
++	uint32_t wlc = 0, *wlv = NULL;
++	if (TIFFGetField(in, DNGTAG_WHITELEVEL, &wlc, &wlv) == 1 && wlc >= 1 && wlv != NULL)
++		wl = wlv[0];
++	float bl = 0.0f;
++	uint32_t blc = 0;
++	float *blv = NULL;
++	if (TIFFGetField(in, DNGTAG_BLACKLEVEL, &blc, &blv) == 1 && blc >= 1 && blv != NULL)
++		bl = blv[0];
++	if ((float)wl <= bl) {
++		free_gainmaps(ops, n_gm);
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		TIFFClose(in);
++		return 1;
++	}
++
++	uint8_t cfa4[4] = {0, 1, 1, 2};
++	uint32_t cfac = 0;
++	uint8_t *cfa = NULL;
++	if (TIFFGetField(in, DNGTAG_CFAPATTERN, &cfac, &cfa) == 1 && cfac >= 4 && cfa != NULL)
++		memcpy(cfa4, cfa, 4);
++	uint16_t cfadim[2] = {2, 2};
++
++	/* Read raw pixel strips (supports packed 10-bit and 16-bit uncompressed) */
++	tsize_t rstride = TIFFScanlineSize(in);
++	size_t raw_size = (size_t)rstride * (size_t)h;
++	uint8_t *raw = malloc(raw_size);
++	if (raw == NULL) {
++		free_gainmaps(ops, n_gm);
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		TIFFClose(in);
++		return 1;
++	}
++	uint32_t nstrips = TIFFNumberOfStrips(in);
++	size_t roff = 0;
++	for (uint32_t s = 0; s < nstrips; s++) {
++		tmsize_t got = TIFFReadRawStrip(in, s, raw + roff, (tmsize_t)(raw_size - roff));
++		if (got < 0) {
++			free(raw);
++			free_gainmaps(ops, n_gm);
++			free(thumb);
++			free(make); free(model); free(sw); free(dt); free(ucm);
++			TIFFClose(in);
++			return 1;
++		}
++		roff += (size_t)got;
++	}
++	TIFFClose(in);
++
++	/* Compute headroom-safe scale mapping [0 .. (wl-bl)*max_gain] into [0 .. 65535] */
++	float max_gain = 1.0f;
++	for (int i = 0; i < n_gm; i++) {
++		size_t nvals = (size_t)ops[i].pts_v * (size_t)ops[i].pts_h;
++		for (size_t k = 0; k < nvals; k++) {
++			if (ops[i].gains[k] > max_gain)
++				max_gain = ops[i].gains[k];
++		}
++	}
++	const uint32_t out_wl = 65535u;
++	float scale = (float)out_wl / (((float)wl - bl) * max_gain);
++	if (!isfinite(scale) || scale <= 0.0f)
++		scale = 1.0f;
++
++	TIFF *out = TIFFOpen(argv[2], "w");
++	if (out == NULL) {
++		free(raw);
++		free_gainmaps(ops, n_gm);
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		return 1;
++	}
++
++	uint64_t out_sub[1] = {0};
++	TIFFSetField(out, TIFFTAG_SUBFILETYPE, 1);
++	TIFFSetField(out, TIFFTAG_IMAGEWIDTH, tw ? tw : 1);
++	TIFFSetField(out, TIFFTAG_IMAGELENGTH, th ? th : 1);
++	TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, tbps ? tbps : 8);
++	TIFFSetField(out, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
++	TIFFSetField(out, TIFFTAG_PHOTOMETRIC, tphoto ? tphoto : PHOTOMETRIC_RGB);
++	TIFFSetField(out, TIFFTAG_ORIENTATION, orient ? orient : 1);
++	TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, tspp ? tspp : 3);
++	TIFFSetField(out, TIFFTAG_PLANARCONFIG, tpc ? tpc : PLANARCONFIG_CONTIG);
++	if (has_cm1) TIFFSetField(out, DNGTAG_COLORMATRIX1, 9, cm1);
++	if (has_cm2) TIFFSetField(out, DNGTAG_COLORMATRIX2, 9, cm2);
++	if (has_fm1) TIFFSetField(out, DNGTAG_FORWARDMATRIX1, 9, fm1);
++	if (has_fm2) TIFFSetField(out, DNGTAG_FORWARDMATRIX2, 9, fm2);
++	if (has_ci1) TIFFSetField(out, DNGTAG_CALIBRATIONILLUMINANT1, ci1);
++	if (has_ci2) TIFFSetField(out, DNGTAG_CALIBRATIONILLUMINANT2, ci2);
++	if (has_asn) TIFFSetField(out, DNGTAG_ASSHOTNEUTRAL, 3, asn);
++	if (has_ab) TIFFSetField(out, TIFFTAG_ANALOGBALANCE, 3, ab);
++	if (make) TIFFSetField(out, TIFFTAG_MAKE, make);
++	if (model) TIFFSetField(out, TIFFTAG_MODEL, model);
++	if (sw) TIFFSetField(out, TIFFTAG_SOFTWARE, sw);
++	if (dt) TIFFSetField(out, TIFFTAG_DATETIME, dt);
++	TIFFSetField(out, DNGTAG_DNGVERSION, "\001\004\0\0");
++	if (ucm) TIFFSetField(out, DNGTAG_UNIQUECAMERAMODEL, ucm);
++	TIFFSetField(out, TIFFTAG_SUBIFD, 1, out_sub);
++	if (thumb != NULL) {
++		for (uint32_t r = 0; r < th; r++)
++			TIFFWriteScanline(out, thumb + (size_t)r * (size_t)tstride, r, 0);
++	} else {
++		uint8_t zero[3] = {0, 0, 0};
++		TIFFWriteScanline(out, zero, 0, 0);
++	}
++	TIFFWriteDirectory(out);
++
++	/* Write GainMap-applied 16-bit raw SubIFD without OpcodeList2 */
++	TIFFSetField(out, TIFFTAG_SUBFILETYPE, 0);
++	TIFFSetField(out, TIFFTAG_IMAGEWIDTH, w);
++	TIFFSetField(out, TIFFTAG_IMAGELENGTH, h);
++	TIFFSetField(out, TIFFTAG_BITSPERSAMPLE, 16);
++	TIFFSetField(out, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
++	TIFFSetField(out, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_CFA);
++	TIFFSetField(out, TIFFTAG_SAMPLESPERPIXEL, 1);
++	TIFFSetField(out, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
++	TIFFSetField(out, TIFFTAG_SAMPLEFORMAT, SAMPLEFORMAT_UINT);
++	TIFFSetField(out, TIFFTAG_ROWSPERSTRIP, h);
++#if (TIFFLIB_VERSION > 20230000 && TIFFLIB_VERSION < 20240321)
++	TIFFSetField(out, DNGTAG_CFAREPEATPATTERNDIM, 2, cfadim);
++#else
++	TIFFSetField(out, DNGTAG_CFAREPEATPATTERNDIM, cfadim);
++#endif
++	TIFFSetField(out, DNGTAG_CFAPATTERN, 4, cfa4);
++	float new_bl = 0.0f;
++	uint32_t new_wl = out_wl;
++	TIFFSetField(out, DNGTAG_BLACKLEVEL, 1, &new_bl);
++	TIFFSetField(out, DNGTAG_WHITELEVEL, 1, &new_wl);
++
++	uint16_t *in_row = malloc((size_t)w * sizeof(uint16_t));
++	uint16_t *out_row = malloc((size_t)w * sizeof(uint16_t));
++	if (in_row == NULL || out_row == NULL) {
++		free(in_row);
++		free(out_row);
++		TIFFClose(out);
++		free(raw);
++		free_gainmaps(ops, n_gm);
++		free(thumb);
++		free(make); free(model); free(sw); free(dt); free(ucm);
++		return 1;
++	}
++
++	int rc = 0;
++	for (uint32_t y = 0; y < h; y++) {
++		if (bps == 10) {
++			unpack10_row(raw + (size_t)y * (size_t)rstride, in_row, w);
++		} else {
++			memcpy(in_row, raw + (size_t)y * (size_t)rstride, (size_t)w * sizeof(uint16_t));
++		}
++		for (uint32_t x = 0; x < w; x++) {
++			float v = (float)in_row[x] - bl;
++			if (v < 0.0f)
++				v = 0.0f;
++			float gain = 1.0f;
++			for (int i = 0; i < n_gm; i++) {
++				const gainmap_op *g = &ops[i];
++				if (y >= g->top && y < g->bottom &&
++				    x >= g->left && x < g->right &&
++				    ((y - g->top) % g->row_pitch) == 0 &&
++				    ((x - g->left) % g->col_pitch) == 0) {
++					gain *= eval_gainmap(g, y, x);
++				}
++			}
++			float res = v * gain * scale;
++			if (res > (float)out_wl)
++				res = (float)out_wl;
++			if (res < 0.0f)
++				res = 0.0f;
++			out_row[x] = (uint16_t)(res + 0.5f);
++		}
++		if (TIFFWriteScanline(out, out_row, y, 0) < 0) {
++			rc = 1;
++			break;
++		}
++	}
++	free(in_row);
++	free(out_row);
++	if (rc == 0 && !TIFFWriteDirectory(out))
++		rc = 1;
++
++	if (rc == 0 && has_exif) {
++		if (TIFFCreateEXIFDirectory(out) == 0) {
++			if (has_exp) TIFFSetField(out, EXIFTAG_EXPOSURETIME, exp_time);
++			if (has_fnum) TIFFSetField(out, EXIFTAG_FNUMBER, fnum);
++			if (has_fl) TIFFSetField(out, EXIFTAG_FOCALLENGTH, fl);
++			if (has_iso) TIFFSetField(out, EXIFTAG_ISOSPEEDRATINGS, 1, &iso);
++			if (has_eprog) TIFFSetField(out, EXIFTAG_EXPOSUREPROGRAM, exp_prog);
++			uint64_t new_exif_off = 0;
++			if (TIFFWriteCustomDirectory(out, &new_exif_off) == 1) {
++				TIFFSetDirectory(out, 0);
++				TIFFSetField(out, TIFFTAG_EXIFIFD, new_exif_off);
++				TIFFRewriteDirectory(out);
++			}
++		}
++	}
++
++	TIFFClose(out);
++	free(raw);
++	free_gainmaps(ops, n_gm);
++	free(thumb);
++	free(make); free(model); free(sw); free(dt); free(ucm);
++	return rc;
++}
+diff --git a/src/process_pipeline.c b/src/process_pipeline.c
+--- a/src/process_pipeline.c
++++ b/src/process_pipeline.c
+@@ -18,10 +18,12 @@
+ #include "dcp.h"
+ #include "gl_util.h"
+ #include "libdng.h"
++#include <dirent.h>
+ #include <jpeglib.h>
+ #include <sys/mman.h>
+ #include <sys/prctl.h>
+ #include <sys/time.h>
++#include <unistd.h>
+ 
+ static const float colormatrix_srgb[] = { 3.2409f,  -1.5373f, -0.4986f,
+                                           -0.9692f, 1.8759f,  0.0415f,
+@@ -1152,6 +1154,304 @@
+ }
+ 
+ static void
++put_be32(uint8_t *p, uint32_t v)
++{
++        p[0] = (uint8_t)((v >> 24) & 0xff);
++        p[1] = (uint8_t)((v >> 16) & 0xff);
++        p[2] = (uint8_t)((v >> 8) & 0xff);
++        p[3] = (uint8_t)(v & 0xff);
++}
++
++static void
++put_be64_double(uint8_t *p, double d)
++{
++        uint64_t u = 0;
++        memcpy(&u, &d, sizeof(u));
++        put_be32(p, (uint32_t)(u >> 32));
++        put_be32(p + 4, (uint32_t)(u & 0xffffffffu));
++}
++
++static void
++put_be32_float(uint8_t *p, float f)
++{
++        uint32_t u = 0;
++        memcpy(&u, &f, sizeof(u));
++        put_be32(p, u);
++}
++
++static bool
++find_sensor_eeprom_path(const char *sensor_name, char *out, size_t out_len)
++{
++        if (sensor_name == NULL || sensor_name[0] == '\0')
++                return false;
++
++        DIR *dir = opendir("/sys/bus/i2c/devices");
++        if (dir == NULL)
++                return false;
++
++        char bus_prefix[32] = { 0 };
++        struct dirent *ent;
++        while ((ent = readdir(dir)) != NULL) {
++                const char *dash = strchr(ent->d_name, '-');
++                if (dash == NULL)
++                        continue;
++                char name_path[PATH_MAX];
++                if (snprintf(name_path, sizeof(name_path),
++                             "/sys/bus/i2c/devices/%s/name", ent->d_name) >= (int)sizeof(name_path))
++                        continue;
++                FILE *f = fopen(name_path, "r");
++                if (f == NULL)
++                        continue;
++                char buf[128] = { 0 };
++                bool matched = false;
++                if (fgets(buf, sizeof(buf), f) != NULL) {
++                        size_t l = strlen(buf);
++                        while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r'))
++                                buf[--l] = '\0';
++                        if (strcmp(buf, sensor_name) == 0)
++                                matched = true;
++                }
++                fclose(f);
++                if (matched) {
++                        size_t blen = (size_t)(dash - ent->d_name) + 1;
++                        if (blen < sizeof(bus_prefix)) {
++                                memcpy(bus_prefix, ent->d_name, blen);
++                                bus_prefix[blen] = '\0';
++                        }
++                        break;
++                }
++        }
++        closedir(dir);
++
++        if (bus_prefix[0] == '\0')
++                return false;
++
++        size_t pfx_len = strlen(bus_prefix);
++        dir = opendir("/sys/bus/i2c/devices");
++        if (dir == NULL)
++                return false;
++
++        bool found = false;
++        while ((ent = readdir(dir)) != NULL) {
++                if (strncmp(ent->d_name, bus_prefix, pfx_len) != 0)
++                        continue;
++                char drv_path[PATH_MAX], drv_target[PATH_MAX], eep_path[PATH_MAX];
++                if (snprintf(drv_path, sizeof(drv_path),
++                             "/sys/bus/i2c/devices/%s/driver", ent->d_name) >= (int)sizeof(drv_path))
++                        continue;
++                ssize_t tlen = readlink(drv_path, drv_target, sizeof(drv_target) - 1);
++                if (tlen <= 0)
++                        continue;
++                drv_target[tlen] = '\0';
++                const char *base = strrchr(drv_target, '/');
++                base = base ? (base + 1) : drv_target;
++                if (strcmp(base, "at24") != 0)
++                        continue;
++                if (snprintf(eep_path, sizeof(eep_path),
++                             "/sys/bus/i2c/devices/%s/eeprom", ent->d_name) >= (int)sizeof(eep_path))
++                        continue;
++                if (access(eep_path, R_OK) == 0) {
++                        if (snprintf(out, out_len, "%s", eep_path) < (int)out_len) {
++                                found = true;
++                                break;
++                        }
++                }
++        }
++        closedir(dir);
++        return found;
++}
++
++typedef struct {
++        bool attempted;
++        bool valid;
++        char sensor_name[64];
++        uint32_t rows;
++        uint32_t cols;
++        float max_gain;
++        float *planes[4];
++} lsc_cache_entry;
++
++static lsc_cache_entry lsc_cache = { 0 };
++
++static void
++lsc_cache_clear(void)
++{
++        for (int i = 0; i < 4; i++) {
++                free(lsc_cache.planes[i]);
++                lsc_cache.planes[i] = NULL;
++        }
++        memset(&lsc_cache, 0, sizeof(lsc_cache));
++}
++
++static bool
++build_gainmap_opcode_list_2(const char *sensor_name, uint32_t w, uint32_t h,
++                            uint8_t **out_buf, size_t *out_len)
++{
++        if (sensor_name == NULL || sensor_name[0] == '\0' || w < 4 || h < 4)
++                return false;
++
++        if (!lsc_cache.attempted ||
++            strcmp(lsc_cache.sensor_name, sensor_name) != 0) {
++                lsc_cache_clear();
++                lsc_cache.attempted = true;
++                snprintf(lsc_cache.sensor_name, sizeof(lsc_cache.sensor_name),
++                         "%s", sensor_name);
++
++                char eep_path[PATH_MAX];
++                if (!find_sensor_eeprom_path(sensor_name, eep_path, sizeof(eep_path)))
++                        return false;
++
++                FILE *f = fopen(eep_path, "rb");
++                if (f == NULL)
++                        return false;
++                uint8_t buf[0x1000];
++                size_t n = fread(buf, 1, sizeof(buf), f);
++                fclose(f);
++
++                /* Format A: 15x15x4 Q13 LE at 0x0644..0x0d4c (s5kjn1, gc02m1, imx615) */
++                if (n >= 0x0d4e && buf[0x0602] == 0x02 && buf[0x0d4c] == 0x01) {
++                        uint16_t cols = (uint16_t)(buf[0x0608] | ((uint16_t)buf[0x0609] << 8));
++                        uint16_t rows = (uint16_t)(buf[0x060a] | ((uint16_t)buf[0x060b] << 8));
++                        uint32_t sum = 0;
++                        for (size_t i = 0x0602; i < 0x0d4c; i++)
++                                sum += buf[i];
++                        if (cols == 15 && rows == 15 && (sum % 255u) == buf[0x0d4d]) {
++                                bool sane = true;
++                                float max_g = 1.0f;
++                                size_t npts = 15u * 15u;
++                                for (int p = 0; p < 4; p++) {
++                                        lsc_cache.planes[p] = malloc(npts * sizeof(float));
++                                        if (lsc_cache.planes[p] == NULL)
++                                                sane = false;
++                                }
++                                for (size_t k = 0; sane && k < npts; k++) {
++                                        for (int p = 0; p < 4; p++) {
++                                                size_t off = 0x0644 + k * 8 + (size_t)p * 2;
++                                                uint16_t raw = (uint16_t)(buf[off] | ((uint16_t)buf[off + 1] << 8));
++                                                if (raw < 4096) {
++                                                        sane = false;
++                                                        break;
++                                                }
++                                                float g = (float)raw / 8192.0f;
++                                                lsc_cache.planes[p][k] = g;
++                                                if (g > max_g)
++                                                        max_g = g;
++                                        }
++                                }
++                                if (sane) {
++                                        lsc_cache.rows = 15;
++                                        lsc_cache.cols = 15;
++                                        lsc_cache.max_gain = max_g;
++                                        lsc_cache.valid = true;
++                                        printf("Loaded LSC GainMap for %s from %s (15x15x4 Q13, max=%.2fx)\n",
++                                               sensor_name, eep_path, max_g);
++                                } else {
++                                        lsc_cache_clear();
++                                        lsc_cache.attempted = true;
++                                        snprintf(lsc_cache.sensor_name, sizeof(lsc_cache.sensor_name),
++                                                 "%s", sensor_name);
++                                }
++                        }
++                }
++
++                /* Format B: 17x13x2 Q8 LE at 0x0606..0x097a (imx766) */
++                if (!lsc_cache.valid && n >= 0x097c && buf[0x097a] == 0x01) {
++                        uint32_t sum = 0;
++                        for (size_t i = 0x0606; i < 0x097a; i++)
++                                sum += buf[i];
++                        if ((sum % 255u) == buf[0x097b]) {
++                                bool sane = true;
++                                float max_g = 1.0f;
++                                size_t npts = 17u * 13u;
++                                for (int p = 0; p < 4; p++) {
++                                        lsc_cache.planes[p] = malloc(npts * sizeof(float));
++                                        if (lsc_cache.planes[p] == NULL)
++                                                sane = false;
++                                }
++                                for (size_t k = 0; sane && k < npts; k++) {
++                                        size_t o0 = 0x0606 + k * 2;
++                                        size_t o1 = 0x0606 + npts * 2 + k * 2;
++                                        uint16_t r0 = (uint16_t)(buf[o0] | ((uint16_t)buf[o0 + 1] << 8));
++                                        uint16_t r1 = (uint16_t)(buf[o1] | ((uint16_t)buf[o1 + 1] << 8));
++                                        if (r0 < 128 || r0 > 2048 || r1 < 128 || r1 > 2048) {
++                                                sane = false;
++                                                break;
++                                        }
++                                        float g0 = (float)r0 / 256.0f;
++                                        float g1 = (float)r1 / 256.0f;
++                                        lsc_cache.planes[0][k] = g0;
++                                        lsc_cache.planes[1][k] = g0;
++                                        lsc_cache.planes[2][k] = g1;
++                                        lsc_cache.planes[3][k] = g0;
++                                        if (g0 > max_g) max_g = g0;
++                                        if (g1 > max_g) max_g = g1;
++                                }
++                                if (sane) {
++                                        lsc_cache.rows = 13;
++                                        lsc_cache.cols = 17;
++                                        lsc_cache.max_gain = max_g;
++                                        lsc_cache.valid = true;
++                                        printf("Loaded LSC GainMap for %s from %s (17x13x2 Q8, max=%.2fx)\n",
++                                               sensor_name, eep_path, max_g);
++                                } else {
++                                        lsc_cache_clear();
++                                        lsc_cache.attempted = true;
++                                        snprintf(lsc_cache.sensor_name, sizeof(lsc_cache.sensor_name),
++                                                 "%s", sensor_name);
++                                }
++                        }
++                }
++        }
++
++        if (!lsc_cache.valid)
++                return false;
++
++        uint32_t pts_v = lsc_cache.rows;
++        uint32_t pts_h = lsc_cache.cols;
++        uint32_t npts = pts_v * pts_h;
++        uint32_t param_len = 76u + npts * 4u;
++        uint32_t op_len = 16u + param_len;
++        size_t total = 4u + 4u * (size_t)op_len;
++        uint8_t *buf = calloc(1, total);
++        if (buf == NULL)
++                return false;
++
++        put_be32(buf, 4u);
++        uint8_t *p = buf + 4;
++        for (uint32_t i = 0; i < 4u; i++) {
++                uint32_t top = (i >> 1) & 1u;
++                uint32_t left = i & 1u;
++                put_be32(p + 0, 9u);          /* GainMap */
++                put_be32(p + 4, 0x01030000u); /* DNG 1.3.0.0 */
++                put_be32(p + 8, 0u);          /* flags */
++                put_be32(p + 12, param_len);
++                uint8_t *q = p + 16;
++                put_be32(q + 0, top);
++                put_be32(q + 4, left);
++                put_be32(q + 8, h);
++                put_be32(q + 12, w);
++                put_be32(q + 16, 0u);
++                put_be32(q + 20, 1u);
++                put_be32(q + 24, 2u);
++                put_be32(q + 28, 2u);
++                put_be32(q + 32, pts_v);
++                put_be32(q + 36, pts_h);
++                put_be64_double(q + 40, 1.0 / (double)(pts_v - 1u));
++                put_be64_double(q + 48, 1.0 / (double)(pts_h - 1u));
++                put_be64_double(q + 56, 0.0);
++                put_be64_double(q + 64, 0.0);
++                put_be32(q + 72, 1u);
++                for (uint32_t k = 0; k < npts; k++)
++                        put_be32_float(q + 76 + k * 4u, lsc_cache.planes[i][k]);
++                p += op_len;
++        }
++
++        *out_buf = buf;
++        *out_len = total;
++        return true;
++}
++
++static void
+ save_dng(const uint8_t *image, char *fname, int count)
+ {
+         uint16_t orientation;
+@@ -1317,6 +1617,17 @@
+                         &dng, LIBDNG_ILLUMINANT_D65);
+         }
+ 
++        uint8_t *gm_buf = NULL;
++        size_t gm_len = 0;
++        if (state_proc.camera != NULL &&
++            state_proc.camera->sensor_name != NULL &&
++            build_gainmap_opcode_list_2(state_proc.camera->sensor_name,
++                                        state_proc.mode->width,
++                                        state_proc.mode->height,
++                                        &gm_buf, &gm_len)) {
++                libdng_set_opcode_list_2(&dng, gm_buf, gm_len);
++        }
++
+         printf("Writing frame to %s, %d x %d\n", fname, state_proc.mode->width, state_proc.mode->height);
+         libdng_write(&dng,
+                      fname,
+@@ -1326,6 +1637,7 @@
+                      (libmegapixels_mode_width_to_bytes(state_proc.mode->format,
+                                                          state_proc.mode->width) * state_proc.mode->height));
+         libdng_free(&dng);
++        free(gm_buf);
+ 
+         /*
+         TIFFSetField(tif,

@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Sun, 20 Dec 2026 10:28:00 +0000
+Subject: [PATCH] libdng: emit and read DNGTAG_OPCODELIST2 (GainMap support)
+
+Add opcode_list_2/opcode_list_2_len to libdng_info, expose
+libdng_set_opcode_list_2(), register DNGTAG_OPCODELIST2 (51009), emit
+DNGBackwardVersion 1.3.0.0 and OpcodeList2 when present, read it back
+in libdng_read() using a uint32_t count, and free it in libdng_free().
+
+Also fix the pre-existing uninitialized cvalues UB when reading
+TIFFTAG_UNIQUECAMERAMODEL in libdng_read(), exposed by the struct
+layout change in check_dng:write_dual_illuminant_dng.
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/include/libdng.h b/include/libdng.h
+--- a/include/libdng.h
++++ b/include/libdng.h
+@@ -30,6 +30,8 @@
+ 		uint8_t cfapattern[4];
+ 		uint32_t whitelevel;
+ 		float blacklevel;
++		size_t opcode_list_2_len;
++		uint8_t *opcode_list_2;
+ 
+ 		// Calibration data
+ 		float color_matrix_1[9];
+@@ -189,6 +191,9 @@
+ libdng_set_black_level(libdng_info *dng, float blacklevel);
+ 
+ EXPORT int
++libdng_set_opcode_list_2(libdng_info *dng, const uint8_t *data, size_t len);
++
++EXPORT int
+ libdng_write(libdng_info *dng, const char *path, unsigned int width, unsigned int height, const uint8_t *data,
+ 	size_t length);
+ 
+diff --git a/src/dng.h b/src/dng.h
+--- a/src/dng.h
++++ b/src/dng.h
+@@ -133,6 +133,9 @@
+ #define DNGTAG_CALIBRATION_ILLUMINANT_2 50779
+ #define DNGTAG_FORWARD_MATRIX_1 50964
+ #define DNGTAG_FORWARD_MATRIX_2 50965
++#ifndef DNGTAG_OPCODELIST2
++#define DNGTAG_OPCODELIST2 51009
++#endif
+ 
+ // Tags from the CinemaDNG specification
+ #define DNGTAG_TIMECODES 51043
+@@ -160,6 +163,7 @@
+ 	{DNGTAG_CFAREPEATPATTERNDIM,        -1, -1, TIFF_SHORT,     FIELD_CUSTOM, 1, 1, "CFARepeatPatternDim"},
+ 	{DNGTAG_CFAPATTERN,                 -1, -1, TIFF_BYTE,      FIELD_CUSTOM, 1, 1, "CFAPattern"},
+ 	{DNGTAG_LINEARIZATIONTABLE,         -1, -1, TIFF_SHORT,     FIELD_CUSTOM, 1, 1, "LinearizationTable"},
++	{DNGTAG_OPCODELIST2,                -1, -1, TIFF_UNDEFINED, FIELD_CUSTOM, 1, 1, "OpcodeList2"},
+ 	{DNGTAG_FRAMERATE,                  -1, -1, TIFF_SRATIONAL, FIELD_CUSTOM, 1, 1, "FrameRate"},
+ 	{MPTAG_VERSION,                  -1,  -1,  TIFF_BYTE,     FIELD_CUSTOM, 1, 1, "MPVersion"},
+ 	{MPTAG_DISTORTION,                  3,  3,  TIFF_FLOAT,     FIELD_CUSTOM, 1, 0, "MPDistortion"},
+diff --git a/src/libdng.c b/src/libdng.c
+--- a/src/libdng.c
++++ b/src/libdng.c
+@@ -82,6 +82,8 @@
+ 	dng->focal_length = 0.0f;
+ 	dng->frame_rate = 0.0f;
+ 	dng->blacklevel = 0.0f;
++	dng->opcode_list_2_len = 0;
++	dng->opcode_list_2 = NULL;
+ 
+ 	dng->distortion_a = 0.0f;
+ 	dng->distortion_b = 0.0f;
+@@ -177,6 +179,9 @@
+ 	free(dng->tone_curve);
+ 	dng->tone_curve = NULL;
+ 	dng->tone_curve_length = 0;
++	free(dng->opcode_list_2);
++	dng->opcode_list_2 = NULL;
++	dng->opcode_list_2_len = 0;
+ 	free(dng->hue_sat_map_data_1);
+ 	dng->hue_sat_map_data_1 = NULL;
+ 	free(dng->hue_sat_map_data_2);
+@@ -456,6 +461,31 @@
+ }
+ 
+ int
++libdng_set_opcode_list_2(libdng_info *dng, const uint8_t *data, size_t len)
++{
++	if (dng == NULL)
++		return 0;
++
++	if (data == NULL || len == 0) {
++		free(dng->opcode_list_2);
++		dng->opcode_list_2 = NULL;
++		dng->opcode_list_2_len = 0;
++		return 1;
++	}
++	if (len > UINT32_MAX)
++		return 0;
++
++	uint8_t *copy = malloc(len);
++	if (copy == NULL)
++		return 0;
++	memcpy(copy, data, len);
++	free(dng->opcode_list_2);
++	dng->opcode_list_2 = copy;
++	dng->opcode_list_2_len = len;
++	return 1;
++}
++
++int
+ libdng_write(libdng_info *dng, const char *path, unsigned int width, unsigned int height, const uint8_t *data,
+ 	size_t length)
+ {
+@@ -560,6 +590,9 @@
+ 	}
+ 
+ 	TIFFSetField(tif, DNGTAG_DNGVERSION, "\001\004\0\0");
++	if (dng->opcode_list_2 != NULL && dng->opcode_list_2_len > 0) {
++		TIFFSetField(tif, DNGTAG_DNGBACKWARDVERSION, "\001\003\0\0");
++	}
+ 
+ 	char ucm[255];
+ 	if (dng->unique_camera_model != NULL) {
+@@ -616,6 +649,10 @@
+ 	if (dng->blacklevel > 0.0f) {
+ 		TIFFSetField(tif, DNGTAG_BLACKLEVEL, 1, &dng->blacklevel);
+ 	}
++	if (dng->opcode_list_2 != NULL && dng->opcode_list_2_len > 0) {
++		TIFFSetField(tif, DNGTAG_OPCODELIST2, (uint32_t)dng->opcode_list_2_len,
++			     dng->opcode_list_2);
++	}
+ 
+ 	size_t row_stride = (dng->needs_repack || dng->stride == 0) ? packed_stride : dng->stride;
+ 	for (uint32_t row = 0; row < height; row++) {
+@@ -703,7 +740,7 @@
+ 	if (TIFFGetField(tif, TIFFTAG_MODEL, &cvalues) == 1) {
+ 		dng->camera_model = strdup(cvalues);
+ 	}
+-	if (TIFFGetField(tif, TIFFTAG_UNIQUECAMERAMODEL, &dng->unique_camera_model) == 1) {
++	if (TIFFGetField(tif, TIFFTAG_UNIQUECAMERAMODEL, &cvalues) == 1) {
+ 		dng->unique_camera_model = strdup(cvalues);
+ 	}
+ 	if (TIFFGetField(tif, TIFFTAG_SOFTWARE, &cvalues) == 1) {
+@@ -794,6 +831,14 @@
+ 	if (TIFFGetField(tif, DNGTAG_BLACKLEVEL, &count, &fvalues) == 1 && count > 0) {
+ 		dng->blacklevel = fvalues[0];
+ 	}
++	{
++		uint32_t op_count = 0;
++		void *op_ptr = NULL;
++		if (TIFFGetField(tif, DNGTAG_OPCODELIST2, &op_count, &op_ptr) == 1 &&
++		    op_count > 0 && op_ptr != NULL) {
++			libdng_set_opcode_list_2(dng, (const uint8_t *)op_ptr, op_count);
++		}
++	}
+ 	uint16_t photometric = 0;
+ 	if (TIFFGetField(tif, TIFFTAG_PHOTOMETRIC, &photometric) == 1 &&
+ 	    photometric == PHOTOMETRIC_LINEARRAW) {
