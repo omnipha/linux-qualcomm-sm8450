@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Gregor Sprint <gregor@sprintcx.de>
+Date: Sun, 20 Dec 2026 13:55:00 +0000
+Subject: [PATCH] dng-apply-gainmap: preserve center exposure per DNG 1.3 GainMap spec
+
+Dividing the output scale by max_gain (up to 6.71x on s5kjn1, 3.88x on
+imx615, 3.73x on imx766, 2.78x on gc02m1) darkened unclipped center
+pixels by 1.5-2.75 stops and turned clipped white center regions grey
+while leaving corners bright.
+
+Map [0 .. (wl - bl)] directly into [0 .. 65535], multiply by the
+bilinear GainMap (>= 1.0), and clamp to 65535 as required by DNG 1.3.
+
+For omnipha/linux-qualcomm-sm8450#124.
+
+Signed-off-by: Gregor Sprint <gregor@sprintcx.de>
+---
+diff --git a/src/dng_apply_gainmap.c b/src/dng_apply_gainmap.c
+--- a/src/dng_apply_gainmap.c
++++ b/src/dng_apply_gainmap.c
+@@ -463,19 +463,13 @@
+ 	}
+ 	TIFFClose(in);
+ 
+-	/* Compute headroom-safe scale mapping [0 .. (wl-bl)*max_gain] into [0 .. 65535] */
+-	float max_gain = 1.0f;
+-	for (int i = 0; i < n_gm; i++) {
+-		size_t nvals = (size_t)ops[i].pts_v * (size_t)ops[i].pts_h;
+-		for (size_t k = 0; k < nvals; k++) {
+-			if (ops[i].gains[k] > max_gain)
+-				max_gain = ops[i].gains[k];
+-		}
+-	}
++	/* Map [0 .. (wl-bl)] directly into [0 .. 65535] and clamp lifted corners
++	 * at WhiteLevel per DNG 1.3 GainMap spec so center exposure is preserved. */
+ 	const uint32_t out_wl = 65535u;
+-	float scale = (float)out_wl / (((float)wl - bl) * max_gain);
++	float scale = (float)out_wl / ((float)wl - bl);
+ 	if (!isfinite(scale) || scale <= 0.0f)
+ 		scale = 1.0f;
+ 
+ 	TIFF *out = TIFFOpen(argv[2], "w");
